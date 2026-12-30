@@ -365,6 +365,26 @@ test "a frame or a tab goes where a script leads it, whatever was on its way the
     assert l.said.any({ x => x.contains("/form") })
 }
 
+test "a frame whose first address brings no document has the empty page, which scripts lead elsewhere" {
+    for looks in [true, false] {
+        let l = lab_of([("https://a.example/", "<body><script>var loads = 0, f = document.createElement('iframe'); f.src = '/never'; f.onload = () => loads++; document.body.append(f); if ($looks) f.contentWindow.mark = 7; const w = $looks && f.contentWindow</script>")], Opening.blank())
+        l.is_near = true
+        l.run(500.0)
+        let id = l.p.children.all[0].id
+        l.p.hear(.ChildStays { id, saves: true, empty: true }, l.now)
+        l.run(500.0)
+        assert l.checks([
+            ("[document.readyState, loads, f.contentDocument.readyState, f.contentWindow.location.href, f.contentWindow.mark, !w || w === f.contentWindow].join()", "complete,0,complete,about:blank,${if looks { "7" } else { "" }},true"),
+            ("f.contentWindow.location.href = '/next.html'; 'later'", "later"),
+        ]) == ""
+        assert l.said.any({ x => x.starts_with("GET https://a.example/next.html in $id ") })
+        // Once that is there, somewhere else, it is no empty page any more.
+        l.p.hear(.ChildLoaded(id), l.now)
+        l.run(100.0)
+        assert l.eval("[loads, f.contentDocument].join()") == "\"1,\""
+    }
+}
+
 test "a form sent to a new frame gets there before the empty page tells its listeners it has loaded" {
     let l = lab_of([("https://a.example/", r##"<button id=b>Send</button><form id=o action=/reply method=post></form>
         <script>
@@ -1203,6 +1223,25 @@ test "windows and elements hear of the focus as in Chrome" {
     for on in [false, true] { l.p.hear(.Focused(on), l.now) }
     l.run(100.0)
     assert l.eval("take()") == "\"i:blur j1,i:focusout j1,i:blur W,i:focus W,i:focus j1,i:focusin j1 | f j1 true\""
+}
+
+test "the body of a page that is an editor as a whole hears of the focus once a click or a script gives it to that, as in Chrome" {
+    let l = lab("<body style='margin: 0'><iframe id=f style='border: 0; display: block; width: 200px; height: 100px' srcdoc='<body contenteditable><p>text</p>'></iframe><input id=a><script>var log = []; const take = () => { const x = log.join(); log = []; return x }; onload = () => { const w = f.contentWindow; for (const t of ['focus', 'blur', 'focusin', 'focusout']) w.addEventListener(t, e => log.push(t + (e.target === w ? ' W' : ' ' + e.target.localName)), true) }</script>")
+    l.is_near = true
+    l.run(1000.0)
+    let mouse = Mouse { kind: .Down, x: 20.0, y: 20.0, button: 0, buttons: 1, clicks: 1, mods: 0 }
+    for (script, clicks, want) in [
+        ("0", true, "focus W,focus body,focusin body"), ("a.focus()", false, "blur body,focusout body,blur W"), ("f.contentWindow.focus()", false, "focus W"), ("0", true, "focus body,focusin body"), ("0", true, ""),
+        ("a.focus(); log = []; f.contentWindow.focus(); f.contentDocument.body.blur()", false, "focus W"), ("a.focus(); log = []; f.contentDocument.body.focus()", false, "focus W,focus body,focusin body"),
+    ] {
+        let _ = l.eval(script)
+        if clicks {
+            l.p.hear(.Mouse(mouse), l.now)
+            l.p.hear(.Mouse(Mouse { kind: .Up, buttons: 0, ..mouse }), l.now)
+        }
+        l.run(100.0)
+        assert l.eval("take()") == "\"$want\""
+    }
 }
 
 test "what the pages of a process say reaches the browser in the order in which they said it" {

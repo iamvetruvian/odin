@@ -339,6 +339,8 @@ test "a trace says what functions were called on" {
         ("strict.call(5)", "Number.strict"), ("strict()", "strict"), ("(() => { throw new Error }).call({})", "Object.<anonymous>"), ("(() => { throw new Error })()", ""), ("new Old().m()", "Old.m"),
         ("new Old().own()", "Old.own"), ("bare.m()", "Object.m"), ("x.y()", "x.y"), ("x.z1()", "Object.z1"), ("new Proxy(new Foo(), {}).bar()", "Proxy.bar"),
         ("new (class extends Foo {})().bar()", "Foo.bar"), ("({ \u{e9}() { throw new Error } }).\u{e9}()", "Object.\u{e9}"), ("({ '\u{3042} b'() { throw new Error } })['\u{3042} b']()", "\u{3042} b"), ("({ ''() { throw new Error } })['']()", "Object.<anonymous>"), ("Object.defineProperty(() => { throw new Error }, 'name', { value: 'given' })()", "given"),
+        ("({ [Symbol.toStringTag]: 'Tag', n: named }).n()", "Tag.named [as n]"), ("({ get [Symbol.toStringTag]() { return 'Tag' }, n: named }).n()", "Object.named [as n]"), ("Object.setPrototypeOf({ named }, { [Symbol.toStringTag]: 'Up' }).named()", "Up.named"), ("Object.assign(new Foo(), { [Symbol.toStringTag]: 'Tag' }).bar()", "Foo.bar"),
+        ("Object.assign(Object, { named }).named()", "Object.named"), ("JSON.parse('<')", "JSON.parse (<anonymous>)"),
     ] { assert eval_text(mut p, "who(() => $code)") == name }
     // What nobody called has nothing below it.
     assert eval_text(mut p, "const e = {}; (function f() { Error.captureStackTrace(e, f) })(); e.stack.split('\\n').length > 1 && (Error.captureStackTrace(e, Old), e.stack)") == "Error"
@@ -441,6 +443,22 @@ test "the same script over and over makes fresh functions, not more instructions
     assert eval_text(mut p, "last() !== read()") == "true"
 }
 
+test "a text for `eval` is found again among many others, and after some of them went" {
+    let p = page.Page.new()
+    let all = "globalThis.all = i => [new Function('return ' + i)(), new Function('return 5')(), (0, eval)('6'), (0, eval)('6 + ' + i)].join()"
+    assert eval_text(mut p, "$all; all(1)") == "1,5,6,7"
+    for turn in 0..3u32 {
+        let (before, texts) = (p.vm.exec.sources.len(), p.vm.exec.texts.len())
+        // Of each call only two are new, and the test's own, and of each round the two that went with the one before.
+        for i in 0..50u32 { assert eval_text(mut p, "all(${turn * 100 + i + 10})") == "${turn * 100 + i + 10},5,6,${turn * 100 + i + 16}" }
+        let more = p.vm.exec.sources.len() - before
+        assert more >= 150 && more <= 152 && p.vm.exec.texts.len() == texts + more
+        collect(mut p)
+        collect(mut p)
+        assert p.vm.exec.sources.len() < before + 10 && p.vm.exec.texts.len() < texts + 10
+    }
+}
+
 test "the same script over and over can make code of its own, also when packed" {
     let p = page.Page.new()
     let script = "var f = () => 1, g = (0, eval)('() => 2'), h = new Function('return 3'); f() + g() + h() // ${"x".repeat(40000)}"
@@ -489,7 +507,7 @@ test "code goes when nobody can run it any more, and what is in use stays" {
     let _ = eval_text(mut p, "for (let i = 0; i < 20; i++) globalThis['f' + i] = 0")
     collect(mut p)
     collect(mut p)
-    assert p.vm.exec.sources.len() <= scripts + 1 && p.vm.exec.code.len() < code + 200
+    assert p.vm.exec.sources.len() <= scripts + 1 && p.vm.exec.code.len() < code + 200 && p.vm.exec.texts.len() <= p.vm.exec.sources.len()
     // A closure, a generator that waits, names that only a later `eval` asks for, and a class with fields.
     let _ = eval_text(mut p, "{ let inner = 'in'; kept.push(eval('(x => x + inner)')) } kept.push(new Function('return function* () { yield 1; yield 2 }')()()); kept[1].next()")
     let _ = eval_text(mut p, "kept.push((0, eval)('(function (secret) { let more = 1; return s => eval(s) })')(5)); kept.push((0, eval)('(class { a = 6; #b = 7; get b() { return this.#b } })'))")
@@ -950,4 +968,15 @@ test "what the loop makes, joins and adds by itself is right, also when everythi
             assert eval_text(mut p, "{ $script }") == want
         }
     }
+}
+
+test "a class finds the variables around it, wherever it stands" {
+    let p = page.Page.new()
+    let made = "class { static q = x; m() { return y } }.q"
+    for script in [
+        "for (const f of [$made]) { return f }", "for (const f in { [$made]: 1 }) { return f }", "for (let f of [$made]) { return (() => f)() }", "for (const [f] of [[$made]]) { return f }",
+        "for (const f of [1]) { (() => f)(); for (const g of [$made]) return g }", "for (let f = $made; ; ) { return f }", "return [...(function* () { for (const f of [$made]) yield f })()][0]",
+        "class B extends class { static q = x; m() { return y } } {} return B.q", "return Object.getOwnPropertyNames((class B { [$made]() { return B } }).prototype)[1]",
+        "try { throw {} } catch ({ a = $made }) { return a }", "switch (1) { case $made: return 'no'; default: const z = $made; return (() => z)() }", "function f(a = $made, b = () => a) { return b() } return f()",
+    ] { assert "$script: ${eval_text(mut p, "(() => { const x = 'right'; { let y = 'wrong'; $script } })()")}" == "$script: right" }
 }

@@ -91,6 +91,10 @@ test "cookies on their way" {
                 c.value = bad.clone()
                 assert !net.set_cookie(move c)
             }
+
+            // A router that just started thinks that it is 1970.
+            let _ = open(net, mut l, 5, "$other${say([("date", "Thu, 01 Jan 1970 00:10:00 GMT"), ("set-cookie", "in=1; Expires=Thu, 01 Jan 1970 00:30:00 GMT"), ("set-cookie", "out=1; Expires=Thu, 01 Jan 1970 00:05:00 GMT")])}")
+            assert net.page_cookies(5).text == "in=1"
         }
     }
 }
@@ -408,6 +412,24 @@ priv fn names_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
+test "what is kept looks the same on the disk, whichever Blood built the browser" {
+    provide { std.sys.Host } {
+        let folder = "${std.sys.temp_dir()}/odin-kept-${std.sync.next_unique_id()}-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(folder) ?? ()
+        let lines = std.bytes.Bytes.new()
+        lines.push_str("What Odin keeps, version 2        ")
+        // The sum is the one that the standard has for these three letters.
+        push_line(mut lines, 1, Place { origin: 2, box: 1, size: 3, at: 0, sum: 0x44BC2CF5AD770999 })
+        std.sys.Fs.write("$folder/list", lines.into_vec()) ?? ()
+        std.sys.Fs.write("$folder/1.box", b"abc".to_vec()) ?? ()
+        let b = Boxes {}
+        b.be_in(folder)
+        assert b.find(1) is .Some((bytes, _)) && bytes.view_of() == b"abc"
+        b.close()
+        std.sys.Fs.remove_tree(folder) ?? ()
+    }
+}
+
 test "a box with the last number does not trap" {
     provide { std.sys.Host } {
         let folder = "${std.sys.temp_dir()}/odin-lastbox-${std.sync.next_unique_id()}-${std.sys.Clock.now()}"
@@ -493,8 +515,11 @@ test "how long answers stay fresh" {
         // A file that somebody broke has numbers that are not of this world.
         let bad = Stored { came: std.i64.MIN, stale: std.i64.MIN, ..s.clone() }
         assert !bad.will_do("", now) && !bad.will_do("max-age=1", now) && !bad.will_do("max-stale", now)
-        let far = Stored { came: std.i64.MAX, stale: std.i64.MAX, ..s.clone() }
-        assert far.will_do("", now) && far.will_do("max-stale", now)
+        // It came when the clock was two hours ahead, or is broken in the other direction.
+        for came in [now + 7200, std.i64.MAX] {
+            let far = Stored { came, stale: came.saturating_add(40), ..s.clone() }
+            assert !far.will_do("", now) && !far.will_do("max-stale", now)
+        }
     }
 
     // When there is no more room, what nobody used for the longest time goes.
@@ -538,6 +563,25 @@ test "hosts that want https" {
             ("http://b.example/", "https://b.example/"), ("http://x.b.example/", "http://x.b.example/"), ("http://nota.example/", "http://nota.example/"),
             ("http://localhost:3000/", "http://localhost:3000/"), ("http://1.2.3.4/", "http://1.2.3.4/"),
         ] { assert goes(net, try Quest.document(trip(from), .None, .None)) == to }
+        // The user may go on without encryption where the server speaks no TLS, or where nobody is at the usual port. Not to one of these, though.
+        for (address, why, way) in [
+            ("https://printer:8080/a?b", NO_TLS, "http://printer:8080/a?b"), ("https://printer.local", "connection refused", "http://printer.local/"), ("https://router.example/", "connection refused", "http://router.example/"),
+            ("https://printer:8080/", "connection refused", ""), ("https://printer/", "its certificate has expired", ""), ("http://printer/", "connection refused", ""), ("https://x.a.example/", NO_TLS, ""), ("https://b.example/", "connection refused", ""),
+        ] { assert net.plain_way(address, "Could not connect to ${at(address).host ?? ""}: $why") == way }
+        assert net.plain_way("https://printer/", "Could not connect to other.example: $NO_TLS") == ""
+        // Whoever did so goes over HTTPS first again on another network.
+        let network = Network {}
+        network.note(net, SECOND, .Some([std.sys.Ipv4Addr.from_bits(1)]))
+        net.allow_http("site.example", 0)
+        for (address, is_known) in [(1u32, true), (2, false)] {
+            network.note(net, SECOND, .Some([std.sys.Ipv4Addr.from_bits(address)]))
+            assert std.sync.Shared.with_mutex(net.state, { mut s => s.plain.is_empty() }) != is_known
+        }
+        // What a page at http: loads from there, or shows in a frame, tells nobody that somebody has been there before.
+        let plain = Document.of(at("http://website.example/"), .Public)
+        assert goes(net, try Quest.of(page.Request { mode: .NoCors, purpose: .Image, ..request(1, "http://a.example/x.png") }, plain)) == "http://a.example/x.png"
+        let around = Around { origins: [plain.origin.clone()], top: plain.top.clone(), space: .Public, embedder: .Anything }
+        assert goes(net, try Quest.document(trip("http://a.example/x"), .Some(plain), .Some(around))) == "http://a.example/x"
         net.take_strictness(at("https://a.example"), strictly("max-age=0"), now, .Public)
         assert !net.is_strict("a.example") && net.strict_hosts().len() == 1
         for (first, want) in [("max-age=1000", true), ("max-age=0", false), ("includeSubDomains", false)] {
@@ -696,6 +740,37 @@ test "what waits for a server goes out in the order in which the page asked, and
     }
 }
 
+test "two hundred requests in a row open one poller" {
+    provide { std.sys.Host, std.os.Libc, odin.Win32, Names, std.tasks.PoolTasks } {
+        assert online { net, mut l, site, seen =>
+            // Count serial requests, not the Windows proxy job that starts with the loop.
+            let _ = net.look_for_ways()
+            net.watch(true, HOLD_SENT, 0, 0)
+            let opened = 0u64
+            for i in 0..200u64 {
+                while std.sync.Shared.with_mutex(net.state, { mut s => s.jobs.len_linear() }) != 0 { std.tasks.sleep(std.time.millis(1)) ?? () }
+                net.navigate(1, .None, trip("$site/$i"))
+                // Every give_word rings the bell. Only a new poller has never heard it.
+                loop {
+                    let held = std.sync.Shared.with_mutex(net.state, { mut s =>
+                        for j in s.jobs.view_linear() { if j.holding == HOLD_SENT && j.waker is .Some(w) { return Option<(u64, u64)>.Some((j.key, w.signal_count())) } }
+                        Option<(u64, u64)>.None
+                    })
+                    if held is .Some((key, rings)) {
+                        if rings == 0 { opened += 1 }
+                        assert net.give_word(key, HOLD_SENT, .Go)
+                        break
+                    }
+                    wait_more(net, mut l)
+                }
+                assert finish(net, mut l, 1, 0).body == "ok"
+            }
+            assert count(seen).0 == 200
+            assert opened == 1
+        }
+    }
+}
+
 test "a request that somebody holds back waits for its word" {
     provide { std.sys.Host, std.os.Libc, odin.Win32, Names, std.tasks.PoolTasks } {
         assert online { net, mut l, site, seen =>
@@ -820,13 +895,13 @@ test "a server that closed the connection" {
             assert ask(net, mut l, request(4, "$site/")).body == "ok" && count(seen).1 == 4
 
             // The server reads the whole request and hangs up without a word.
-            for (method, tries) in [("GET", 2u64), ("POST", 1)] {
+            for (method, tries) in [("GET", 2u64), ("PUT", 2), ("POST", 1)] {
                 for used in [true, false] {
                     if used { let _ = ask(net, mut l, request(6, "$site/")) }
                     let before = count(seen).0
                     let r = request(7, "$site/say?raw=")
                     r.method = method.clone()
-                    if method == "POST" { r.body = std.bytes.of_str("buy") }
+                    if method != "GET" { r.body = std.bytes.of_str("buy") }
                     assert ask(net, mut l, move r).failed != "" && count(seen).0 == before + (if used { tries } else { 1 })
                 }
             }
@@ -932,7 +1007,7 @@ test "what needs no server" {
         let dir = std.r#test.TempDir.new()?
         let path = slashed(dir.path())
         let at = file_address(path)
-        for (name, text) in [("a b.html", "<p>page"), ("s.css", "p {}"), ("notes.txt", "secret"), ("subs.vtt", "WEBVTT\n"), ("i.svg", "<svg/>"), ("<b>&.html", ""), ("LICENSE", "<b>Free\tfor ä"), ("x.zip", "PK\u{3}"), ("run.sh", "ls")] {
+        for (name, text) in [("a b.html", "<p>page"), ("s.css", "p {}"), ("notes.txt", "secret"), ("subs.vtt", "WEBVTT\n"), ("i.svg", "<svg/>"), ("<b>&.html", ""), ("LICENSE", "<b>Free\tfor ä"), ("x.zip", "PK\u{3}"), ("run.sh", "ls"), ("film.mov", "0123456789")] {
             std.sys.Fs.write("$path/$name", std.bytes.of_str(text)) ?? ()
         }
         std.sys.Fs.create_dir("$path/more") ?? ()
@@ -951,6 +1026,14 @@ test "what needs no server" {
                 let a = ask(net, mut l, move r)
                 assert (a.failed == "") == good && (a.head.visibility is .Opaque) == good
             }
+            // A film comes in the parts that the page asks for, however large it is.
+            for (range, want, part) in [("bytes=0-3", "0123", Option<(u64, u64)>.Some((0, 10))), ("bytes=8-99", "89", .Some((8, 10))), ("bytes=10-", "", .None)] {
+                let a = ask(net, mut l, page.Request { mode: .NoCors, purpose: .Media, headers: [("Range", range.clone())], ..request(1, "$at/film.mov") })
+                assert a.body == want && a.head.part == part && (a.failed == "") == part.is_some()
+            }
+            net.navigate(2, .Some(1), page.Navigation { download: .Some(""), ..trip("$at/film.mov") })
+            let saved = finish(net, mut l, 2, 0)
+            assert saved.failed == "" && saved.body == "0123456789"
             net.set_page_cookie(1, "a=1")
             assert net.page_cookies(1).text == "" && net.cookies().is_empty()
             assert net.move_page(1, "$at/a%20b.html#y") && !net.move_page(1, "$at/notes.txt")
@@ -959,6 +1042,8 @@ test "what needs no server" {
             // Windows has no such names.
             assert std.os.windows() || list.contains("%3Cb%3E%26.html\">&lt;b>&amp;.html</a>")
             assert open(net, mut l, 1, "$at/none").failed.starts_with("Could not open $path/none: ")
+            let shown = open(net, mut l, 1, "$at/film.mov")
+            assert shown.failed == "" && shown.body == "" && header(shown.head.headers, "content-type") == .Some("video/quicktime")
             // Text has all sorts of names.
             for (name, want) in [("LICENSE", "text/plain"), ("run.sh", "text/plain"), ("x.zip", "application/zip")] { assert header(open(net, mut l, 1, "$at/$name").head.headers, "content-type") == .Some(want.clone()) }
             assert open(net, mut l, 1, "file://server/share").failed != "" && open(net, mut l, 1, "$at/a%00b").failed != ""
@@ -969,10 +1054,12 @@ test "what needs no server" {
             for bad in ["$at/s.css", "about:blank", "ftp://localhost/", "javascript:1", "view-source:$site", "blob:$site/1", "data:nothing"] {
                 assert ask(net, mut l, request(2, bad)).failed != ""
             }
-            for bad in ["$at/a%20b.html", "data:text/html,x"] {
-                net.navigate(2, .Some(1), trip(bad))
-                assert finish(net, mut l, 2, 0).failed.starts_with("Websites can't open")
+            for (address, why) in [("$at/a%20b.html", "Websites can't open files"), ("data:text/html,x", "Websites can't open data: addresses")] {
+                net.navigate(2, .Some(1), trip(address))
+                assert finish(net, mut l, 2, 0).failed.starts_with(why)
             }
+            net.navigate(2, .Some(1), trip("data:application/zip,PK"))
+            assert finish(net, mut l, 2, 0).body == "PK" && net.space(2) == net.space(1)
             assert count(seen).0 == 1
             // Somebody else may have written what an address says: in the browser of a person that reaches nothing at home. A file does, and what a test wrote.
             for (address, who, want) in [("data:text/html,x", Who { is_users: true }, Space.Public), ("data:text/html,x", Who {}, .Local), ("$at/a%20b.html", Who { is_users: true }, .Local)] {
@@ -981,6 +1068,43 @@ test "what needs no server" {
             }
         }
         dir.close_quiet()
+    }
+}
+
+test "a page may not lead a tab to a showing data: address, but to a file in one, and to a frame" {
+    provide { std.sys.Host, std.os.Libc, odin.Win32, Names, std.tasks.PoolTasks } {
+        assert online { net, mut l, site, _seen =>
+            let _ = open(net, mut l, 1, "$site/")
+            for address in ["data:text/html,x", "data:text/html;charset=utf-8,<p>x"] {
+                net.navigate(2, .Some(1), trip(address))
+                assert finish(net, mut l, 2, 0).failed == "Websites can't open data: addresses"
+            }
+            net.navigate(2, .Some(1), trip("data:application/zip,PK"))
+            let file = finish(net, mut l, 2, 0)
+            assert file.failed == "" && file.body == "PK" && net.space(2) == net.space(1)
+            net.navigate_frame(3, 1, 1, trip("data:text/html,<p>x"))
+            assert finish(net, mut l, 3, 0).body == "<p>x" && net.space(3) == net.space(1)
+        }
+    }
+}
+
+test "a data: document at the top of a person's tab stays public from home or the menu" {
+    provide { std.sys.Host, std.os.Libc, odin.Win32, Names, std.tasks.PoolTasks } {
+        assert online { net, mut l, site, _seen =>
+            let _ = open(net, mut l, 1, "$site/")
+            assert net.space(1) == .Local
+            let who = Who { is_users: true }
+            // Its link was opened by the menu: the page at home is only kept.
+            let led = net.initiator(1) ?? return
+            net.navigate(2, .None, trip("data:text/html,<p>menu"), who, false, false, .Some(led))
+            assert finish(net, mut l, 2, 0).body == "<p>menu" && net.space(2) == .Public
+            // A page at home led to a data: file at the top of the same tab.
+            net.navigate(2, .Some(1), trip("data:application/zip,PK"), who)
+            assert finish(net, mut l, 2, 0).body == "PK" && net.space(2) == .Public
+            // In a test it has the reach of the page that led there.
+            net.navigate(2, .Some(1), trip("data:application/zip,PK"), Who {})
+            assert finish(net, mut l, 2, 0).body == "PK" && net.space(2) == .Local
+        }
     }
 }
 
@@ -1165,7 +1289,7 @@ test "a name and a password go where they belong" {
             let _ = ask(net, mut l, request(2, "$other$path"))
             assert field(last(seen), "authorization") == ""
             // A wrong one is asked for once more, not for ever.
-            net.set_login(site, "me", "wrong")
+            net.set_login(site, "me", "wrong", 0)
             assert ask(net, mut l, request(3, "$site$path")).head.status == 401 && count(seen).0 == 7
             assert ask(net, mut l, request(4, "$site$path")).head.status == 401 && count(seen).0 == 8
             // Nor do they go along for another user, and they go with that one.
@@ -1177,8 +1301,17 @@ test "a name and a password go where they belong" {
             net.drop_user(7)
             net.navigate(8, .None, trip("$site$path"), Who { user: 7 })
             assert finish(net, mut l, 8, 0).head.status == 401
+            // Those that a script names are for its own user as well.
+            net.navigate(8, .None, trip("$site/"), Who { user: 7 })
+            assert finish(net, mut l, 8, 0).head.status == 200
+            net.fetch(8, request(5, "${site.replace("//", "//me:pass%20word@")}$path"))
+            assert finish(net, mut l, 8, 5).body == "in"
+            for (user, status) in [(7u32, 200u16), (0, 401)] {
+                net.navigate(8, .None, trip("$site$path"), Who { user })
+                assert finish(net, mut l, 8, 0).head.status == status
+            }
             // Whoever is a guest in the page of another website isn't known there.
-            net.set_login(other, "me", "pass word")
+            net.set_login(other, "me", "pass word", 0)
             for credentials in [page.Credentials.Include, .SameOrigin] {
                 let _ = ask(net, mut l, page.Request { credentials, mode: .NoCors, ..request(2, "$other$path") })
                 assert field(last(seen), "authorization") == ""
@@ -1191,7 +1324,7 @@ test "a server that keeps asking with Digest is answered a few times, not for ev
     provide { std.sys.Host, std.os.Libc, odin.Win32, Names, std.tasks.PoolTasks } {
         assert online { net, mut l, site, seen =>
             let _ = open(net, mut l, 1, "$site/")
-            net.set_login(site, "me", "pass")
+            net.set_login(site, "me", "pass", 0)
             let head = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"r\", nonce=\"n\", qop=\"auth\"\r\nContent-Length: 0\r\n\r\n"
             let a = ask(net, mut l, request(1, "$site${say([("raw", head)])}"))
             assert a.head.status == 401 && count(seen).0 == 4

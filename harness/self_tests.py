@@ -110,20 +110,22 @@ def test_lint_ratchet() -> None:
 def test_kept_guard_catches_missing_type() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = pathlib.Path(td)
-        (root / "kept_tests.blood").write_text(
+        (root / "profile").mkdir()
+        (root / "browser").mkdir()
+        (root / "profile/kept_tests.blood").write_text(
             'assert is_read<Vec<(net.Cookie, i64)>>("00")\n'
             'assert is_read<Vec<(net.Cookie, i64, str)>>("00")\n'
             'assert (CACHE_FORMAT, DB_FORMAT, FILE_FORMAT, SERVICE_FORMAT) == (1, 1, 1, 3)\n',
             encoding="utf-8",
         )
-        (root / "profile.blood").write_text(
+        (root / "profile/profile.blood").write_text(
             "fn load() { let _ = unpack<BrandNewStruct>([]) }\n",
             encoding="utf-8",
         )
-        (root / "databases.blood").write_text("priv const DB_FORMAT: u32 = 1\n", encoding="utf-8")
-        (root / "caches.blood").write_text("priv const CACHE_FORMAT: u32 = 1\n", encoding="utf-8")
-        (root / "files.blood").write_text("priv const FILE_FORMAT: u32 = 1\n", encoding="utf-8")
-        (root / "service.blood").write_text("priv const SERVICE_FORMAT: u32 = 3\n", encoding="utf-8")
+        (root / "profile/databases.blood").write_text("priv const DB_FORMAT: u32 = 1\n", encoding="utf-8")
+        (root / "profile/caches.blood").write_text("priv const CACHE_FORMAT: u32 = 1\n", encoding="utf-8")
+        (root / "profile/files.blood").write_text("priv const FILE_FORMAT: u32 = 1\n", encoding="utf-8")
+        (root / "browser/service.blood").write_text("priv const SERVICE_FORMAT: u32 = 3\n", encoding="utf-8")
         ok, details, bugs, _ = check_persistence_tree(root)
         _assert(not ok, "s03_kept_guard must FAIL when BrandNewStruct is missing from kept_tests.blood")
         _assert(any("BrandNewStruct" in d for d in details), f"expected BrandNewStruct in details: {details}")

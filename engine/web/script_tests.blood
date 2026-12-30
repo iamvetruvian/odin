@@ -70,9 +70,13 @@ priv fn Stage.after(mut s: Stage, r: js.Outcome) {
 /// Does the next thing. Answers whether there was one before `end`.
 priv fn Stage.turn(mut s: Stage, end: f64) -> bool {
     // Nobody paints here, so nothing waits for a frame to begin.
-    s.p.css.begin_moves()
+    begin_moves(mut s.p)
     while js.run_job(mut s.p) is .Some(r) { s.after(r) }
     s.serve()
+    if s.p.first.pop_front() is .Some(.Call { f, this, args }) {
+        s.call(f, this, args)
+        return true
+    }
     if s.p.tasks.pop_front() is .Some(.Call { f, this, args }) {
         s.call(f, this, args)
         return true
@@ -144,7 +148,7 @@ priv fn Stage.serve(mut s: Stage) {
 }
 
 priv fn Stage.hear(mut s: Stage, m: page.In) {
-    if m is .Leave(what) { s.call(s.p.web.hooks[Hook.index(.Leave)], js.UNDEFINED, [text_value(mut s.p, match what { .Ask => "ask", .Go => "go", .Rest => "rest", .Back => "back" })]) }
+    if m is .Leave(what) { s.call(s.p.web.hooks[Hook.index(.Leave)], js.UNDEFINED, [text_value(mut s.p, match what { .Ask => "ask", .Go => "go", .Rest => "rest", .Back => "back", .Done => "done" })]) }
     else if user_did(mut s.p, m) is .Some(r) { s.after(r) }
     s.serve()
 }
@@ -591,12 +595,12 @@ test "what other browsers have, too, though there is little behind it here" {
         navigator.storage.estimate().then(x => console.log(x))
         navigator.clipboard.write([new ClipboardItem({ 'text/html': new Blob(['<b>x</b>y']) })]).then(() => console.log('copied'))
         navigator.webkitTemporaryStorage.queryUsageAndQuota((used, room) => console.log(used, room))
-        navigator.userAgentData.getHighEntropyValues(['bitness', 'x']).then(x => console.log(navigator.connection.effectiveType, Object.keys(x), x.brands.length === navigator.userAgentData.brands.length && /Not.A.Brand/.test(x.brands.at(-1).brand)))
+        navigator.userAgentData.getHighEntropyValues(['bitness', 'x']).then(x => console.log(navigator.connection.effectiveType, Object.keys(x), x.brands.length === navigator.userAgentData.brands.length && Object.isFrozen(x.brands) && /Not.A.Brand/.test(x.brands.at(-1).brand)))
     "##) == "true true function 4 function\ndenied b true false true\ntrue,false,true,trueh25 false,true,true,true3\n4g ['brands', 'mobile', 'platform', 'bitness'] true\ncopied\n{quota: 10737418245, usage: 5}\n5 10737418245"
 }
 
 test "navigator.mediaCapabilities says what plays, and what was wrong with a question" {
-    assert says(r##"
+    let source = r##"
         const { mediaCapabilities: mc } = navigator, film = (contentType, more) => ({ contentType, width: 1920, height: 1080, bitrate: 2e6, framerate: 30, ...more }), H264 = 'video/mp4; codecs="avc1.64001F"'
         const ask = (how, what) => mc[how](what).then(x => [x.supported, x.smooth, x.powerEfficient].map(Number).join(''), e => e.name)
         const play = (type, video, audio) => ask('decodingInfo', { type, video, audio }), hear = (type, contentType) => play(type, undefined, { contentType })
@@ -609,7 +613,14 @@ test "navigator.mediaCapabilities says what plays, and what was wrong with a que
           mc.decodingInfo({ type: 'file', video: film(H264), keySystemConfiguration: { keySystem: 'x' } }).then(x => `${x.supported} ${x.keySystemAccess} ${x.configuration.video.width}`),
         ]
         Promise.all(all.map(x => x.catch(e => e.name))).then(x => console.log(x.join(' ')))
-    "##) == "${if std.os.macos() { "111 111" } else { "110 100" }} 000 000 111 111 000 110 000 110 110 000 111 111 110${" TypeError".repeat(9)} false null 1920"
+    "##
+    // A Mac has a chip for the first two.
+    for (mac, films) in [(false, "110 100"), (true, "111 111")] {
+        let s = Stage.new("<body>")
+        s.p.view.mac = mac
+        s.run(source)
+        assert std.text.join(s.said, "\n") == "$films 000 000 111 111 000 110 000 110 110 000 111 111 110${" TypeError".repeat(9)} false null 1920"
+    }
 }
 
 test "what is put into another document comes without the fragment around it, and a node can take its own place" {
@@ -872,10 +883,27 @@ test "which options belong to a select, and which of them it shows" {
         s.append(document.createElement('hr'))
         s.lastChild.append(make('6', true))
         console.log(said())
+        const all = () => `${s.length} ${s.options.length} ${s.selectedIndex} ${s.options.selectedIndex} ${s[3]?.value} ${s[4]}`, seen = [all()]
+        s.add(make('7', true)), seen.push(all()), s.remove(1), seen.push(all()), s.remove(9), s.remove(-1), s.selectedIndex = -1, seen.push(all()), s.length = 1, seen.push(all())
+        console.log(seen.join())
         console.log(new DOMParser().parseFromString('<a>', 'text/html').baseURI, document.baseURI, new Document().createElement('a:b').localName)
         for (const x of [' x', '', ':', 'x!']) try { location.protocol = x } catch (e) { console.log(e.name) }
         try { location.reload.call(null) } catch (e) { console.log(e.name, Object.getOwnPropertyDescriptor(DOMPoint.prototype, 'x').get.name) }
-    "##) == "3 3 1 4 4 1\n4 4 1\nhttps://a.example/dir/page?q#top https://a.example/b/ a:b\nSyntaxError\nSyntaxError\nSyntaxError\nSyntaxError\nTypeError get x"
+    "##) == "3 3 1 4 4 1\n4 4 1\n4 4 0 0 35 undefined,5 5 4 4 35 [object HTMLOptionElement],4 4 3 3 7 undefined,4 4 -1 -1 7 undefined,1 1 0 0 undefined undefined\nhttps://a.example/dir/page?q#top https://a.example/b/ a:b\nSyntaxError\nSyntaxError\nSyntaxError\nSyntaxError\nTypeError get x"
+}
+
+test "the options of a list of suggestions are counted, too, as they come and go" {
+    assert says_in("<body><datalist id=l><option value=1></option><div><option value=2></option></div></datalist>", r##"
+        const all = l.options, said = () => `${all.length} ${[...all].map(x => x.value)} ${all[1]?.value}`
+        console.log(said()), l.append(Object.assign(document.createElement('option'), { value: 3 })), console.log(said()), l.firstChild.remove(), console.log(said()), l.replaceChildren(), console.log(said())
+    "##) == "2 1,2 2\n3 1,2,3 2\n2 2,3 3\n0  undefined"
+}
+
+test "a fieldset has an image button among its elements, and its form doesn't" {
+    assert says_in("<body><form id=f><fieldset id=s><input type=image id=i><input id=a><fieldset id=n><button id=b></button></fieldset><img><label></label></fieldset></form>", r##"
+        const ids = l => [...l].map(x => x.id).join('')
+        console.log(ids(s.elements), ids(n.elements), ids(f.elements), s.elements.namedItem('i') === i, f.elements.namedItem('i'))
+    "##) == "ianb b sanb true null"
 }
 
 test "functions of the window are for windows" {
@@ -1142,6 +1170,17 @@ test "a mutation observer can go with the last element that it watches" {
     assert s.said == ["still here"]
 }
 
+test "each mutation observer hears at its turn, in the order in which they were made, what there is for it by then" {
+    assert says_in("<body><p id=a></p><p id=b></p>", """
+        let k = 0
+        const see = (name, then) => new MutationObserver(all => { console.log(name, all.length); then?.() })
+        const one = see('one', () => { if (!k++) { b.title = 'x'; ended.disconnect(); console.log('took', taken.takeRecords().length) } })
+        const two = see('two'), ended = see('ended'), taken = see('taken')
+        for (const x of [taken, ended, two, one]) x.observe(x === two ? b : a, { attributes: true })
+        a.title = b.lang = 'y'
+        """) == "one 1\ntook 1\ntwo 2"
+}
+
 test "observers and forms" {
     let page_text = "<body><form id=f><input name=a value=1><select name=s><option>x<option selected>y</select></form><div id=d></div>"
     assert says_in(page_text, r##"
@@ -1171,6 +1210,28 @@ test "measuring time and animations" {
         seen.observe({ entryTypes: ['measure'] })
         setTimeout(() => { performance.measure('m', 'a'); console.log(performance.now() >= 20, Date.now() - performance.timeOrigin >= 20) }, 20)
     "##) == "true true\n['measure m 20']"
+}
+
+test "timeOrigin and getStats timestamps are in tenths, and the clock never runs backwards" {
+    let s = Stage.new("")
+    s.p.started = 1.0e12 + 0.037
+    s.p.now = s.p.started
+    s.p.vm.now = s.p.started
+    s.p.since = s.p.started
+    s.run(r##"
+        var origin = performance.timeOrigin, first = origin + performance.now(), stats = []
+        var tenths = Math.abs(origin * 10 - Math.round(origin * 10)) < 0.01
+        new RTCPeerConnection().getStats().then(all => {
+            const at = all.get('P').timestamp
+            stats = [Math.abs(at * 10 - Math.round(at * 10)) < 0.01, at >= origin]
+        })
+    "##)
+    assert s.p.vm.now == s.p.started
+    s.pass(s.p.started + 0.04)
+    s.run("var same = origin + performance.now(); console.log(same === first)")
+    s.pass(s.p.started + 0.19)
+    s.run("var second = origin + performance.now(); console.log(tenths, origin === 1000000000000, same === first, second > same, Math.abs(second - same - 0.1) < 0.01, Math.abs(Date.now() - second) <= 1, performance.timeOrigin === origin, stats.join())")
+    assert std.text.join(s.said, "\n") == "true\ntrue true true true true true true true,true"
 }
 
 test "what styles have in motion can be asked for" {
@@ -1307,6 +1368,24 @@ test "frames of a style sheet's animation have what is computed, and not what th
     assert says_in("<style>@keyframes m { 60% { left: 0 } } #a { animation: m 1s }</style><p id=a>", "a.className = 'x'; console.log(a.getAnimations()[0].effect.getKeyframes().map(x => x.offset).join())") == "0,0.6,1"
 }
 
+test "each of many animations of a style is about its element, whatever becomes of the others" {
+    assert says_in("<style>@keyframes m { from { opacity: 0 } to { opacity: 1 } } i, b::before { animation: m 10s paused linear; content: '' }</style>", r##"
+        document.body.innerHTML = '<i></i>'.repeat(90) + '<b></b>'
+        const all = document.getAnimations(), els = [...document.querySelectorAll('i')], b = document.querySelector('b')
+        for (const [i, a] of all.entries()) a.currentTime = i * 100
+        console.log(all.length, getComputedStyle(els[50]).opacity, getComputedStyle(b, '::before').opacity, all.every((a, i) => a.currentTime === i * 100 && a.playState === 'paused'))
+        for (const i of [3, 4]) els[i].style.animation = 'none'
+        all[7].effect.target = b
+        els[9].style.animationName = 'x'
+        console.log(all[4].playState, all[3].currentTime, all[9].playState, all[7].playState, all[7].currentTime, all[8].currentTime, document.getAnimations().length, els[7].getAnimations().length, b.getAnimations().length)
+        els[4].style.animation = ''
+        console.log(els[4].getAnimations()[0] === all[4], all[4].playState, els[4].getAnimations()[0].playState, all[90].playState, document.getAnimations().length)
+        all[7].effect.target = els[7]
+        all[7].currentTime = 5000
+        console.log(getComputedStyle(els[7]).opacity, els[7].getAnimations()[0] === all[7])
+    "##) == "91 0.5 0.9 true\nidle null idle paused 700 800 88 0 1\nfalse idle paused paused 89\n0.5 true"
+}
+
 test "getAnimations() has those that show something now or will by themselves, and of a pseudo-element" {
     assert says(r##"
         const el = document.body, all = (target, options) => target.getAnimations(options).length
@@ -1383,8 +1462,9 @@ test "WebAssembly rests while it computes" {
         const { exports: e } = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(atob('$SMALL_WASM'), c => c.charCodeAt(0))), { page: { ask: x => e.sum(0, 50000) } })
         const failure = f => { try { return f() } catch (e) { return `$${e}` } }
         console.log(e.sum(0, 60000), [e.sum(0, 50000), e.twice(1)].map(x => x + e.sum(0, 50000)).join(), failure(() => e.sum(65000, 60000)))
+        console.log(Object.values(e).filter(f => typeof f === 'function').map(f => f.name).join())
         """)
-    assert s.said == ["425 850,1275 RuntimeError: memory access out of bounds"] && s.p.vm.exec.fuel < 1_000_000
+    assert s.said == ["425 850,1275 RuntimeError: memory access out of bounds", "3,4,5,6,7,8,9"] && s.p.vm.exec.fuel < 1_000_000
 }
 
 /// The other module there.
@@ -2119,4 +2199,12 @@ test "a fixed buffer of a shared memory keeps its length after the memory grew" 
         console.log(first.byteLength, view.length, data.byteLength, new Uint8Array(first).length, new DataView(first).byteLength, second.byteLength, new Uint8Array(second).length, Object.isExtensible(view), new Blob([first]).size, new TextDecoder().decode(first).length)
         Promise.all([new Response(first).arrayBuffer(), crypto.subtle.digest('SHA-256', first)]).then(([r, d]) => console.log(r.byteLength, new Uint8Array(d).toHex().slice(0, 8)))
     "##) == "65536 65536 65536 65536 65536 131072 131072 false 65536 65536\n65536 de2f2560"
+}
+
+test "what doesn't fit into a message stays here, and the page goes on" {
+    assert says(r##"
+        const big = new Uint8Array(241 * 2 ** 20), said = f => { try { f(); return 'went' } catch (e) { return `${e.name}: ${e.message}` } }, channel = new BroadcastChannel('a')
+        console.log(said(() => channel.postMessage(1)), said(() => channel.postMessage(big)))
+        fetch('/up', { method: 'POST', body: big }).catch(e => console.log(e.name))
+    "##) == "went DataCloneError: Data cannot be cloned, out of memory.\nA request with more than 240 MB that the page made itself can't go out: https://a.example/up\nTypeError"
 }

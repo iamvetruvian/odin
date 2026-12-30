@@ -12,19 +12,24 @@ priv const HEVC: u32 = 0x6876_6331
 /// How MP4 files call a codec, or 0 for one that no chip is asked about.
 priv fn letters_of(c: media.Codec) -> u32 { match c { .H264 => 0x6176_6331, .Vp9 => 0x7670_3039, .Av1 => 0x6176_3031, .Hevc => HEVC, _ => 0 } }
 
-/// Whether films in HEVC play: each chip of Apple unpacks them, so scripts hear the same on every Mac. Without a window there are no trays for that.
-pub fn Page.has_hevc(p: Page) -> bool { p.view.mac && p.near.has_trays }
+/// Whether films in HEVC play. Scripts only hear so once some came out of the chip: websites send them at once then, and many have nothing else once that fails. But one that is there is tried before
+/// that, too. Without a window there are no trays for them.
+pub fn Page.hevc(p: Page) -> media.Plays { if !p.view.mac || !p.near.has_trays { .No } else if p.near.has_hevc { .Probably } else { .Unsaid } }
 
 /// Whether nothing but the chip can make the pictures of a film.
 fn Page.needs_chip(p: Page, i: u64) -> bool { p.reel_with(i, true) is .Some(r) && p.films.reels.cells[r].track(true) is .Some(t) && t.codec == .Hevc }
 
-/// Whether the pictures of a film from here on are better made by a chip. `runs_up`: it jumped between two pictures that stand alone. Our own code is there sooner then, since a
+/// Whether the pictures of a film from this one on, which stands alone, are better made by a chip. `runs_up`: it jumped between two pictures that stand alone. Our own code is there sooner then, since a
 /// chip answers for each picture on the way, and gets the film with the next one that stands alone.
-fn Page.wants_chip(p: Page, i: u64, t: media.Track, runs_up: bool) -> bool {
+fn Page.wants_chip(p: Page, i: u64, t: media.Track, first: [u8], runs_up: bool) -> bool {
     if t.codec == .Hevc { return true }
+    if t.codec == .Vp9 && !is_usual_vp9(first) { return false }
     let x: view Player = p.films.players[i]
     !runs_up && !x.lost_chip && x.suits_chip && t.turn == 0 && p.shows_below() == x.node && p.films.below.planes && p.films.below.aim.width == 0 && p.near.chips is .Some(all) && all.contains(letters_of(t.codec))
 }
+
+/// Whether what `vp9_setup` says is true of a picture that stands alone: its profile is 0.
+priv fn is_usual_vp9(data: [u8]) -> bool { !data.is_empty() && data[0] & 0x30 == 0 }
 
 /// A picture that our own code made of a film lies in a tray, as it was unpacked or not. With the first such one the page asks what a chip here can do.
 fn Page.note_tray(mut p: Page, i: u64, t: Tray) {

@@ -58,7 +58,10 @@ LINE_EXCLUSIONS: dict[str, list[re.Pattern[str]]] = {
 
 CACHE_HEADER_OLD = "What Hemoglobin keeps, version 1        "
 CACHE_HEADER_NEW = "What Odin keeps, version 1              "
+CACHE_HEADER_V2_OLD = "What Hemoglobin keeps, version 2        "
+CACHE_HEADER_V2_NEW = "What Odin keeps, version 2              "
 assert len(CACHE_HEADER_OLD) == 40 and len(CACHE_HEADER_NEW) == 40
+assert len(CACHE_HEADER_V2_OLD) == 40 and len(CACHE_HEADER_V2_NEW) == 40
 
 
 def load_config(root: pathlib.Path) -> dict[str, str]:
@@ -97,6 +100,7 @@ def build_rules(cfg: dict[str, str]) -> list[tuple[re.Pattern[str], str]]:
     raw_rules: list[tuple[str, str]] = [
         # 1. Fixed-width disk cache header (MUST stay exactly 40 bytes).
         (re.escape(CACHE_HEADER_OLD), CACHE_HEADER_NEW),
+        (re.escape(CACHE_HEADER_V2_OLD), CACHE_HEADER_V2_NEW),
         # 2. X11 WM_CLASS literal.
         (re.escape(r'b"hemo\0Hemoglobin\0"'), lambda _m: f'b"{cli}\\0{display}\\0"'),
         # 3. User-Agent / UA-CH brand matching (kept in exact lockstep).
@@ -136,8 +140,8 @@ def build_rules(cfg: dict[str, str]) -> list[tuple[re.Pattern[str], str]]:
         # 8. Environment variables & X11 atoms.
         (r"\bHEMO_([A-Z0-9_]+)\b", rf"{env}_\1"),
         # 9. macOS ObjC classes, selectors & keys.
-        (r"\bHemo(View|Head|Sense|Share|Thing)\b", rf"{display}\1"),
-        (r"\bhemo(Beat|Bars|Offer|Pads|Looks|Turned|Pick|Wish|Check|Show|Late|Nowhere):", rf"{cli}\1:"),
+        (r"\bHemo(View|Head|Sense|Share|Thing|Servant)\b", rf"{display}\1"),
+        (r"\bhemo(Beat|Bars|Offer|Pads|Looks|Turned|Pick|Wish|Check|Show|Late|Nowhere|Served):", rf"{cli}\1:"),
         (r"\bhemoCover\b", f"{cli}Cover"),
         # 10. Harness lint baseline keys.
         (r"\|hemo\.", f"|{cli}."),

@@ -201,6 +201,8 @@ struct Load {
     script: Option<(js.Script, str)> = .None
     /// It is all here, but some of the letters that it shows aren't.
     lacks_letters: bool = false
+    /// It is a picture, and its head is here.
+    look: Option<Look> = .None
 }
 
 @derive(Eq)
@@ -650,6 +652,20 @@ priv fn Page.let_picture_go(mut p: Page, id: u32) {
     if move std.mem.replace(mut p.loader.paced[j].2, .None) is .Some(r) { p.out.push(.Fetch(move r)) }
 }
 
+/// Once the first words are there, the pictures that one could see already no longer wait for the head. The others still do.
+fn Page.let_seen_go(mut p: Page) {
+    if !p.timings.content || !p.loader.paced.any({ x => x.2.is_some() }) { return }
+    let held: Map<str, u64> = Map.new()
+    for j in 0..p.loader.paced.len() {
+        if p.loader.paced[j].2.is_some() && p.find_load(p.loader.paced[j].0) is .Some(i) && p.loader.loads[i].what is .Picture(address) { held.insert(address.clone(), j) }
+    }
+    for n in p.loader.shown.keys() {
+        let j = held.get_cloned(p.loader.shown.get_cloned(n) ?? "") ?? continue
+        if !p.is_near(dom.NodeId { i: n }, false, 0.0) { continue }
+        if move std.mem.replace(mut p.loader.paced[j].2, .None) is .Some(r) { p.out.push(.Fetch(Request { urgency: .First, ..r })) }
+    }
+}
+
 /// Whether what a script asks for is on its way already, or there. Then it gets that.
 pub fn Page.take_ahead(mut p: Page, r: Request) -> bool {
     if r.method != "GET" || !(r.cache is .Default) || !(r.redirect is .Follow) || r.headers.any({ h => !h.0.eq_ignore_ascii_case("accept") }) { return false }
@@ -735,7 +751,7 @@ priv fn Page.ask_ahead(mut p: Page, found: Vec<htm.Find>, blocked: bool) {
         if !p.would_allow(PolicyAsk { directive: directive_for(purpose), address: u.clone(), nonce: f.attr("nonce") ?? "", integrity: integrity.clone() }) { continue }
         if u.starts_with("data:") || u.starts_with("blob:") || purpose != .Image && p.loader.loads.any({ l => l.asked == u }) || p.loader.ahead.any({ l => l.asked == u }) { continue }
         let what: What = .Ahead { purpose, mode: how.mode, credentials: how.credentials, integrity: integrity.clone() }
-        let urgency: Urgency = if purpose == .Image && (f.attr("fetchpriority") ?? "").eq_ignore_ascii_case("high") { .First } else if purpose == .Script && (how.is_module || f.attr("async").is_some() || f.attr("defer").is_some()) { .Later } else { .Usual }
+        let urgency: Urgency = if purpose == .Image && (f.attr("fetchpriority") ?? "").eq_ignore_ascii_case("high") { .First } else if purpose == .Script && !how.is_module && (f.attr("async").is_some() || f.attr("defer").is_some()) { .Later } else { .Usual }
         let before = p.out.len()
         p.load(u, purpose, move what, Manner { holds: false, important: urgency == .First, urgency, policy: referrer_policy_in(f.attr("referrerpolicy") ?? ""), ..how }, integrity)
         if p.out.len() > before { p.put_first() }
@@ -771,8 +787,8 @@ fn Page.load_head(mut p: Page, i: u64, move h: Head) {
 }
 
 fn Page.load_body(mut p: Page, i: u64, move data: Vec<u8>, done: bool) {
-    if p.loader.loads[i].what is .Document { p.more_document(move data) } else { p.loader.loads[i].data.append_move(move data) }
-    if done && !p.begin_stream(i, true) { p.load_ended(i) } else if !done { let _ = p.begin_stream(i, false) }
+    if p.loader.loads[i].what is .Document { p.more_document(move data) } else { p.loader.loads[i].data.append_copy(data) }
+    if done && !p.begin_stream(i, true) { p.load_ended(i) } else if !done && !p.begin_stream(i, false) { p.see_head(i) }
 }
 
 fn Page.load_failed(mut p: Page, i: u64, move message: str) {
@@ -1095,11 +1111,14 @@ fn name_in(address: str) -> str {
     url.decoded(parts.try_pop() ?? "")
 }
 
-/// Makes the document around a picture, a film or a sound.
+/// Whether somebody opened a film or a sound by its own address, so that it plays without another word. In a frame it is part of a page.
+pub fn Page.is_player(p: Page) -> bool { p.loader.shape == .Film && p.opening.kind == .Page }
+
+/// Makes the document around a picture, a film or a sound. A tall picture keeps its height, to be read, as the row grows with it, but a film has its buttons at the lower edge.
 priv fn Page.begin_picture(mut p: Page, address: str) {
-    let (tag, how) = if p.loader.shape == .Picture { ("img", "") } else if p.loader.kind.starts_with("audio/") { ("audio", " controls autoplay") } else { ("video", " controls autoplay") }
+    let (tag, how, most) = if p.loader.shape == .Picture { ("img", "", "100%") } else if p.loader.kind.starts_with("audio/") { ("audio", " controls autoplay", "100%") } else { ("video", " controls autoplay", "100vh") }
     p.loader.parser.feed(
-        "<meta name=viewport content=\"width=device-width\"><title>${escaped(name_in(address))}</title><body style=\"margin: 0; height: 100vh; display: grid; place-items: center; background: #0e0e0e\"><$tag$how style=\"max-width: 100%; max-height: 100%\" src=\"${escaped(address)}\">")
+        "<meta name=viewport content=\"width=device-width\"><title>${escaped(name_in(address))}</title><body style=\"margin: 0; height: 100vh; display: grid; place-items: center; background: #0e0e0e\"><$tag$how style=\"max-width: 100%; max-height: $most\" src=\"${escaped(address)}\">")
 }
 
 /// Text as it stands in HTML.
@@ -1113,7 +1132,7 @@ priv fn Page.more_document(mut p: Page, move data: Vec<u8>) {
             if p.loader.parsing == .Hungry { p.loader.parsing = .Ready }
             if p.loader.parsing == .Blocked { p.look_ahead() }
         }
-        .Xml | .Script | .Sheets | .Picture | .Film => p.loader.whole.append_move(move data)
+        .Xml | .Script | .Sheets | .Picture | .Film => p.loader.whole.append_copy(data)
     }
 }
 
@@ -1362,6 +1381,7 @@ fn Page.look_around(mut p: Page) {
     p.load_styled()
     if !p.screen.looks { return }
     p.load_lazy()
+    p.let_seen_go()
     p.tell_in_view()
     if p.screen.picture == .None { return }
     p.screen.looks_ahead = true
@@ -1683,6 +1703,7 @@ pub fn Page.react(mut p: Page, styles: [dom.NodeId], leaves: bool) fails { js.Th
                 if p.css.cascade.has_schemes() || p.dom.attr_or_empty(n, "name").eq_ignore_ascii_case("color-scheme") { p.note_schemes() }
             }
             .Iframe | .Frame => p.took_frame(n, on)
+            .Marquee => web.took_marquee(mut p, n, on)
             .Embed | .Object => {
                 p.took_frame(n, on && p.dom.is_frame(n))
                 p.took_picture(n, false)

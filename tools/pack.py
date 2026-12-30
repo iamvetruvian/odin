@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Builds the browser and packs it for others: as an archive for ~/.local or /usr/local, and as an AppImage, one file that runs as it is.
 Both run on any Linux with glibc 2.34, from 2021, or later, and are for the processor that this runs on: x86-64 or arm64. On a Mac it makes
-Odin.app in a zip, for that version of macOS and later, and on Windows a zip with odin.exe.
+Odin.app in a zip, for that version of macOS and later, and on Windows a zip with odin.exe, for x86-64 or with --arm for ARM.
 
-    tools/pack.py [FOLDER]
+    tools/pack.py [FOLDER] [--arm] [--without-profile]
 
 Needs blood, clang, and on Linux mksquashfs from the package squashfs-tools. The part of the AppImage that mounts the file and starts what
 is in it is the runtime of the AppImage project; it is downloaded, and only taken with the checksum below.
@@ -34,9 +34,9 @@ SHA256 = {'x86_64': '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47e
 OLDEST = {'x86_64': (b'GLIBC_2.2.5\0', 0x09691A75), 'aarch64': (b'GLIBC_2.17\0', 0x06969197)}.get(CPU)
 # What tools/train.py found out about the program, so that clang can put what runs all the time together. An older clang than this can't read it, and Apple counts its own.
 CLANG = 17 if MAC else 20
-# Upstream `profile-14` PGO profiles were trained on pre-rebrand mangled symbols and do not apply after rebranding to `odin.*`.
+# Upstream `profile-16` PGO profiles were trained on pre-rebrand mangled symbols and do not apply after rebranding to `odin.*`.
 # Keep PROFILES empty (gracefully building without PGO) until Odin profiles are generated with `tools/train.py`.
-PROFILE = 'https://github.com/iamvetruvian/odin/releases/download/profile-14/'
+PROFILE = 'https://github.com/iamvetruvian/odin/releases/download/profile-16/'
 PROFILES = {}
 HERE = pathlib.Path(__file__).resolve().parent.parent
 SHARE = pathlib.Path('usr/share')
@@ -50,33 +50,43 @@ def runtime():
     return data
 
 
-def trained(folder):
-    """The options for a build with a profile. Without one the program does the same, only slower."""
+def trained(folder, cpu):
+    """The options for a build with a profile."""
     # What runs all the time on Windows is what does so on Linux.
-    name = 'odin-linux-x86_64.profdata.xz' if WINDOWS else f'odin-{platform.system()}-{CPU}.profdata.xz'.lower()
-    if not PROFILES.get(name):
+    if not fetched(f'odin-{"linux" if WINDOWS else platform.system()}-{cpu}.profdata.xz'.lower(), folder / 'profile'):
         return []
     here = int(re.search(r'version (\d+)', subprocess.run(['clang', '--version'], check=True, capture_output=True, text=True).stdout)[1])
     if here < CLANG:
-        print(f'Building without a profile: that takes clang {CLANG}, and this is {here}')
-        return []
-    try:
-        data = urllib.request.urlopen(PROFILE + name).read()
-    except OSError as error:
-        print(f'Building without a profile: {PROFILE}{name}: {error}')
-        return []
-    if hashlib.sha256(data).hexdigest() != PROFILES[name]:
-        sys.exit(f'{PROFILE}{name} is not the file it was')
-    (folder / 'profile').write_bytes(lzma.decompress(data))
+        stop(f'the profile takes clang {CLANG} and this is {here}')
     return ['--pgo', f'use={folder / "profile"}']
 
 
-def built(folder):
+def fetched(name, to):
+    """Puts there what tools/train.py made, unless somebody asked for a build without that."""
+    if not PROFILES:
+        return False
+    try:
+        data = urllib.request.urlopen(PROFILE + name).read()
+    except OSError as error:
+        stop(f'{PROFILE}{name} can\'t be fetched ({error})')
+    if hashlib.sha256(data).hexdigest() != PROFILES[name]:
+        sys.exit(f'{PROFILE}{name} is not the file it was')
+    to.write_bytes(lzma.decompress(data))
+    return True
+
+
+def stop(why):
+    """Without its profile the program does the same, only slower. Nobody would notice, so nobody gets that who didn't ask for it."""
+    sys.exit(f'::error::Nothing is built, as {why}: without its profile the program is slower, and only --without-profile makes such a one')
+
+
+def built(folder, cpu=CPU):
     """A release build. That for Linux has its relocations unpacked, as only glibc 2.36 and later can read them otherwise, and has in it what
     it needs of libgcc, as that is from GCC 12. Its constants stay where they are used: the loop of the interpreter has no registers for them."""
     odin = folder / ('odin.exe' if WINDOWS else 'odin')
     clang = clang_for_windows(folder) if WINDOWS else clang_for_all(folder)
-    build = subprocess.Popen(['blood', 'build', 'odin.main', '--lto', 'thin', *trained(folder), '-o', odin], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=HERE, env={**os.environ, 'BLOOD_CC': str(clang)})
+    for_arm = ['--target', 'aarch64-pc-windows-msvc'] if WINDOWS and cpu == 'aarch64' else []
+    build = subprocess.Popen(['blood', 'build', 'odin.main', *for_arm, '--lto', 'thin', *trained(folder, cpu), '-o', odin], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=HERE, env={**os.environ, 'BLOOD_CC': str(clang)})
     said = b''
     for line in build.stdout:
         sys.stdout.buffer.write(line)
@@ -97,9 +107,30 @@ def clang_for_all(folder):
     # nor all that isn't among the hottest, which LLVM makes small as well once a profile has more than 12,500 hot places. And in very large functions it
     # looks at what uses an address only up to 100 times, unless told otherwise: the interpreter of scripts read its largest lists by a detour by that.
     more = '-Wl,-mllvm,-pgso-cold-code-only -Wl,-mllvm,-cgp-max-address-users-to-scan=100000' + ('' if MAC else ' -static-libgcc -Wl,-z,nopack-relative-relocs -Wl,-mllvm,-disable-constant-hoisting')
+    # The linker of a Mac takes the list of what a start runs, and then of what else ever ran, as it is. Nearly all of that is the same on Linux, only that each name
+    # has a line in front here. A start from the disk reads 19 MB of the program with it, and 28 without.
+    if MAC and fetched('odin-linux-aarch64.order.xz', folder / 'order'):
+        (folder / 'order').write_text(re.sub('^(?=.)', '_', (folder / 'order').read_text(), flags=re.M))
+        more += ' -Wl,-order_file,"${0%/*}/order"'
     clang.write_text(f'''#!/bin/sh
 case " $* " in *" -c "*) exec clang "$@";; esac
 exec clang "$@" {more}
+''')
+    # The linker puts what runs most in front, by who calls whom. What it doesn't know that of, and what only a window needs, lies all over the other half of the
+    # program, that nobody ever runs, and each start had pieces from there in memory for it. So it links once more: what is hot, what a start with a window runs,
+    # what else ever ran, and the rest, each in the order that it chose. Some of these names are none for the linker, such as the seldom parts that LLVM splits off:
+    # they come last by themselves. No path that changes may stand in here, as Blood names the parts of the program after this file.
+    if not MAC and fetched(f'odin-linux-{CPU}.order.xz', folder / 'order'):
+        clang.write_text(f'''#!/bin/sh
+case " $* " in *" -c "*) exec clang "$@";; *" -flto=thin "*) ;; *) exec clang "$@" {more};; esac
+here=${{0%/*}}
+clang "$@" {more} -Wl,--thinlto-cache-dir="$here/made" -Wl,-Map="$here/map" || exit
+sed -n 's/.*:(\\.text\\.\\(.*\\))$/\\1/p' "$here/map" > "$here/names"
+awk 'NR == FNR {{ if ($0 == "") later = 1; else rank[$0] = 2 + later; next }}
+{{ name = $0; hot = sub(/^hot\\./, "", name); sub(/^unlikely\\./, "", name); plain = name; sub(/\\.llvm\\.[0-9]+$/, "", plain) }}
+{{ r = hot ? 1 : plain in rank ? rank[plain] : 4; all[r, ++n[r]] = name }}
+END {{ for (r = 1; r <= 4; r++) for (i = 1; i <= n[r]; i++) print all[r, i] }}' "$here/order" "$here/names" > "$here/all"
+exec clang "$@" {more} -Wl,--thinlto-cache-dir="$here/made" -Wl,--no-warn-symbol-ordering -Wl,--symbol-ordering-file="$here/all"
 ''')
     clang.chmod(0o755)
     return clang
@@ -229,7 +260,7 @@ def mac_app(folder, odin):
         if size > 128:
             (icons / f'icon_{size // 2}x{size // 2}@2x.png').write_bytes(picture)
     subprocess.run(['iconutil', '-c', 'icns', icons, '-o', app / 'Contents/Resources/Odin.icns'], check=True)
-    version = re.search(r'VERSION: str = "(.+)"', (HERE / 'browser.blood').read_text(encoding='utf-8'))[1]
+    version = re.search(r'VERSION: str = "(.+)"', (HERE / 'browser/browser.blood').read_text(encoding='utf-8'))[1]
     kinds = [
         ('Web page', 'Default', ['public.html', 'public.xhtml']), ('PDF document', 'Alternate', ['com.adobe.pdf']),
         ('Picture', 'Alternate', ['public.svg-image', 'public.png', 'public.jpeg', 'com.compuserve.gif', 'org.webmproject.webp', 'public.avif', 'com.microsoft.bmp', 'com.microsoft.ico']),
@@ -262,8 +293,8 @@ def box(name, value=b'', inner=(), is_text=False):
     return struct.pack('<HHH', 6 + len(out), len(value) // 2 if is_text else len(value), is_text) + out
 
 
-def dress(odin):
-    """Gives the program for Windows its icon, a name for lists of programs, and a start without a terminal."""
+def dress(odin, draws):
+    """Gives the program for Windows its icon, which `draws` draws, a name for lists of programs, and a start without a terminal."""
     import ctypes
     from ctypes import c_void_p, c_uint16, c_uint32
     kernel = ctypes.WinDLL('kernel32')
@@ -271,9 +302,9 @@ def dress(odin):
     kernel.BeginUpdateResourceW.argtypes = [ctypes.c_wchar_p, c_uint32]
     kernel.UpdateResourceW.argtypes = [c_void_p, c_void_p, c_void_p, c_uint16, ctypes.c_char_p, c_uint32]
     kernel.EndUpdateResourceW.argtypes = [c_void_p, c_uint32]
-    version = re.search(r'VERSION: str = "(.+)"', (HERE / 'browser.blood').read_text(encoding='utf-8'))[1]
+    version = re.search(r'VERSION: str = "(.+)"', (HERE / 'browser/browser.blood').read_text(encoding='utf-8'))[1]
     sizes = [16, 20, 24, 32, 40, 48, 64, 256]
-    pictures = [drawn(odin, size) for size in sizes]
+    pictures = [drawn(draws, size) for size in sizes]
     icons, group, about, manifest, any_language, english = 3, 14, 16, 24, 0, 0x409
     entries = b''.join(struct.pack('<BBBBHHIH', size % 256, size % 256, 0, 0, 1, 32, len(png), i + 1) for i, (size, png) in enumerate(zip(sizes, pictures)))
     a, b, c = map(int, version.split('.'))
@@ -322,7 +353,12 @@ def fill(app, odin):
 def main():
     options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     options.add_argument('folder', nargs='?', default='.')
-    out = pathlib.Path(options.parse_args().folder).resolve()
+    options.add_argument('--arm', action='store_true', help='the program for Windows on ARM; that for x86-64 lies in FOLDER already')
+    options.add_argument('--without-profile', action='store_true', help='a slower program, for a trial where the profile or a clang for it is missing')
+    asked = options.parse_args()
+    if asked.without_profile:
+        PROFILES.clear()
+    out = pathlib.Path(asked.folder).resolve()
     out.mkdir(parents=True, exist_ok=True)
     if MAC:
         archive = out / f'Odin-macos-{CPU}.zip'
@@ -332,10 +368,13 @@ def main():
         print(f'{archive}: {archive.stat().st_size / 1e6:.1f} MB')
         return
     if WINDOWS:
-        archive = out / 'odin-windows-x86_64.zip'
+        cpu = 'aarch64' if asked.arm else 'x86_64'
+        archive = out / f'odin-windows-{cpu}.zip'
         with tempfile.TemporaryDirectory() as folder, zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as packed:
-            odin = built(pathlib.Path(folder))
-            dress(odin)
+            # What is for ARM doesn't run here, so the other one draws its icon.
+            other = zipfile.ZipFile(out / 'odin-windows-x86_64.zip').extract('odin.exe', pathlib.Path(folder, 'x86_64')) if asked.arm else None
+            odin = built(pathlib.Path(folder), cpu)
+            dress(odin, other or odin)
             for file in odin, HERE / 'packaging/remove.ps1', *(HERE / name for _, name in LICENCES):
                 packed.writestr(zipfile.ZipInfo(file.name), file.read_bytes(), zipfile.ZIP_DEFLATED, 9)
         print(f'{archive}: {archive.stat().st_size / 1e6:.1f} MB')

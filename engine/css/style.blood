@@ -508,7 +508,7 @@ pub enum Composite { Add, Subtract, Intersect, Exclude }
 @derive(Copy, Eq, Hash, js.Builtins, css.Mix)
 pub enum Blend {
     Normal, Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight, Difference, Exclusion,
-    Hue, Saturation, Color, Luminosity, PlusDarker, PlusLighter,
+    Hue, Saturation, Color, Luminosity, PlusLighter,
 }
 
 @derive(Copy, Eq, Hash, js.Builtins, css.Mix)
@@ -1253,6 +1253,9 @@ pub fn Style.skips(s: Style) -> bool {
 /// Whether there is something, and it stands among what is before and behind it.
 fn Style.flows(s: Style) -> bool { s.display != .None && s.float == .None && !(s.position is .Absolute | .Fixed) }
 
+/// Whether it is out of the flow, hidden, and has no height: as good as gone. So `quiet_scripts.blood` closes places for ads.
+pub fn Style.is_gone(s: Style) -> bool { s.position is .Absolute | .Fixed && s.visibility == .Hidden && s.height == .Length(px(0.0)) }
+
 /// The same with the colours of another one.
 fn Style.colored_as(s: Style, x: Style) -> Style {
     Style {
@@ -1269,7 +1272,7 @@ pub fn Style.font(s: Style) -> font.Query {
     let angle = s.font_style.angle()
     font.Query {
         families: s.font_family, weight: (s.font_weight + 0.5).to_u16(), italic: angle > 0, lean: if angle == font.ITALIC { 0 } else { angle }, caps: s.caps.small(), stretch: s.font_stretch,
-        features: s.feature_set, axes: s.axis_set, without: s.plain_font, language: if s.language_override != 0 { s.language_override } else { s.language },
+        features: s.feature_set, axes: s.axis_set, without: s.plain_font, language: if s.language_override != 0 { s.language_override } else { font.in_fonts(s.language) },
         palette: s.palette_set, size_adjust: s.size_adjust, emoji: s.emoji,
     }
 }

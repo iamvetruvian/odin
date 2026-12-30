@@ -133,8 +133,15 @@ test "where lines may end" {
     assert shredded("ab-cd 2024-01 -5 a/b (c)(d) x&y", block()) == "ab-/cd/2024-/01/-5/a/b/(c)/(d)/x\u{a0}y"
     assert shredded("本日「本」、a本 a—b a…b", block()) == "本/日/「本」、/a/本/a/—/b/a…/b"
     assert shredded("ab\u{200b}cd ab\u{ad}cd", block()) == "ab/cd/ab|‐/cd"
-    // Wide spaces after an ordinary one can begin a line. They hang where nothing comes before them.
-    assert shredded("ab \u{3000}\u{3000} cd", block()) == "ab/\u{3000}\u{3000}/cd" && shredded("ab\u{3000}\u{3000} cd", block()) == "ab\u{3000}\u{3000}/cd"
+    // Before a space that doesn't break only behind a hyphen, as in the headlines of the Guardian.
+    assert shredded("ab–\u{a0}cd -\u{202f}5 x—\u{a0}y (z)\u{a0}!", block()) == "ab–/\u{a0}cd/-/\u{202f}5/x/—\u{a0}y/(z)\u{a0}!"
+    // Not in Hebrew. A dash in front of a word stays with it behind such a space, too, but not behind a wide one.
+    assert shredded("ט–\u{a0}b a\u{a0}–b a\u{202f}‐b a\u{2003}–b", block()) == "ט|–\u{a0}b/a\u{a0}–b/a\u{202f}‐b/a\u{2003}–/b"
+    // Wide spaces after an ordinary one can begin a line. They hang where nothing comes before them, and so does a space behind them.
+    assert shredded("ab \u{3000}\u{3000} cd", block()) == "ab/\u{3000}\u{3000} /cd"
+    assert shredded("ab\u{3000}\u{3000} cd", block()) == "ab\u{3000}\u{3000} /cd"
+    // Nor behind them before what never begins one, as in French that has a thin space before `!`.
+    assert shredded("ab\u{2009}! cd\u{3000}」 e\u{2003}f”\u{2003}“g”", block()) == "ab\u{2009}!/cd\u{3000}」/e\u{2003}/f”\u{2003}“g”"
     // Unicode's own ends of a line only say where one may end.
     assert shredded("ab\u{2028}cd \u{2029}ef\u{85}g", block()) == "ab\u{2028}/cd \u{2029}/ef\u{85}/g"
     assert shredded("ab,c", css.Style { word_break: .BreakAll, ..block() }) == "a/b,/c"
@@ -209,20 +216,60 @@ test "quotes are brackets in Chinese, and hyphens stay with the word after them"
 
 test "hyphens: auto divides words that don't fit" {
     let auto = css.Style { hyphens: .Auto, language: font.language("en"), ..block() }
-    assert shredded("an example, (regulation) x", auto) == "an/ex|‐/am|‐/ple,/(reg|‐/u|‐/la|‐/tion)/x"
+    // What comes to the next line is a word of its own: all of "regulation" could be divided before "la", too.
+    assert shredded("an example, (regulation) x", auto) == "an/ex|‐/am|‐/ple,/(reg|‐/ula|‐/tion)/x"
     assert shredded("Example example2 my_example", auto) == "Example/example2/my_example" && shredded("example", css.Style { language: 0, ..auto }) == "example"
     for (text, x, want) in [
-        ("an example", 90.0f32, "an exam|‐/ple"), ("an example", 70.0, "an ex|‐/ample"), ("an example", 50.0, "an/exam|‐/ple"),
-        // A word with parts in several elements is one.
-        ("r<b b>egu</b>lation", 60.0, "r|egu|‐/lation"), ("re<b b>gulation</b>", 90.0, "re|gula|‐/tion"),
+        ("an example x", 90.0f32, "an exam|‐/ple x"), ("an example x", 70.0, "an ex|‐/ample x"), ("an example x", 50.0, "an/exam|‐/ple x"),
+        // The last word goes to the next line as a whole, if it doesn't begin with an element.
+        ("an example. ", 90.0, "an/example."), ("an example<br><i i></i>", 90.0, "an/example"), ("an example<br>x", 90.0, "an exam|‐/ple/x"), ("an <b b>example</b>", 90.0, "an |exam|‐/ple"),
+        ("an in\u{ad}example", 100.0, "an in|‐/example"), ("an example<b b> </b>", 50.0, "an/exam|‐/ple"),
+        ("an example", 50.0, "an/exam|‐/ple"),
+        // Where an element begins in a word no line ends, and the rest is a word of its own: "ulation" is divided behind "ula", "egulation" would be behind "eg", too.
+        ("reg<b b>ulation</b>", 90.0, "reg|ula|‐/tion"), ("reg<b b>ulation</b>", 60.0, "reg|ula|‐/tion"), ("pho<b b>tographs</b>", 90.0, "pho|tographs"),
         // So it is with a sign after it that has no room.
         ("an <b b>example</b>: x", 100.0, "an |exam|‐/ple|: x"), ("an <b b>example</b>: x", 110.0, "an |example|:/x"), ("an <b b>example</b> x", 100.0, "an |example/x"),
-        // Soft hyphens are better.
-        ("exam\u{ad}ple regu<b b>lat\u{ad}ion</b>", 80.0, "exam|ple/regu|lat|‐/ion"),
+        // Soft hyphens are better, and so is a `<wbr>`.
+        ("exam\u{ad}ple regu<b b>lat\u{ad}ion</b>", 80.0, "exam|ple/regu|lat|‐/ion"), ("an in\u{ad}example x", 100.0, "an in|exam|‐/ple x"), ("an example<wbr> x", 90.0, "an/example| x"),
+        // With other signs in it or before it, it is no word.
+        ("an example+x b", 90.0, "an/example+x/b"), ("an example\u{2003}x", 90.0, "an exam|‐/ple\u{2003}x"), ("an #example b", 90.0, "an/#example/b"), ("an example's b", 90.0, "an/example's/b"),
     ] {
-        let t = draft("<html><div w>$text</div></html>", [("w", css.Style { width: width(x), ..auto }), ("b", css.Style { display: .Inline, ..auto })])
+        let t = draft("<html><div w>$text</div></html>", [("w", css.Style { width: width(x), ..auto }), ("b", css.Style { display: .Inline, ..auto }), ("i", css.Style { display: .Inline, ..auto })])
         assert text_of(t) == want
     }
+    assert text_of(draft("<html><div w>an example x</div></html>", [("w", css.Style { width: width(90.0), white_space: .BreakSpaces, ..auto })])) == "an exam|‐/ple x"
+    // An element with padding ends in a word that has room without that.
+    let t = draft("<html><div w><b p>an example</b> x</div></html>", [("w", css.Style { width: width(104.0), ..auto }), ("p", css.Style { display: .Inline, padding: css.all_edges(css.px(4.0)), ..auto })])
+    assert text_of(t) == "an exam|‐/ple| x"
+    // Lines of about the same length and lines without a lone word at the end may have hyphens, but not two in a row before the last one, if there is another way.
+    for (text, x, how, want) in [
+        ("an example of the regulation of trade in it", 175.0f32, css.TextWrap.Balance, "an example of/the regulation/of trade in it"), ("Government announces extraordinary measures against international corporations", 245.0, .Balance, "Government announces/extraordinary measures/against interna|‐/tional corporations"),
+        ("regulation information regulation an", 165.0, .Pretty, "regulation/information/regulation an"), ("regulation information regulation an", 165.0, .Auto, "regulation in|‐/formation regu|‐/lation an"),
+        ("the implementation every of", 135.0, .Pretty, "the imple|‐/mentation/every of"),
+        ("an exam\u{ad}ple of a regu\u{ad}lation of it", 115.0, .Pretty, "an exam|ple/of a/regu|lation/of it"),
+        // Where a line ends in a word only what comes before that counts as one: "transfor-mation" would be better here, but "transforma" isn't divided there.
+        ("Nobody expects the transformation of the whole house by one man", 305.0, .Pretty, "Nobody expects the transforma|‐/tion of the whole house by/one man"),
+        // A hyphen before the last line is the worst. If there is no way without it, all stays, but for a last line with only one word more.
+        ("the publication of new independent regulation today", 250.0, .Pretty, "the publication of/new independent/regulation today"),
+        ("International conference discusses environmental consequences of tourism", 215.0, .Pretty, "International confer|‐/ence discusses envi|‐/ronmental conse|‐/quences of tourism"),
+        // Each line that begins with the last word or inside of it costs, so that is divided behind another word here, as it isn't without `balance` or `pretty`.
+        ("to government", 125.0, .Balance, "to gov|‐/ernment"), ("of an government", 85.0, .Balance, "of/an gov|‐/ernment"), ("administrative implementation", 195.0, .Balance, "administra|‐/tive implementation"),
+        ("regulations understanding", 115.0, .Balance, "regula|‐/tions un|‐/derstanding"), ("regulations understanding", 125.0, .Pretty, "regula|‐/tions under|‐/standing"),
+        ("today communication an", 105.0, .Balance, "today/communi|‐/cation an"), ("today communication an", 105.0, .Pretty, "today/communica|‐/tion an"),
+        ("a new administration", 105.0, .Balance, "a/new admi|‐/nistration"), ("administration of", 95.0, .Pretty, "admi|‐/nistra|‐/tion of"),
+        // Not where only the lines after that are shared out anew.
+        ("a administrative", 55.0, .Pretty, "a/ad|‐/min|‐/is|‐/tra|‐/tive"),
+        // Where little can be chosen, or another number of lines was the cheapest, a balanced text gets as narrow as it can with as many as it has.
+        ("chapter of", 75.0, .Balance, "chap|‐/ter of"), ("in constitutional", 125.0, .Balance, "in/consti|‐/tutional"),
+    ] {
+        assert text_of(draft("<html><div w>$text</div></html>", [("w", css.Style { width: width(x), text_wrap: how, ..auto })])) == want
+    }
+    // "deskanzler", which begins a line without this, can end one behind "de", and all of the word can't.
+    let german = css.Style { width: width(160.0), text_indent: css.px(5.0), text_wrap: .Balance, language: font.language("de"), ..auto }
+    assert text_of(draft("<html><div w>WWWWW er Bundeskanzler jetzt will und kann</div></html>", [("w", german)])) == "WWWWW er Bunde|‐/skanzler jetzt/will und kann"
+    // The least width is that of the widest piece of the whole word.
+    let small = [("f", css.Style { width: .MinContent, ..auto })]
+    assert text_of(draft("<html><div f>regulation</div></html>", small)) == "reg|‐/ula|‐/tion" && laid("<html><div f>regulation</div></html>", small) == "f 0 0 40 69"
     // Beside a float a word goes below it if only its hyphen has no room.
     for (text, x, want) in [("exam\u{ad}ple", 60.0f32, 46i64), ("exam\u{ad}ple", 50.0, 86), ("simple", 50.0, 46), ("simple", 40.0, 86)] {
         assert laid("<html><div w><i f></i>$text</div></html>", [("w", css.Style { width: width(x), ..auto }), ("f", floating(.Left, 10.0, 40.0))]) == "w 0 0 ${x.to_i64()} $want\nf 0 0 10 40"
@@ -301,7 +348,7 @@ test "each letter has its part of a glyph, and what nobody sees behind one has n
     for (text, places) in [("ab", [(0.0f32, 10.0f32), (10.0, 20.0)]), ("a\u{200c}", [(0.0, 10.0), (10.0, 10.0)]), ("a\u{200d}", [(0.0, 10.0), (0.0, 10.0)]), ("a\u{feff}", [(0.0, 10.0), (10.0, 10.0)])] {
         let (_, _, t) = styled_page("<p>$text</p>", PAGE_VIEW)
         let (run, n) = (t.runs[0].clone(), text.len())
-        assert [reach_in_run(t, run, 0, 1), reach_in_run(t, run, 1, n)] == places
+        assert [(a.round(), b.round()) for (a, b) in [reach_in_run(t, run, 0, 1), reach_in_run(t, run, 1, n)]] == places
     }
 }
 
@@ -560,10 +607,10 @@ test "text from right to left has its caret on the right of a letter" {
     let styles = [("r", css.Style { direction: .Rtl, unicode_bidi: .IsolateOverride, ..css.Style.initial() })]
     let tree = tree_of(draft("<html><div>a <b r>bcd</b> א</div></html>", styles))
     let forced = tree.runs[1]
-    assert forced.text == "bcd" && forced.back && forced.x == 20.0 && tree.glyphs[forced.glyphs.from].at == 2
-    assert x_in_run(tree, forced, 0) == 30.0 && x_in_run(tree, forced, 1) == 20.0 && byte_at(tree, forced, 3.0) == 3
+    assert forced.text == "bcd" && forced.back && forced.x.round() == 20.0 && tree.glyphs[forced.glyphs.from].at == 2
+    assert x_in_run(tree, forced, 0).round() == 30.0 && x_in_run(tree, forced, 1).round() == 20.0 && byte_at(tree, forced, 3.0) == 3
     let one = tree.runs[tree.runs.len() - 1]
-    assert one.text == "א" && x_in_run(tree, one, 0) == 10.0 && x_in_run(tree, one, 2) == 0.0
+    assert one.text == "א" && x_in_run(tree, one, 0).round() == 10.0 && x_in_run(tree, one, 2) == 0.0
     // A click doesn't get between a letter and its signs.
     let thai = tree_of(draft("<html><div>ที่นี่</div></html>", []))
     let word = thai.runs[0]
@@ -571,11 +618,11 @@ test "text from right to left has its caret on the right of a letter" {
     assert whole > 0.0 && [byte_at(thai, word, whole * k) for k in [0.1f32, 0.4, 0.6, 1.4]] == [0, 0, 9, 9]
     // A block can turn all of its lines.
     let all = tree_of(draft("<html><div r>ab<br>cd</div></html>", [("r", css.Style { direction: .Rtl, unicode_bidi: .BidiOverride, ..css.Style.initial() })]))
-    assert all.runs.len() == 2 && all.runs[0].back && all.runs[1].back && x_in_run(all, all.runs[1], 0) == 20.0
+    assert all.runs.len() == 2 && all.runs[0].back && all.runs[1].back && x_in_run(all, all.runs[1], 0).round() == 20.0
     // In a ligature, here of the first two letters, it is in between.
     let first = tree.runs[1].glyphs.from + 1
     tree.glyphs[first].at = 0
-    assert x_in_run(tree, tree.runs[1], 0) == 30.0 && x_in_run(tree, tree.runs[1], 1) == 20.0 && x_in_run(tree, tree.runs[1], 2) == 10.0
+    assert [x_in_run(tree, tree.runs[1], k).round() for k in 0..3u64] == [30.0f32, 20.0, 10.0]
 }
 
 // --- Tables -------------------------------------------------------------------------------------
@@ -723,10 +770,10 @@ test "a child of a flex box that isn't placed anywhere stands where its size all
 }
 
 test "fields of forms take the room that a grid or two edges offer" {
-    let around = css.Style { display: .Grid, position: .Relative, ..narrow(200.0) }
-    assert laid("<html><div a><input b></div></html>", [("a", around), ("b", css.Style.initial())]) == "a 0 0 200 23\nb 0 0 200 23"
+    let around = css.Style { display: .Grid, position: .Relative, ..narrow(300.0) }
+    assert laid("<html><div a><input b></div></html>", [("a", around), ("b", css.Style.initial())]) == "a 0 0 300 23\nb 0 0 300 23"
     let edges = css.Style { position: .Absolute, inset: css.all_edges(css.Size.Length(css.px(5.0))), ..block() }
-    assert laid("<html><div a><input b></div></html>", [("a", css.Style { height: .Length(css.px(60.0)), ..around }), ("b", edges)]) == "a 0 0 200 60\nb 5 5 190 50"
+    assert laid("<html><div a><input b></div></html>", [("a", css.Style { height: .Length(css.px(60.0)), ..around }), ("b", edges)]) == "a 0 0 300 60\nb 5 5 290 50"
 }
 
 test "buttons are as wide as their label, and stand on its line" {

@@ -63,7 +63,10 @@ const stateOf = el => {
     // Another object for each film. What was due for the last one doesn't happen any more.
     run: {}, network: EMPTY, ready: 0, duration: NaN, width: 0, height: 0, error: null,
     // `starts`: how many jumps listeners don't know about yet, and `held`: the last one is over already.
-    paused: true, ended: false, over: false, seeking: false, starts: 0, held: false, auto: true, covered: true, from: 0, until: Infinity,
+    // `begun`: how many times `play` is still on its way to them.
+    paused: true, ended: false, over: false, seeking: false, starts: 0, held: false, begun: 0, auto: true, covered: true, from: 0, until: Infinity,
+    // Where its address says that it begins, if `from` is that.
+    cut: 0,
     // The `<source>` elements that are still to be tried, or null. The promises of `play()`. What was played.
     left: null, tried: null, waits: [], played: [],
     // The film whose first picture was there, and the last `<source>` that was seen. When `timeupdate` was last.
@@ -81,6 +84,12 @@ const stateOf = el => {
 const tell = (el, ...types) => {
   const state = stateOf(el), { run } = state
   $.later(() => { for (const type of types) if (state.run === run) fire(el, type) })
+}
+
+const tellPlay = (el, state) => {
+  state.begun++
+  tell(el, 'play', state.ready >= FUTURE ? 'playing' : 'waiting')
+  $.later(() => state.begun--)
 }
 
 // The promises that `play()` gave are settled, unless somebody asks again.
@@ -106,10 +115,12 @@ const load = (el, asked = false) => {
   state.asked = asked
   state.starts = 0
   state.held = false
-  settle(state, $.domError('AbortError', 'The play() request was interrupted by a new load request.'))
+  // Whoever said play() before there was anything hears of it with what comes now, and a time that was set for the first picture stays.
+  if (had !== EMPTY) settle(state, $.domError('AbortError', 'The play() request was interrupted by a new load request.'))
   if (had === LOADING || had === IDLE) tell(el, 'abort')
   if (had !== EMPTY) {
-    const at = $.filmTime(el)
+    if (state.cut) state.from = state.cut = 0
+    const at = $.filmTime(el) || state.from
     close(el, state)
     tell(el, 'emptied')
     if (at) tell(el, 'timeupdate')
@@ -119,7 +130,6 @@ const load = (el, asked = false) => {
     state.seeking = state.ended = state.over = false
     state.duration = NaN
     state.width = state.height = 0
-    state.from = 0
     state.until = Infinity
     state.played = []
     tracks()?.reset(el)
@@ -141,20 +151,24 @@ const close = (el, state) => {
 
 // What script/live.blood has for a stream, which can be that of another page.
 const streams = (stream, name) => $.farPart(stream, 'live', name) ?? $.loaded('live')?.[name]
+const isLive = state => streams(state.stream, 'isStream')?.(state.stream)
 // Finds something to play: once the script that runs is done, as it may add more, and after the events that are due.
 const choose = (el, state) => {
   const { run } = state
   state.network = NO_SOURCE
   state.covered = true
   $.later(() => {
-    if (state.run !== run || (state.isFar = $.isFar(el))) return
+    if (state.run !== run) return
+    state.isFar = $.isFar(el)
+    // It has one, as in Chrome.
+    if (state.isFar) return state.network = IDLE
     tracks()?.wait(el)
     state.left = null
     if (state.stream) {
       begin(el, state)
       state.url = ''
       if (insides.has(state.stream)) attach(el, state, inside(state.stream))
-      else if (streams(state.stream, 'isStream')?.(state.stream)) {
+      else if (isLive(state)) {
         state.source = streams(state.stream, 'playing')(el, state.stream, volumeOf(state))
         $.openReels(el, true, state.source.hasPictures)
         state.source.begin()
@@ -186,13 +200,17 @@ const sourcesOf = el => {
 // The next `<source>` that may work.
 const tryNext = (el, state) => {
   while (state.left.length) {
-    const source = state.tried = state.seen = state.left.shift(), [src, type, media] = [attribute(source, 'src'), attribute(source, 'type'), attribute(source, 'media')]
+    // Those of which scripts hear that they don't play come last: `media.Plays`.
+    const at = state.left.findIndex(source => !($.plays(attribute(source, 'type') ?? '') < 0))
+    const [source] = state.left.splice(Math.max(at, 0), 1), [src, type, media] = [attribute(source, 'src'), attribute(source, 'type'), attribute(source, 'media')]
+    state.tried = state.seen = source
     if (src && (!type || $.plays(type)) && (!media || $.mediaMatches(media))) return open(el, state, src)
     skip(el, state, source)
   }
   state.tried = null
   // Another one may come.
   state.network = NO_SOURCE
+  $.loaded('controls')?.update(el)
 }
 
 // A `<source>` hears that it wasn't any good, unless it is gone by then.
@@ -209,10 +227,13 @@ const spanIn = url => {
   return [time(1), time(4) || Infinity]
 }
 
+// What nobody has seen yet, in a tab behind others: it loads once somebody has been there, as in Chrome.
+const unseen = new Map
 const open = (el, state, address) => {
   const url = $.fullUrl(address)
   if (!$.parseUrl(url)) return fail(el, state, 'This is not an address.')
   state.url = url
+  if ($.isUnseen()) return unseen.set(el, [state.run, url])
   const source = url.startsWith('blob:') ? $.blobAt(url) : null
   if (insides.has(source)) return attach(el, state, inside(source))
   const how = eager(el, state)
@@ -222,7 +243,7 @@ const open = (el, state, address) => {
     tell(el, 'suspend')
   }
   const [from, until] = spanIn(url)
-  state.from ||= from
+  if (!state.from) state.from = state.cut = from
   state.until = until > from ? until : Infinity
   ready(el, state)
 }
@@ -246,7 +267,7 @@ const ready = (el, state) => {
 const begins = (el, state) => {
   state.paused = false
   uncover(el, state)
-  tell(el, 'play', state.ready >= FUTURE ? 'playing' : 'waiting')
+  tellPlay(el, state)
   tracks()?.march(el, true)
   $.hurryFilm(el, ALL)
   roll(el, state)
@@ -284,7 +305,6 @@ const tellVolume = (el, state) => {
 
 // It can't go on. `code`: one of the numbers of MediaError.
 const fail = (el, state, message, code = 4) => {
-  const ends = code === 4 || !state.source
   if (code === 4 && state.left && state.tried) {
     close(el, state)
     skip(el, state, state.tried)
@@ -292,14 +312,20 @@ const fail = (el, state, message, code = 4) => {
   }
   state.error = new MediaError(KEY, code, message)
   state.network = code === 4 ? NO_SOURCE : IDLE
-  if (code === 4) settle(state, $.domError('NotSupportedError', 'Failed to load because no supported source was found.'))
   tell(el, 'error')
-  if (ends) close(el, state)
+  // Then it stands still. One that had begun keeps its last picture and its place in the page.
+  const { run } = state
+  $.later(() => {
+    if (state.run !== run) return
+    if (code === 4) settle(state, $.domError('NotSupportedError', 'Failed to load because no supported source was found.'))
+    halt(el, state)
+  })
+  if (code === 4) close(el, state)
   else $.runFilm(el, false, state.rate, state.pitch)
 }
 
 // Whether a film may make a noise without a click.
-const mayStart = state => state.muted || !state.volume || $.isSilent() || $.userActed() > 0 || state.stream && $.loaded('devices')?.captures()
+const mayStart = state => state.muted || !state.volume || $.maySound() || state.stream && $.loaded('devices')?.captures()
 
 // `over`: it is at its end. `ended`: listeners know it.
 const isEnded = state => (state.ended || state.over) && !state.seeking
@@ -312,10 +338,12 @@ const start = (el, state) => {
     state.paused = false
     uncover(el, state)
     tracks()?.march(el)
-    tell(el, 'play', state.ready >= FUTURE ? 'playing' : 'waiting')
+    tellPlay(el, state)
   }
   if (state.ready >= FUTURE) settle(state)
   state.auto = false
+  // With `preload=none` it loads from now on, also if somebody stops it before it has begun to.
+  state.asked = true
   $.hurryFilm(el, ALL)
   roll(el, state)
 }
@@ -342,7 +370,10 @@ const halt = (el, state, behind = false) => {
 
 const seek = (el, time) => {
   const state = stateOf(el), had = state.ready
-  if (!had) return state.from = time
+  if (!had) {
+    state.cut = 0
+    return state.from = time
+  }
   if (state.duration >= 0) time = Math.min(time, state.duration)
   time = Math.max(time, 0)
   state.seeking = true
@@ -365,8 +396,12 @@ const seek = (el, time) => {
 }
 const lookLater = (el, run) => $.later(() => { if (stateOf(el).run === run) look(el) })
 
-// There is something new about the film, time went on, the page slept or the tab changed.
+// There is something new about the film, time went on, the page slept or the tab changed. Without `el` somebody sees the page for the first time.
 const look = (el, slept, shown, sound) => {
+  if (!el) {
+    for (const [el, [run, url]] of [...unseen]) if (stateOf(el).run === run) open(el, stateOf(el), url)
+    return unseen.clear()
+  }
   if (slept) return pause(el)
   const state = states.get(el)
   if (!state) return
@@ -388,7 +423,7 @@ const look = (el, slept, shown, sound) => {
   const [there, duration, width, height, isOver, seeks, isLoading, frames, dropped, moves, broken, lost] = now
   const { run, ready: had } = state, said = type => fire(el, type)
   let ready = there > CURRENT && tracks()?.isPending(el) ? CURRENT : there
-  if (broken || lost && !isLoading && there < ENOUGH) return fail(el, state, broken || lost, had ? broken ? 3 : 2 : 4)
+  if (broken || lost && !isLoading && there < ENOUGH) return state.error ? undefined : fail(el, state, broken || lost, had ? broken ? 3 : 2 : 4)
   state.frames = frames
   state.dropped = dropped
   state.over = isOver
@@ -400,6 +435,8 @@ const look = (el, slept, shown, sound) => {
     state.network = IDLE
     tell(el, 'suspend')
   }
+  // Players show a ring from `waiting` to `playing`, so that mustn't come first.
+  if (state.begun) return lookLater(el, run)
   const length = duration || (ready ? Infinity : NaN), lasts = ready && !(length === state.duration), turns = width && el.localName === 'video' && (width !== state.width || height !== state.height)
   if (lasts) state.duration = length
   if (turns) {
@@ -411,7 +448,7 @@ const look = (el, slept, shown, sound) => {
     // First listeners hear what it is, even if all of it is there already.
     state.ready = 1
     const { from } = state
-    state.from = 0
+    state.from = state.cut = 0
     if (from) seek(el, from)
   }
   // At loadedmetadata the length is news even if a script set it before the first bytes came.
@@ -433,6 +470,8 @@ const look = (el, slept, shown, sound) => {
     if (state.run !== run || state.seeking) return
   }
   state.ready = ready
+  // A listener of the first picture can still hold it back, but not have it start by itself.
+  const starts = has(el, 'autoplay')
   // Take the play promises before a listener can pause on the first picture.
   const canPlay = had < FUTURE && ready >= FUTURE, playing = canPlay && !state.paused
   if (playing) {
@@ -451,7 +490,7 @@ const look = (el, slept, shown, sound) => {
   }
   if (had < ENOUGH && ready >= ENOUGH) {
     said('canplaythrough')
-    startsItself(el, state)
+    if (starts) startsItself(el, state)
   }
   if (state.run !== run) return
   if (had >= FUTURE && ready < FUTURE && !state.paused && !isOver) said('waiting')
@@ -469,11 +508,13 @@ const look = (el, slept, shown, sound) => {
   const stops = isOver && !state.ended && !state.paused
   if (stops && has(el, 'loop')) return seek(el, 0)
   // A stream has something again after it had nothing.
-  const revives = state.ended && !isOver && streams(state.stream, 'isStream')?.(state.stream)
+  const revives = state.ended && !isOver && isLive(state)
   state.ended = isOver
   if (revives) startsItself(el, state)
   if (stops) {
     state.paused = true
+    // Its attribute has done its work: somebody who goes back to the first picture now only wants to see that. A stream goes on with what comes.
+    if (!isLive(state)) state.auto = false
     roll(el, state)
   }
   // Subtitles make it look more often.
@@ -482,8 +523,8 @@ const look = (el, slept, shown, sound) => {
     said('timeupdate')
   }
   if (stops) {
-    said('pause')
-    said('ended')
+    if (state.run === run) said('pause')
+    if (state.run === run) said('ended')
   }
 }
 $.setHook($.hook('film'), look)
@@ -878,7 +919,7 @@ const members = {
   load() { load(this, true) },
   canPlayType(type) {
     need(arguments, 1, 'execute \'canPlayType\' on \'HTMLMediaElement\'')
-    return ['', 'maybe', 'probably'][$.plays(type)]
+    return ['', 'maybe', 'probably'][$.plays(type)] ?? ''
   },
   // The picture is ready to show as soon as it is there. One that takes its place meanwhile isn't what was asked for.
   decode() {

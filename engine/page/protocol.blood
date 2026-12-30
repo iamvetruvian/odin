@@ -39,6 +39,8 @@ pub enum In {
     Resize(View)
     /// The tab went to the background or came back.
     Shown(bool)
+    /// `Opening.may_sound` from now on.
+    MaySound
     /// What the window shows of this frame. As long as that is nothing, one of another website gets no frames, and its timers come once a second.
     InView(Option<Glimpse>)
     /// The window got or lost the keyboard.
@@ -61,7 +63,7 @@ pub enum In {
     /// The mouse was there already when this page came, and hasn't moved.
     MouseRests { x: f32, y: f32 }
     /// Files from another program that the user holds over the page, so far without what is in them, or has dropped there. One
-    /// without a name is a text. After `MouseLeft` they are elsewhere. `ask`: whether the page used the drop, for `Took`.
+    /// without a name is a text, plain or of its `media_type`. After `MouseLeft` they are elsewhere. `ask`: whether the page used the drop, for `Took`.
     Files { x: f32, y: f32, files: Vec<Upload>, dropped: bool, ask: u32 = 0 }
     Key(KeyPress)
     /// The page was busy for too long to hear of the key with this `ask`, so the browser did what it has for it. Scripts don't hear of it any more.
@@ -203,7 +205,8 @@ pub enum In {
     /// The document of a frame is there, with everything it loads.
     ChildLoaded(u32)
     /// Nothing is on its way to a frame any more, and what it shows stays: the answer was no page, or a file that the browser `saves`.
-    ChildStays { id: u32, saves: bool }
+    /// `empty`: it had no document so far, so that is the empty page which scripts find there.
+    ChildStays { id: u32, saves: bool, empty: bool }
     /// A child is over. `why` is empty if it ended itself, and otherwise says what went wrong.
     ChildEnded { id: u32, why: str }
     /// What nobody caught in a Worker: `Out.Threw`.
@@ -220,6 +223,8 @@ pub enum In {
     ChildWheel { id: u32, dx: f32, dy: f32, mods: u8 }
     /// The same of a key: `Out.KeyIdle`.
     ChildKey { id: u32, key: str, mods: u8 }
+    /// A test has the mouse at this place in the view of this frame, with these buttons down, and the page in there has seen to all it does: `Out.LedMouse`.
+    ChildMouse { id: u32, x: f32, y: f32, buttons: u8, mods: u8 }
     /// `Out.Reveal` of this frame.
     ChildReveal { id: u32, part: Reveal }
     /// The answer to `Out.FullScreen`. The page may fill the screen now; or it may not, or not any longer.
@@ -260,10 +265,10 @@ pub enum In {
     Credential { id: u32, answer: CredentialAnswer }
     /// Wants an `Out.Frame` with the whole view now, whatever `Start.picture` says.
     Paint
-    /// So many pixels fit into the memory that the browser and the process of this page both have: `own` for its picture, and `laid` behind them for what
-    /// the browser puts there of the pictures of frames. From now on the page waits with its next picture after each `Painted` until the last one was `Taken`.
+    /// So many pixels fit into the memory that the browser and the process of this page both have: `own` for its picture, `belts` behind them for what scrolls
+    /// in one box of it, and `laid` behind those for what the browser puts there of the pictures of frames. From now on the page waits with its next picture after each `Painted` until the last one was `Taken`.
     /// That says when the screen began with the picture that it shows, in milliseconds since 1970, or 0 if nobody knows.
-    Room { own: u64, laid: u64 }
+    Room { own: u64, laid: u64, belts: u64 }
     Taken(f64)
     /// The answer to `Out.WantsSheet`: nobody reads from that memory until the next `Painted`.
     HasSheet
@@ -272,6 +277,8 @@ pub enum In {
     /// So many pixels fit into other memory of that kind, for a film below the page: `below.blood`. `planes`: it can lie there as it was unpacked.
     /// `sized`: nobody makes its pictures larger, so they have to be as large as they show.
     Trays { room: u64, planes: bool, sized: bool }
+    /// Whether films in HEVC have come out of the chip of this computer: what scripts hear of them goes by that.
+    Hevc(bool)
     /// What became of an `Out.Chip`.
     Chip(OfChip)
     /// What `Out.Navigate` asked for doesn't come: it was a download, had nothing to show, or was refused. This
@@ -358,6 +365,14 @@ pub enum CallWish {
     End
 }
 
+/// The browser reads no more than this in one message, and a page that sends more is over.
+pub const MAX_MESSAGE: u64 = 256 * 1024 * 1024
+/// So many bytes a script can hand on at once: there has to be room for what goes along with them.
+pub const MOST_HANDED: u64 = MAX_MESSAGE - 16 * 1024 * 1024
+// shortcut: a page-made file must still fit in the browser's half a GiB, stream it to the writer for longer recordings
+pub const SAVE_PIECE: u64 = 16 * 1024 * 1024
+pub const MOST_SAVED: u64 = 2 * MOST_HANDED
+
 /// From the page to the browser.
 @derive(bind.Pack)
 pub enum Out {
@@ -422,6 +437,8 @@ pub enum Out {
     Beyond { y: i32, rows: u32, above: u32, below: u32 }
     /// What lies below something that stays is painted, too: this is all of it from now on, and the last one is new.
     Under(Vec<Under>)
+    /// What scrolls in one box lies below the rest of the picture.
+    Belt(OnBelt)
     /// Whether a film shows through the page from the next `Painted` on, and where.
     Below(Shine)
     /// From a frame: a script in there wants to know whether something lies over what the window shows of it, `Glimpse.is_clear`.
@@ -509,6 +526,8 @@ pub enum Out {
     Choose(Choose)
     /// `<a download>` on something that only the page has, or `print()`. The name can be empty. `url`: for test suites.
     Save { name: str, data: Vec<u8>, printed: bool, url: str }
+    /// Like `Save` for a file too large for one message. In order, without anything between. Only the last piece has the name and URL.
+    SavePart { at: u64, size: u64, data: Vec<u8>, last: Option<(str, str)> }
     /// `odin.run(..)`: from the interface and plugins only. `In.Told` answers it.
     Ask { id: u32, text: str }
     /// Starts an `<iframe>` or a Worker, in a process of its own.
@@ -550,6 +569,8 @@ pub enum Out {
     Pulls(f32)
     /// From a frame: a finger over it scrolls the page around it by this, for nothing in the frame goes on that way.
     Dragged { dx: f32, dy: f32 }
+    /// From a frame: a test has the mouse at this place here. The user's goes through the page around it, and so that one knows already.
+    LedMouse { x: f32, y: f32, buttons: u8, mods: u8 }
     /// Where the user can type now, or nowhere. Input methods want to know.
     Caret(Option<Caret>)
     /// An agent clicks or types there in the view, which the user of a window may want to see.
@@ -1047,8 +1068,13 @@ pub struct Opening {
     /// Milliseconds since somebody asked for this page: where `performance.now()` begins.
     pub waited: f64 = 0.0
     pub came: Came = .Anew
-    /// The user did something in the page that led here, which is of the same website: enough for a film to begin with its sound.
+    /// The user did something in the page of the same website that led here, in the same tab.
     pub acted: bool = false
+    /// It may be heard, although nobody did anything in it yet: the user did in the page of the same website that led here or opened its tab, or in the page of the tab, which
+    /// lets this frame.
+    pub may_sound: bool = false
+    /// Its tab was opened behind another, and nobody has seen it yet. Until then no film or sound loads.
+    pub is_behind: bool = false
     /// Where pages may think the user is. They hear nothing without it.
     pub place: Option<Place> = .None
     /// Something in it may fill the screen.
@@ -1620,8 +1646,8 @@ pub enum Visibility { Basic, Cors, Opaque, OpaqueRedirect }
 pub enum FontName {
     Family { name: str, weight: u16, italic: bool }
     Character { c: u32, weight: u16, italic: bool, language: u32 }
-    /// Its own name, in full or in PostScript: `local()`.
-    Exact(str)
+    /// Its own name, in full or in PostScript: `local()`. `has_other`: without it the page takes a file from somewhere else.
+    Exact { name: str, has_other: bool }
 }
 
 /// A record of a store, or without a value one that went away. Only pages know what the bytes mean; those of keys are in
@@ -1643,6 +1669,8 @@ pub enum Parting {
     Rest
     /// They did.
     Back
+    /// The next document of its origin is there, and needs what this one keeps: it answers once its script is done with what it does now.
+    Done
 }
 
 /// An element that takes part in a view transition from one document to the next, as it was on the first: `web.Member`.
@@ -1722,6 +1750,8 @@ pub struct Navigation {
     pub new_tab: bool
     /// That tab stays behind the one that shows.
     pub behind: bool = false
+    /// A real click or key, not a script that ran while the user was active.
+    pub by_hand: bool = false
     /// A Shift-click wants a window of the usual size for it.
     pub new_window: bool = false
     pub reload: bool

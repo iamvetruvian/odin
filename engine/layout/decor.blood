@@ -130,9 +130,12 @@ fn frame_parts(t: Tree, d: dom.Dom, x: Box, s: css.Style) -> (bool, bool, bool) 
     (border, !is_clear(s.background_color) || s.background != 0, t.has_lines(d, x, s))
 }
 
+/// Whether a style has a picture in its background. Many say where that would be, and have none: `background: #fff none repeat scroll 0 0`.
+fn has_picture(c: css.Css, s: css.Style) -> bool { s.background != 0 && c.backgrounds[s.background].any({ x => !(x.image is .None) }) }
+
 /// Whether a style has a background, a border or a shadow.
 fn is_framed(c: css.Css, s: css.Style) -> bool {
-    !is_clear(s.background_color) || c.backgrounds[s.background].any({ x => !(x.image is .None) }) || s.box_shadow != 0 || s.border_image != 0 || s.border != css.all_edges(0.0)
+    !is_clear(s.background_color) || has_picture(c, s) || s.box_shadow != 0 || s.border_image != 0 || s.border != css.all_edges(0.0)
 }
 
 /// Whether an inline element has nothing of its own to show or to hold. As in Chrome, it isn't where nothing of its content is, then.
@@ -1251,9 +1254,12 @@ priv fn Painter.ring(mut p: Painter, w: Scene, b: BoxId, f: Shape, s: css.Style)
 
 pub fn Painter.outline(mut p: Painter, w: Scene, b: BoxId) {
     let s: view css.Style = w.s.c.styles[style_number(w.s.t, w.s.c, b)]
-    if s.visibility != .Visible || is_clear(s.outline_color) { return }
+    if s.visibility != .Visible || is_clear(s.outline_color) || w.s.is_outlined_later(b) { return }
+    let parts = w.s.outlined_parts(b)
+    if parts.is_empty() { return }
     p.enter(w, w.s.seats[b.i].pane)
     let f = p.shape(w, b)
+    if parts.len() > 1 || parts[0] != w.s.frame_area(b) { return p.outline_parts(parts, f.radii.x[0], s) }
     if bend_of(w.s.c, s, w.s.t.boxes[b.i], f) is .Some(bend) { return p.bent_outline(s, bend, has_border(w.s.t.boxes[b.i])) }
     if s.outline_style == .Auto { return p.ring(w, b, f, s) }
     let by = s.outline_offset + s.outline_width

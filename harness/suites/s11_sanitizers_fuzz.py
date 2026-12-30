@@ -24,7 +24,7 @@ ASAN_TARGETS = (
     "engine/pdf/pdf_tests.blood",
 )
 UBSAN_TARGETS = (
-    "sandbox_tests.blood",
+    "processes/sandbox_tests.blood",
 )
 GUARD_TARGETS = (
     "engine/font/hint_tests.blood",
@@ -33,11 +33,11 @@ GUARD_TARGETS = (
     "engine/wasm/wasm_tests.blood",
 )
 TSAN_TARGETS = (
-    "peers_tests.blood",
+    "browser/peers_tests.blood",
 )
 HEAVY_SAN_TARGETS = (
-    ("ubsan", "sheet.blood"),
-    ("tsan", "sheet.blood"),
+    ("ubsan", "processes/sheet.blood"),
+    ("tsan", "processes/sheet.blood"),
 )
 
 # 5 low-RAM Blood VM structure-aware std.Tape fuzz suites (no page.Page, caps: []).

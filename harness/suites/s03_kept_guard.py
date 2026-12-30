@@ -1,4 +1,4 @@
-"""Suite s03: Persistence format guardrail (`kept_tests.blood`) + masked-test shortcut scanner."""
+"""Suite s03: Persistence format guardrail (`profile/kept_tests.blood`) + masked-test shortcut scanner."""
 from __future__ import annotations
 
 import pathlib
@@ -8,15 +8,15 @@ import time
 from harness.registry import BugRecord, RunContext, SuiteResult, SuiteSpec
 
 PERSISTENCE_FILES = (
-    "profile.blood",
-    "databases.blood",
-    "caches.blood",
-    "files.blood",
-    "service.blood",
-    "logins.blood",
-    "own_keys.blood",
-    "cards.blood",
-    "past.blood",
+    "profile/profile.blood",
+    "profile/databases.blood",
+    "profile/caches.blood",
+    "profile/files.blood",
+    "browser/service.blood",
+    "profile/logins.blood",
+    "profile/own_keys.blood",
+    "profile/cards.blood",
+    "profile/past.blood",
     "net/cookies.blood",
 )
 
@@ -35,10 +35,10 @@ FORMAT_CONST_RE = re.compile(r"const\s+(CACHE_FORMAT|DB_FORMAT|FILE_FORMAT|SERVI
 
 
 def check_persistence_tree(repo_root: pathlib.Path) -> tuple[bool, list[str], list[BugRecord], dict[str, int]]:
-    kept_path = repo_root / "kept_tests.blood"
-    pins_path = repo_root / "pins_tests.blood"
+    kept_path = repo_root / "profile/kept_tests.blood"
+    pins_path = repo_root / "profile/pins_tests.blood"
     if not kept_path.exists():
-        return (False, ["Missing kept_tests.blood"], [], {})
+        return (False, ["Missing profile/kept_tests.blood"], [], {})
 
     kept_text = kept_path.read_text(encoding="utf-8")
     pins_text = pins_path.read_text(encoding="utf-8") if pins_path.exists() else ""

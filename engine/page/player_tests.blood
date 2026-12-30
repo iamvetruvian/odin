@@ -21,6 +21,28 @@ priv fn Lab.plays(mut l: Lab, all: [(str, str)]) -> str {
     ""
 }
 
+test "a page that nobody touched is heard once the browser says that it may be" {
+    let l = cinema("<video id=v loop></video>")
+    let _ = l.eval("var told = [], c = new AudioContext; v.src = film; const tries = () => v.play().then(() => told.push('plays'), e => told.push(e.name)); tries(); 1", 300.0)
+    assert l.eval("[c.state, ...told].join()", 10.0) == "\"suspended,NotAllowedError\""
+    l.p.hear(.MaySound, l.now)
+    let _ = l.eval("tries(); 1", 300.0)
+    assert l.eval("[c.state, ...told].join()", 10.0) == "\"running,NotAllowedError,plays\""
+}
+
+test "a frame that a script makes and fills may be heard long after the click, as the page around it may" {
+    let l = cinema("""
+        <p id=b>text</p><script>var told; b.onclick = () => setTimeout(() => {
+            const f = document.body.appendChild(document.createElement('iframe')), d = f.contentDocument, active = f.contentWindow.navigator.userActivation.isActive
+            d.body.innerHTML = '<video loop></video>'; d.querySelector('video').src = film
+            d.querySelector('video').play().then(() => told = 'plays ' + active, e => told = e.name + active)
+        }, 6000)</script>
+        """)
+    let _ = l.click("#b")
+    l.run(7000.0)
+    assert l.eval("told", 10.0) == "\"plays false\""
+}
+
 /// What the page told the browser of this kind.
 priv fn Lab.told_of(l: Lab, what: str) -> str { std.text.join([x.clone() for x in l.said if x.starts_with(what)], ", ") }
 
@@ -59,6 +81,50 @@ test "a jump begins before it ends, for listeners too, and one from before the f
         // A listener that stops it there hears of the end all the same.
         ("v.muted = true; v.currentTime = 0.5; v.ontimeupdate = () => v.currentTime === v.duration && v.pause(); v.play(); 'last'", "last"),
         ("[v.ended, said()].join()", "true,volumechange seeking play waiting seeked canplay playing canplaythrough pause ended"),
+    ]) == ""
+}
+
+// Players show a ring from `waiting` to `playing`, and would keep it.
+test "listeners hear of play before what comes of it, also when somebody presses just as the film is there" {
+    let l = cinema("<video id=v muted></video>")
+    let _ = l.eval("onmousedown = () => v.play(); v.onloadedmetadata = () => console.log('there'); v.src = film", 0.0)
+    for _ in 0..500u64 {
+        if l.log() == "there" { break }
+        let _ = l.p.work(l.now)
+        l.now += 1.0
+        l.hear()
+    }
+    l.p.hear(.Mouse(Mouse { kind: .Down, x: 9.0, y: 9.0, button: 0, buttons: 1, clicks: 1, mods: 0 }), l.now)
+    l.run(300.0)
+    assert l.eval("said().split(' ').filter(x => /^(play|waiting|canplay|playing)$/.test(x)).join(' ')") == "\"play waiting canplay playing\""
+}
+
+// Measured in Chrome 159.
+test "a film that fails stands still then, and what was said before there was one goes for the next" {
+    let l = cinema("<video id=v muted></video>")
+    assert l.plays([
+        ("var told = []; const plays = () => v.play().then(() => told.push('plays'), e => told.push(e.name, v.paused)); v.src = 'none.mp4'; plays(); 'fails'", "fails"),
+        ("[v.paused, told.splice(0), said()].join()", "true,NotSupportedError,true,play waiting loadstart error pause"),
+        ("v.removeAttribute('src'); v.load(); 'empty'", "empty"),
+        ("plays(); v.currentTime = 0.3; 'early'", "early"),
+        ("said(); v.src = film; 'film'", "film"),
+        ("[told.splice(0), v.currentTime >= 0.3, said().split(' ').filter(x => /start|se|pl/.test(x)).join(' ')].join()", "plays,true,loadstart seeking seeked canplay playing canplaythrough pause"),
+        // One that isn't there yet can have another address meanwhile, but where that begins is its own.
+        ("v.src = 'none.mp4'; v.currentTime = 0.2; v.src = film; 'other'", "other"),
+        ("const at = v.currentTime; v.src = 'none.mp4#t=0.3'; at + ''", "0.2"),
+        ("v.src = film; 'film'", "film"),
+        // A list goes on to its next film once, and not with this and then with `ended`.
+        ("v.onpause = () => { v.onpause = null; v.src = film }; const from = v.currentTime; v.currentTime = 0.5; said(); v.play(); from + ''", "0"),
+        ("[v.ended, v.paused, said().includes('ended')].join()", "false,true,false"),
+        ("v.preload = 'none'; v.src = film; v.play().catch(() => 0); v.pause(); 'stopped'", "stopped"),
+        ("const known = v.readyState > 0; v.autoplay = true; v.onended = () => v.currentTime = 0; v.src = film; known + ''", "true"),
+        ("'on'", "on"),
+        ("'and on'", "and on"),
+        ("[v.paused, v.currentTime, said().split('ended').length].join()", "true,0,2"),
+        ("v.preload = 'auto'; v.autoplay = false; v.onended = null; v.oncanplay = () => { v.oncanplay = null; v.autoplay = true }; v.src = film; 'late'", "late"),
+        ("'later'", "later"),
+        ("'and later'", "and later"),
+        ("[v.autoplay, v.readyState, v.played.length].join()", "true,4,0"),
     ]) == ""
 }
 
@@ -106,6 +172,19 @@ test "pausing for a preview once a film can play doesn't reject play" {
     ]) == ""
 }
 
+/// A film in H.264 with 10 bits, which nobody here can unpack.
+priv const TEN_BITS: str = "data:video/mp4;base64,AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAAIZnJlZQAAACBtZGF0AAAAFGWIhAAZ//7Hb+ZY4CiQTS338YshAAAC8W1vb3YAAABsbXZoZAAAAAAAAAAAAAAAAAAAA+gAAAPoAAEAAAEAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAJAdHJhawAAAFx0a2hkAAAAAwAAAAAAAAAAAAAAAQAAAAAAAAPoAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAQAAAAEAAAAAAAJGVkdHMAAAAcZWxzdAAAAAAAAAABAAAD6AAAAAAAAQAAAAABuG1kaWEAAAAgbWRoZAAAAAAAAAAAAAAAAAAAQAAAAEAAVcQAAAAAAC1oZGxyAAAAAAAAAAB2aWRlAAAAAAAAAAAAAAAAVmlkZW9IYW5kbGVyAAAAAWNtaW5mAAAAFHZtaGQAAAABAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAAEjc3RibAAAAL9zdHNkAAAAAAAAAAEAAACvYXZjMQAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAQABAASAAAAEgAAAAAAAAAAQxMYXZjIGxpYngyNjQAAAAAAAAAAAAAAAAAAAAAAAAAABj//wAAADVhdmNDAW4ACv/hABhnbgAKps2V7ARAAAADAEAAAAMAg8SJZYABAAZo6+Dksiz9+voAAAAAEHBhc3AAAAABAAAAAQAAABRidHJ0AAAAAAAAAMAAAAAAAAAAGHN0dHMAAAAAAAAAAQAAAAEAAEAAAAAAHHN0c2MAAAAAAAAAAQAAAAEAAAABAAAAAQAAABRzdHN6AAAAAAAAABgAAAABAAAAFHN0Y28AAAAAAAAAAQAAADAAAAA9dWR0YQAAADVtZXRhAAAAAAAAACFoZGxyAAAAAAAAAABtZGlyYXBwbAAAAAAAAAAAAAAAAAhpbHN0"
+
+test "a film that can't be unpacked gives way to the next source, before the page hears that there is one" {
+    let l = cinema("<video id=v></video><video id=w></video>")
+    assert l.plays([
+        ("const add = src => { const s = document.createElement('source'); s.src = src; s.onerror = () => heard.push('!'); return s }; v.append(add('$TEN_BITS'), add(film)); 'two'", "two"),
+        ("[said(), v.currentSrc === film, v.videoWidth].join()", "loadstart ! progress durationchange resize loadedmetadata suspend loadeddata canplay canplaythrough,true,64"),
+        ("w.src = '$TEN_BITS'; 'alone'", "alone"),
+        ("[w.error.code, w.error.message, w.readyState, w.videoWidth].join()", "4,It can't be unpacked: H.264 with more than 8 bits, or with 4:2:2,0,0"),
+    ]) == ""
+}
+
 test "what can't be played says so, and the next source gets its turn" {
     let l = cinema("<video id=v></video><video id=w><source src='data:video/mp4,x' type='video/x-odd'><source id=second src='data:video/mp4,nothing to see here'></video><audio id=a></audio>")
     l.run(300.0)
@@ -116,11 +195,60 @@ test "what can't be played says so, and the next source gets its turn" {
         ("const s = document.createElement('source'); s.src = film; w.append(s); 'more'", "more"),
         ("[w.readyState, w.currentSrc === film].join()", "4,true"),
         ("var told; said(); v.src = 'data:video/mp4,this is not a film'; v.muted = true; v.play().catch(e => told = e.name); 'broken'", "broken"),
-        ("[told, v.error.code, v.networkState, said()].join()", "NotSupportedError,4,3,volumechange play waiting loadstart error"),
+        ("[told, v.error.code, v.networkState, said()].join()", "NotSupportedError,4,3,volumechange play waiting loadstart error pause"),
         ("[v.canPlayType('video/mp4'), v.canPlayType('video/mp4; codecs=\\\"avc1.42E01E, mp4a.40.2\\\"'), v.canPlayType('video/x-odd')].join()", "maybe,probably,"),
         ("a.volume = 0.5; a.muted = true; try { a.volume = 2 } catch (e) { e.name + a.volume }", "IndexSizeError0.5"),
         ("try { new MediaRecorder(a) } catch (e) { [e.name, MediaRecorder.isTypeSupported('video/webm'), 'onstop' in MediaRecorder.prototype].join() }", "TypeError,true,true"),
     ]) == ""
+}
+
+test "a film whose type scripts hear no about, as in Chrome, is tried when there is no other" {
+    let l = cinema("<video id=v></video>")
+    assert l.plays([
+        ("const add = (id, type, src = film + '#' + id) => { const s = document.createElement('source'); s.id = id; s.type = type; s.src = src; s.onerror = () => heard.push('!' + id); return s }, at = () => v.currentSrc.split('#')[1]; v.append(add('a', 'video/quicktime'), add('b', 'video/mp4')); v.canPlayType('video/quicktime')", ""),
+        ("[at(), v.readyState, said().includes('!')].join()", "b,4,false"),
+        ("v.replaceChildren(add('a', 'video/quicktime'), add('b', 'video/mp4', 'data:,')); v.load(); 'broken'", "broken"),
+        ("[at(), v.readyState, said().split(' ').filter(x => x[0] === '!')].join()", "a,4,!b"),
+    ]) == ""
+}
+
+test "a film goes on where a part of it broke off, and ends when nothing more comes" {
+    let l = cinema("<video id=v></video>")
+    l.holds = true
+    let _ = l.eval("v.src = 'https://a.example/a.mov'; 1")
+    let bytes = url.base64(packed(media.WHOLE)) ?? []
+    let asked: Vec<str> = []
+    // The last one says that it has more than there is.
+    for (from, to) in [(0u64, 700u64), (700, bytes.len())] {
+        l.run(100.0)
+        let r = l.waiting.pop()?
+        asked.push(r.headers[0].1.clone())
+        l.p.hear(.Head(Head { id: r.id, url: r.url.clone(), redirected: false, status: 206, status_text: "", headers: [], visibility: .Basic, part: .Some((from, bytes.len())) }), l.now)
+        l.p.hear(.Body { id: r.id, data: bytes.slice(from, to), done: false }, l.now)
+        l.p.hear(.Failed { id: r.id, message: "The connection broke off" }, l.now)
+    }
+    l.run(100.0)
+    assert asked == ["bytes=0-1048575", "bytes=700-1049275"] && l.waiting.is_empty() && l.eval("[v.readyState, v.duration, v.error].join()") == "\"4,0.6,\""
+    let _ = l.eval("v.src = 'https://a.example/b.mov'; 1")
+    l.run(100.0)
+    l.p.hear(.Failed { id: l.waiting.pop()?.id, message: "The connection broke off" }, l.now)
+    l.run(100.0)
+    assert l.waiting.is_empty() && l.eval("v.error.code") == "4"
+}
+
+test "a film that breaks off in the middle keeps its last picture and its place, and stands still" {
+    let l = cinema("<video id=v muted></video>")
+    l.holds = true
+    let _ = l.eval("v.src = 'https://a.example/a.mp4'; v.play(); 1", 100.0)
+    let (bytes, r) = (url.base64(packed(media.WHOLE)) ?? [], l.waiting.pop()?)
+    l.p.hear(.Head(Head { id: r.id, url: r.url.clone(), redirected: false, status: 206, status_text: "", headers: [], visibility: .Basic, part: .Some((0, bytes.len())) }), l.now)
+    l.p.hear(.Body { id: r.id, data: bytes.slice(0, bytes.len() * 3 / 4), done: false }, l.now)
+    for id in [r.id, 0] {
+        l.p.hear(.Failed { id: if id == 0 { l.waiting.pop()?.id } else { id }, message: "The connection broke off" }, l.now)
+        l.run(1000.0)
+    }
+    let said = l.eval("[v.error.code, v.videoWidth, v.offsetWidth, v.paused, v.currentTime > 0.05, said().split(' ').filter(x => x === 'error' || x === 'pause')].join()", 10.0)
+    assert said == "\"2,64,64,true,true,error,pause\"" && l.waiting.is_empty()
 }
 
 test "the window waits for its films with load, but not for those that nobody can get" {
@@ -446,9 +574,27 @@ test "the pictures of a film come when the screen begins with one" {
         // The first one shows as soon as it is there.
         if std.mem.replace(mut count, frames) == frames || k == 0 || l.p.films.players[0].shown == 0.0 { continue }
         let began = l.p.screen.next - l.p.frame_time()
-        assert began >= beat && began < beat + 0.5
+        // Up to a quarter of a picture early is in time: `last_beat`.
+        assert began >= beat - 2.5 && began < beat + 0.5
     }
     assert count > 5
+}
+
+test "a film doesn't wait for pictures that are broken, neither at its beginning nor after a jump" {
+    // Its first one, or all: they stand at 0, 0.3, 0.1, 0.2, 0.5 and 0.4 seconds.
+    for broken in ["[1594, 2325]", "[1594, 2366], [2557, 2589], [2929, 2942], [3199, 3219], [3344, 3356]"] {
+        let l = cinema("<video id=v muted></video>")
+        l.p.near.has_hands = true
+        l.hands = .Some(Unpacker {})
+        assert l.plays([
+            ("const b = Uint8Array.from(atob(film.split(',')[1]), c => c.charCodeAt()); for (const [from, to] of [$broken]) b.fill(255, from, to); v.src = URL.createObjectURL(new Blob([b], { type: 'video/mp4' })); 'broken'", "broken"),
+            ("[v.readyState, v.error].join()", "4,"),
+            ("v.currentTime = 0.3; v.seeking + ''", "true"),
+            ("[v.readyState, v.seeking].join()", "4,false"),
+            ("v.play(); 'play'", "play"),
+            ("[v.ended, v.error].join()", "true,"),
+        ]) == ""
+    }
 }
 
 test "another thread unpacks the pictures of a film, as large as they show" {
@@ -618,12 +764,61 @@ test "an agent sees what a film does, and has its buttons" {
     assert !l.ask(.Snapshot { target: "" }).contains("button")
 }
 
+test "Space stops a film or a song that somebody opened by its own address and lets it go on, without a click before it, after one beside it, and after one on the line for its time" {
+    let address = "data:video/mp4;base64,${packed(media.WHOLE)}"
+    for kind in ["video/mp4", "audio/mp4"] {
+        let l = Lab { p: Page.new(), files: [] }
+        l.p.hear(.Start { view: LAB_VIEW, seed: [1, 2, 3], picture: .Frames, around: .None }, l.now)
+        l.p.hear(.Open(Opening { url: address.clone(), ..Opening.blank() }), l.now)
+        l.p.hear(.Head(Head { id: 0, url: address.clone(), redirected: false, status: 200, status_text: "", headers: [("content-type", kind.clone())], visibility: .Basic }), l.now)
+        l.run(100.0)
+        // The film is smaller than its buttons.
+        let low = std.num.parse_f64(l.eval("let x = document.querySelector('video,audio'); x.style.width = '400px'; x.getBoundingClientRect().bottom - (x.localName === 'video' ? 20 : 27)", 10.0)) ?? 0.0
+        // Its other keys, too.
+        l.p.hear(.Key(KeyPress { down: true, key: "m", code: "KeyM", text: "m", mods: 0, repeat: false }), l.now)
+        l.run(10.0)
+        assert l.eval("x.muted", 10.0) == "true"
+        let was: Vec<str> = []
+        for at in [Option<(f32, f32)>.None, .None, .Some((3.0, 3.0)), .Some((400.0, low.to_f32()))] {
+            if at is .Some((x, y)) { for m in [MouseKind.Move, .Down, .Up] { l.p.hear(.Mouse(Mouse { kind: m, x, y, button: 0, buttons: if m == .Down { 1 } else { 0 }, clicks: 1, mods: 0 }), l.now) } }
+            for down in [true, false] { l.p.hear(.Key(KeyPress { down, key: " ", code: "Space", text: if down { " " } else { "" }, mods: 0, repeat: false }), l.now) }
+            l.run(20.0)
+            was.push(l.eval("x.paused", 10.0))
+        }
+        assert "$kind ${std.text.join(was, " ")} ${l.eval("x.currentTime > 0.3", 10.0)}" == "$kind true false true false true"
+    }
+    // In a page Space goes on scrolling that.
+    let l = cinema("<video id=v controls muted></video><p style='height: 3000px'></p>")
+    let _ = l.eval("v.src = film")
+    let _ = l.ask(.Press { key: "Space" })
+    assert l.eval("[v.paused, scrollY > 0].join()") == "\"true,true\""
+}
+
+test "a film that can't be played says so between its buttons, with its length if that is known, and one that comes after it has them all again" {
+    let l = cinema("<video id=v controls width=400 height=200></video>")
+    let v = l.p.dom.by_id("v", dom.DOCUMENT)
+    for script in ["v.src = 'data:video/mp4;base64,AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAAIZnJlZQ=='", "v.removeAttribute('src'); v.innerHTML = '<source src=a.avi type=video/avi><source src=b.wmv type=video/x-ms-wmv>'; v.load()"] {
+        let _ = l.eval(script, 300.0)
+        let seen = l.ask(.Snapshot { target: "" })
+        assert shown_text(l.p, v, 0).contains("This can't be played here") && !seen.contains("button") && !seen.contains("slider")
+        let _ = l.eval("v.innerHTML = ''; v.src = film", 300.0)
+        seen = l.ask(.Snapshot { target: "" })
+        assert !shown_text(l.p, v, 0).contains("can't be played") && ["button \"Play\"", "slider \"Time\"", "button \"Sound off\"", "slider \"Volume\"", "button \"Full screen\""].all({ x => seen.contains(x) })
+    }
+}
+
 test "the menu of the right button has a film or a song, also over its buttons" {
     let l = cinema("<style>body { margin: 0 } video, audio { display: block }</style><video id=v controls width=300 height=100></video><audio id=a controls></audio><p>None</p>")
     let _ = l.eval("a.src = v.src = film")
     for y in [20.0f32, 90.0, 120.0, 175.0] { for kind in [MouseKind.Move, .Down, .Up] { l.p.hear(.Mouse(Mouse { kind, x: 150.0, y, button: 2, buttons: if kind == .Down { 2 } else { 0 }, clicks: 1, mods: 0 }), l.now) } }
     l.run(10.0)
     assert l.told_of("menu") == "menu  , film, menu  , film, menu  , sound, menu  "
+    // One that can't be played is still a file for another program.
+    let _ = l.eval("v.src = 'https://a.example/none.mov'; 1", 300.0)
+    l.said = []
+    for kind in [MouseKind.Move, .Down, .Up] { l.p.hear(.Mouse(Mouse { kind, x: 150.0, y: 20.0, button: 2, buttons: if kind == .Down { 2 } else { 0 }, clicks: 1, mods: 0 }), l.now) }
+    l.run(10.0)
+    assert l.eval("v.error.code", 10.0) == "4" && l.told_of("menu") == "menu  , film"
 }
 
 test "what a page wants for its HTML and its styles is not about the buttons over a film" {
@@ -723,6 +918,26 @@ test "a film begins when it can be heard, and lets the speaker rest while it is 
     assert l.hears_film("v.muted = true; setTimeout(() => v.muted = false, 200)") == "2 3 4 5 \"0.2,0.5\""
     let _ = l.eval("new Promise(goes_on => setTimeout(goes_on, 11000))")
     assert l.hears_film("") == "wake 3 4 5 6 8 \"0,0.2\""
+}
+
+// On a busy page the next step may be a whole frame away, and players show a ring until they hear `playing`.
+test "one step is enough for a film that begins to tell its page, and to hand on half a second of its sound" {
+    let l = cinema("<video id=v></video>")
+    l.p.near.has_hands = true
+    l.hands = .Some(Unpacker {})
+    let _ = l.click("#v")
+    // An answer to that would come after the film.
+    let _ = l.eval("v.src = film; v.play()", 0.0)
+    for _ in 0..500u64 {
+        if !l.p.films.players.is_empty() && l.p.films.players[0].moves { break }
+        let _ = l.p.work(l.now)
+        l.now += 1.0
+        let _ = l.unpack()
+        l.hear()
+    }
+    let _ = l.p.film_step()
+    let x: view Player = l.p.films.players[0]
+    assert x.moves && !x.is_news && x.heard > 0.3
 }
 
 test "a film that plays faster sounds no higher, unless its page wants that" {
@@ -890,6 +1105,11 @@ test "a film below the page goes over to a chip with a picture that stands alone
     planes.release()
 }
 
+test "a chip only hears of VP9 that is as we tell it" {
+    // The first bytes of profiles 0 to 3.
+    assert is_usual_vp9([0x82, 0x49]) && ![[0xA2u8, 0x49], [0x92, 0x49], [0xB1, 0x24]].any({ x => is_usual_vp9(x) }) && !is_usual_vp9(b"")
+}
+
 test "a film in HEVC is the chip's from its first picture on, wherever it shows, begins anew when that lost it, and ends when that doesn't help" {
     let l = cinema("<body style='margin: 0'><video id=v muted loop style='width: 640px; height: 480px; display: block'></video>")
     l.p.near.has_hands = true
@@ -904,8 +1124,15 @@ test "a film in HEVC is the chip's from its first picture on, wherever it shows,
     l.p.near.reader = new_reader(asks, planes)
     l.p.hear(.Trays { room: 1 << 27, planes: true, sized: false }, l.now)
     l.chips = [HEVC]
+    // Scripts hear yes once the browser says so. Until then one that is there is tried all the same, but only when there is no other.
+    assert l.eval("plays()") == "\"false\""
+    let _ = l.eval("const u = document.createElement('video'), add = (src, type) => { const x = u.appendChild(document.createElement('source')); x.src = src; x.type = type }; add(hevc + '#a', 'video/mp4; codecs=\"hvc1.1.6.L93.B0\"'); add(film + '#b', 'video/mp4'); 1", 300.0)
+    assert l.eval("u.currentSrc.slice(-2) + plays()", 20.0) == "\"#bfalse\""
+    let _ = l.eval("u.lastChild.remove(); u.load()", 500.0)
+    assert l.eval("[u.currentSrc.slice(-2), u.error, plays()].join()", 20.0) == "\"#a,,false\""
+    l.p.hear(.Hevc(true), l.now)
     assert l.eval("plays()") == "\"probablytrue\""
-    let _ = l.eval("v.src = hevc; v.play()", 1200.0)
+    let _ = l.eval("u.replaceChildren(); u.load(); v.src = hevc; v.play()", 1200.0)
     let n = l.p.films.players[0].node
     assert l.p.films.players[0].by_chip && l.said.contains("the chip begins 64x48") && l.chipped > 5 && l.trays.is_empty() && l.p.shows_below() == n && l.p.films.players[0].dropped == 0
     // The page paints it by itself where something mixes with it, out of the trays, and gives them back.
@@ -932,6 +1159,8 @@ test "a film in HEVC is the chip's from its first picture on, wherever it shows,
     l.p.hear(.Chip(.Fails(l.p.films.players[0].round)), l.now)
     l.run(300.0)
     assert l.eval("[v.error.code, w.error].join()", 20.0) == "\"3,\""
+    let _ = l.eval("v.controls = true", 20.0)
+    assert shown_text(l.p, n, 0).contains("0:00: This can't be played here")
     // The same if all of the chip is gone.
     for error in ["null", "3"] {
         l.p.hear(.Chip(.Can([])), l.now)

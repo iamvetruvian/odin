@@ -376,7 +376,7 @@ priv fn passed(j: Job, name: str) -> str { if j.params.get_view(name) is .Some(v
 
 // --- What each command does ---------------------------------------------------------------------
 
-priv fn Driver.start(mut d: Driver, mut b: odin.Browser, mut j: Job) -> Next needs { odin.Machine } fails { Failure } {
+fn Driver.start(mut d: Driver, mut b: odin.Browser, mut j: Job) -> Next needs { odin.Machine } fails { Failure } {
     match j.verb {
         .NewSession => {
             if d.wants.trusts_here { b.net.trust_here() }
@@ -434,10 +434,11 @@ priv fn Driver.start(mut d: Driver, mut b: odin.Browser, mut j: Job) -> Next nee
         _ => {}
     }
     // Whatever is left needs the window, and most of it the frame, too.
-    let t = d.tab_at(b)?
     let is_of_window = j.verb is .Print | .GetTitle | .Back | .Forward | .Refresh | .CloseWindow | .NewWindow | .GetRect | .SetRect | .Maximize | .Minimize | .FullScreen
     if !is_of_window && !(j.verb is .SwitchToFrame && (j.params.get_view("id") ?? std.json.Value.Null).is_null()) && !(j.verb is .SwitchToParent) { let _ = d.page_now(b)? }
     d.clear_dialog(mut b)?
+    // Answering a beforeunload dialog may have closed the tab.
+    let t = d.tab_at(b)?
     let own = if j.path.len() > 3 { ",\"ref\":${odin.quoted(j.path[3])}" } else { "" }
     let named = if j.path.len() > 5 { ",\"name\":${odin.quoted(j.path[5])}" } else { "" }
     match j.verb {
@@ -588,11 +589,19 @@ priv fn Driver.arrived(mut d: Driver, mut b: odin.Browser, mut j: Job) -> Next n
     // Whoever only moves within a document has to hear of it first.
     if j.verb is .Back | .Forward && j.page == 0 && b.tabs[t].dialog.is_none() { return .Ask { page: b.tabs[t].live, name: "rest", params: "{}" } }
     if j.verb is .NavigateTo | .Refresh | .Back | .Forward { d.frames = [] }
-    if j.verb is .NavigateTo | .Refresh | .Click && b.tabs[t].trouble != "" {
-        let why = b.tabs[t].trouble.clone()
-        fail Failure { code: if std.text.lower(why).contains("certificate") { "insecure certificate" } else { "unknown error" }, message: why }
-    }
+    if j.verb is .NavigateTo | .Refresh | .Click && b.tabs[t].trouble != "" { fail navigation_error(b.tabs[t].trouble) }
     .Done("null")
+}
+
+priv fn navigation_error(why: str) -> Failure {
+    Failure { code: if odin.net.certificate_problem(why).is_some() { "insecure certificate" } else { "unknown error" }, message: why.clone() }
+}
+
+test "WebDriver reports an insecure certificate only for the website's certificate" {
+    assert navigation_error("Could not connect to a.example: its certificate has expired").code == "insecure certificate"
+    assert navigation_error("Could not connect to a.example: the key of its certificate is too short").code == "insecure certificate"
+    assert navigation_error("There is no server called certificate.example").code == "unknown error"
+    assert navigation_error("The connection broke: the server needs a client certificate, but Odin can't send one").code == "unknown error"
 }
 
 priv fn Driver.navigate(mut d: Driver, mut b: odin.Browser, to: url.Url) -> Next needs { odin.Machine } fails { Failure } {

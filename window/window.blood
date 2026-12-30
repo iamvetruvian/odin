@@ -159,13 +159,11 @@ pub fn Display.choose_files(mut d: Display, w: Window, many: bool, accept: str, 
     false
 }
 
-/// Lets the user pick a destination file path in the native Save dialog. Answers whether `EventKind.Chose` brings it.
-pub fn Display.choose_save(mut d: Display, w: Window, name: str, folder: str) -> bool {
-    if std.os.target() is .MacOs | .Windows {
-        want(mut d, .SaveFile { id: w.id, name: name.clone(), folder: folder.clone() })
-        return true
-    }
-    false
+/// Asks where to save a file. Then `EventKind.SaveAt` brings the answer to this question, not to an open file field.
+pub fn Display.save_where(mut d: Display, w: Window, ask: u32, folder: str, name: str) -> bool {
+    if !(std.os.target() is .MacOs | .Windows) { return false }
+    want(mut d, .SaveAs { id: w.id, ask, folder: folder.clone(), name: name.clone() })
+    true
 }
 
 /// What other programs call the window, such as the list of files of the desktop, which stands in front of it.
@@ -304,6 +302,11 @@ pub fn Display.screen_size(d: Display, w: Window) -> (u32, u32) {
         return ((a.screen_width * a.scale).to_u32(), (a.screen_height * a.scale).to_u32())
     }
     if screen_of(d, w) is .Some(o) && o.width > 0 { return if o.is_turned { (o.height, o.width) } else { (o.width, o.height) } }
+    if !d.way.is_on && find(d, w.id) is .Some(i) {
+        let x = d.windows[i].left.to_f32() + d.windows[i].width.to_f32() / 2.0
+        let y = d.windows[i].top.to_f32() + d.windows[i].height.to_f32() / 2.0
+        if d.screen_around(x, y) is .Some(s) { return (s.x1 - s.x0, s.y1 - s.y0) }
+    }
     (d.screen.width, d.screen.height)
 }
 

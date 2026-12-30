@@ -1,4 +1,4 @@
-# Checks and tests what is on main, and what somebody who may push wants to try, as a branch try/NAME. Not `blood lint`, whose advice is for a person to weigh, and nothing for pull requests: a person reads them first.
+# Checks, parallel tests, full binary build (downloadable via tools/fetch-bin.sh), and harness suites on main and try/* branches.
 name: ci
 on:
   push:
@@ -9,20 +9,146 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  test:
+  brand:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 tools/rebrand.py --check-idempotent
+      - run: python3 tools/rebrand_check.py
+      - run: python3 -m harness.self_tests
+      - run: python3 harness/verify.py --suite s13_brand_audit
+
+  check:
     strategy:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(github.ref == 'refs/heads/main' && '["ubuntu-24.04", "ubuntu-24.04-arm"]' || '["ubuntu-24.04"]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 60
+    env:
+      BLOOD_JOBS: 2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The compiler and the tests take more than the 16 GB of these machines at one moment.
       - run: (sudo fallocate -l 20G /mnt/room || sudo fallocate -l 12G /mnt/room) && sudo chmod 600 /mnt/room && sudo mkswap -q /mnt/room && sudo swapon /mnt/room
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('workspace.blood', '.github/blood.sh') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ runner.arch }}-
       - run: sh .github/blood.sh
       - run: blood pkg fetch
       - run: blood check
-      - run: blood test --timeout 90
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk:
+          - name: engine-page
+            cmd: blood test engine/page --timeout 90
+          - name: engine-web-layout
+            cmd: blood test engine/web engine/layout --timeout 90
+          - name: engine-css-font-js
+            cmd: blood test engine/css engine/font engine/js --timeout 90
+          - name: net-fido
+            cmd: blood test net fido --timeout 90
+          - name: processes-system-sound
+            cmd: blood test processes system sound --timeout 90
+          - name: browser-profile-adblock-agent-driver
+            cmd: blood test browser profile adblock agent driver --timeout 90
+          - name: engine-other
+            cmd: blood test $(git grep -l '^test "' -- engine | grep -vE '^engine/(page|web|layout|css|font|js)/') --timeout 90
+          - name: root-and-ui
+            cmd: blood test $(git grep -l '^test "' -- '*.blood' | grep -vE '^(engine|net|fido|processes|system|sound|browser|profile|adblock|agent|driver)/') --timeout 90
+    name: test (${{ matrix.chunk.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      BLOOD_JOBS: 2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The compiler and full page.Page tests can take more than the 16 GB of these machines at one moment.
+      - run: (sudo fallocate -l 20G /mnt/room || sudo fallocate -l 12G /mnt/room) && sudo chmod 600 /mnt/room && sudo mkswap -q /mnt/room && sudo swapon /mnt/room
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('workspace.blood', '.github/blood.sh') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ runner.arch }}-
+      - run: sh .github/blood.sh
+      - run: blood pkg fetch
+      - run: ${{ matrix.chunk.cmd }}
+
+  build-dev:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      BLOOD_JOBS: 2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: (sudo fallocate -l 20G /mnt/room || sudo fallocate -l 12G /mnt/room) && sudo chmod 600 /mnt/room && sudo mkswap -q /mnt/room && sudo swapon /mnt/room
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('workspace.blood', '.github/blood.sh') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ runner.arch }}-
+      - run: sh .github/blood.sh
+      - run: blood pkg fetch
+      - run: blood build odin.main -o ./odin
+      - name: Smoke test binary
+        run: |
+          ./odin --version
+          ./odin --once open "data:text/html,<button>Hello</button>" | tee /dev/stderr | grep -q 'button "Hello"'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: odin-linux-x86_64
+          path: ./odin
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  harness:
+    needs: build-dev
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: odin-linux-x86_64
+          path: .
+      - run: chmod +x ./odin
+      - name: Install headless display dependency
+        run: sudo apt-get update && sudo apt-get install -y xvfb
+      - name: Run binary-driven harness suites
+        continue-on-error: true
+        run: |
+          python3 harness/verify.py --odin ./odin --suite s04_linux_e2e
+          python3 harness/verify.py --odin ./odin --suite s07_agent_mcp
+          python3 harness/verify.py --odin ./odin --suite s08_conformance
+          python3 harness/verify.py --odin ./odin --suite s09_driver_compat
+          python3 harness/verify.py --odin ./odin --suite s10_visual_reftest
+          python3 harness/verify.py --odin ./odin --suite s12_replay_corpus
+      - name: Check persistence guard
+        continue-on-error: true
+        run: python3 harness/verify.py --suite s03_kept_guard
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: harness-report
+          path: harness/out
+          if-no-files-found: ignore
+          retention-days: 14

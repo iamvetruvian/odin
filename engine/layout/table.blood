@@ -594,7 +594,10 @@ priv fn Work.cell_widths(mut w: Work, b: BoxId) -> CellWidths {
     let set = w.sized(s, s.width, .None, across)
     // Limits in percent count for nothing.
     if set is .Some(wide) { set = .Some(wide.min(w.sized(s, s.max_width, .None, across) ?? wide).max(w.sized(s, s.min_width, .None, across) ?? 0.0)) }
-    CellWidths { min: x.min, max: x.max.max(set ?? 0.0), percent: share_of(s), set }
+    // In old pages a cell with both is never narrower: https://quirks.spec.whatwg.org/#the-table-cell-nowrap-minimum-width-calculation-quirk
+    let n = w.t.boxes[b.i].node
+    let least = if w.d.quirks && n.is_some() && w.d.nodes[n.i].tag is .Td | .Th && w.d.has_attr(n, "nowrap") { set ?? 0.0 } else { 0.0 }
+    CellWidths { min: x.min.max(least), max: x.max.max(set ?? 0.0), percent: share_of(s), set }
 }
 
 /// Makes the columns under a cell wide enough for it: each gets what it would in a table as wide as the
@@ -824,10 +827,9 @@ priv fn Work.row_heights(mut w: Work, t: Table, inner: Inner, line_gap: f32, is_
     let heights = Vec.filled<f32>(count, 0.0)
     // Rows with a height leave what is left over to others.
     let set = Vec.filled<bool>(count, false)
-    // The part of the table's height they want, in percent.
+    // The part of their group's height that they want, in percent.
     let shares = Vec.filled<f32>(count, 0.0)
-    // Whether they have cells that end in them, and those over several rows, the lowest first.
-    let own = Vec.filled<bool>(count, false)
+    // Cells over several rows, the lowest first.
     let tall: Vec<Cell> = []
     // How far cells that share a baseline reach above and below it. It can be above all of them, and below where what is in them hangs out.
     let above = Vec.filled<f32>(count, -LARGEST)
@@ -842,7 +844,6 @@ priv fn Work.row_heights(mut w: Work, t: Table, inner: Inner, line_gap: f32, is_
             tall.push(c)
             continue
         }
-        own[c.row] = true
         heights[c.row] = heights[c.row].max(height)
         if w.heights_set(c.box).0 is .Length(l) {
             set[c.row] = true
@@ -862,15 +863,15 @@ priv fn Work.row_heights(mut w: Work, t: Table, inner: Inner, line_gap: f32, is_
     js.sort_by(mut tall, { a, b => a.down.cmp(b.down) })
     let begins = Vec.filled<bool>(count, false)
     for c in tall { begins[c.row] = true }
+    // Those that want a share of the table's height take their part like any other.
+    let firm = [set[r] && shares[r] == 0.0 for r in 0..count]
     // shortcut: each of them goes through all of its rows, until somebody has thousands over thousands.
     for c in tall {
         let (from, to) = (c.row, c.row + c.down)
         let more = w.cell_height(t, c, inner, is_set) - sum(heights, from, to, line_gap)
-        // Rows below where nothing but other tall cells begins take it all.
-        let hollow: u32 = 0
-        for r in from + 1..to { if begins[r] && !own[r] { hollow += 1 } }
-        if hollow == 0 { stretch(mut heights, set, from, to, more, false) } else if more > 0.0 {
-            let parts = in_parts(more, [if r > from && begins[r] && !own[r] { Option<f32>.Some(1.0) } else { .None } for r in from..to])
+        // As in Chrome the rows below in which others of them begin take it all, whatever else is in there.
+        if ![begins[r] for r in from + 1..to].contains(true) { stretch(mut heights, firm, from, to, more, false) } else if more > 0.0 {
+            let parts = in_parts(more, [if r > from && begins[r] { Option<f32>.Some(1.0) } else { .None } for r in from..to])
             for r in from + 1..to { heights[r] += parts[r - from] }
         }
     }
@@ -883,19 +884,12 @@ priv fn Work.row_heights(mut w: Work, t: Table, inner: Inner, line_gap: f32, is_
         let group = w.t.boxes[t.rows[g.from].i].parent
         let (from, to, role) = (g.from, g.from + g.len, w.info[group.i].role)
         let wish = if is_group(role) { w.height_of(w.heights_set(group).0, inner.height) } else { 0.0 }
-        stretch(mut heights, set, from, to, wish - sum(heights, from, to, line_gap), true)
+        fill_group(mut heights, set, shares, from, to, line_gap, wish)
         total += sum(heights, from, to, line_gap)
         bodies[i] = !(role is .TableHeaderGroup | .TableFooterGroup)
         open[i] = bodies[i] && wish == 0.0
     }
     let .Some(room) = inner.height else { return heights }
-    // Shares of it come first.
-    for r in 0..count {
-        let more = (in_64ths((room - line_gap * 2.0) * shares[r] / 100.0) - heights[r]).min(room - total)
-        if more <= 0.0 { continue }
-        heights[r] += more
-        total += more
-    }
     let lack = room - total
     if lack <= 0.0 { return heights }
     let grows = if open.contains(true) { open } else if bodies.contains(true) { bodies } else { [g.len > 0 for g in t.groups] }
@@ -903,8 +897,21 @@ priv fn Work.row_heights(mut w: Work, t: Table, inner: Inner, line_gap: f32, is_
     let high = [sum(heights, g.from, g.from + g.len, line_gap) for g in t.groups]
     let empty = ![grows[i] && high[i] > 0.0 for i in 0..high.len()].contains(true)
     let parts = in_parts(lack, [if grows[i] { Option<f32>.Some(if empty { 1.0 } else { high[i] }) } else { .None } for i in 0..high.len()])
-    for i in 0..parts.len() { stretch(mut heights, set, t.groups[i].from, t.groups[i].from + t.groups[i].len, parts[i], true) }
+    for i in 0..parts.len() { fill_group(mut heights, set, shares, t.groups[i].from, t.groups[i].from + t.groups[i].len, line_gap, high[i] + parts[i]) }
     heights
+}
+
+/// Makes the rows of a group fill the height `all`. As in Chrome those that want a share have that of the group and not of the table, and come first.
+priv fn fill_group(mut heights: Vec<f32>, set: Vec<bool>, shares: Vec<f32>, from: u32, to: u32, gap: f32, all: f32) {
+    let lack = all - sum(heights, from, to, gap)
+    if lack <= 0.0 || from == to { return }
+    for r in from..to {
+        let more = (in_64ths(all * shares[r] / 100.0) - heights[r]).min(lack)
+        if more <= 0.0 { continue }
+        heights[r] += more
+        lack -= more
+    }
+    stretch(mut heights, [set[r] || shares[r] > 0.0 for r in 0..set.len()], from, to, lack, true)
 }
 
 /// The height that a row or a group of them asks for, or 0 as long as nobody knows it.
@@ -1148,14 +1155,18 @@ priv fn Work.lines_find_percent(w: Work, b: BoxId) -> bool {
     false
 }
 
-/// How far the captions of a table reach above and below it. As long as nobody placed it, that is for this width.
-// shortcut: an item with captions of several lines that a flex box makes narrower later doesn't make more room for them
+/// How far the captions of a table reach above and below it when it is that wide. A narrower one, as it was tried before, can have them on more lines.
+// shortcut: in a flex box whose columns wrap, a table that gets as wide as its column has the room that its captions need when it is as wide as its cells
 fn Work.captions_at(mut w: Work, b: BoxId, width: f32) -> (f32, f32) {
-    if w.info[b.i].was.is_none() && w.info[b.i].last.is_none() && !w.is_turned(b) {
-        let before = std.mem.replace(mut w.t.boxes[b.i].width, width)
-        w.place_captions(b, 0.0)
-        w.t.boxes[b.i].width = before
+    let (before, is_placed) = (w.t.boxes[b.i].width, w.info[b.i].was.is_some() || w.info[b.i].last.is_some())
+    if w.is_turned(b) || is_placed && (w.captions(b) == (0.0, 0.0) || (before - width).abs() <= SLACK) { return w.captions(b) }
+    if is_placed {
+        w.open_up(b)
+        w.unsettle(b)
     }
+    w.t.boxes[b.i].width = width
+    w.place_captions(b, 0.0)
+    w.t.boxes[b.i].width = before
     w.captions(b)
 }
 

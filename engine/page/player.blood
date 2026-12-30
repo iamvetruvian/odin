@@ -146,6 +146,8 @@ pub struct Supply {
     /// The request that runs, or 0, and where its next bytes belong.
     request: u32
     at: u64
+    /// Where it began.
+    asked: u64 = 0
     /// Of the file, or 0.
     size: u64
     /// What the server said when it gave nothing.
@@ -159,7 +161,7 @@ priv fn Supply.new(url: str, how: Manner, eager: Eager) -> Supply { Supply { url
 @derive(Copy, Eq, js.Builtins)
 pub enum Eager { Nothing, Start, All }
 
-/// How many bytes one request asks for, how many seconds are kept ahead, and how much a file and all buffers may take.
+/// How many bytes one request asks for, how many seconds are kept ahead, and how much a file may take. Beyond that there is only as much ahead as it needs.
 const PART: u64 = 1024 * 1024
 const AHEAD: f64 = 30.0
 const MAX_FILE: u64 = 96 * 1024 * 1024
@@ -234,7 +236,7 @@ pub fn Page.open_film(mut p: Page, n: dom.NodeId, address: str, eager: Eager) {
             x.is_news = true
         }
     }
-    x.reels.push(p.films.reels.add(Reel.new(p.has_hevc())))
+    x.reels.push(p.films.reels.add(Reel.new(p.hevc() != .No)))
     x.supply = move s
     p.films.players.push(move x)
 }
@@ -462,8 +464,9 @@ fn Page.film_step(mut p: Page) -> bool {
         p.film_behind(i)
         p.count_below(i)
         p.lend(i)
-        if p.films.players[i].trouble == "" && (p.unpack_ahead(i) || p.speak(i)) { return true }
-        if p.tell_film(i) { return true }
+        let works = p.get_ahead(i)
+        // The page hears what is new before the rest of its sound is on its way: a busy one learned only after seconds that its film plays.
+        if p.tell_film(i) || works { return true }
         p.films.players[i].rests = p.rests_until(i)
         let x: view Player = p.films.players[i]
         // A stream has no length.
@@ -480,6 +483,19 @@ fn Page.film_step(mut p: Page) -> bool {
     for i in 0..p.films.players.len() { awake = awake || p.wants_light(i) }
     if std.mem.replace(mut p.films.is_awake, awake) != awake { p.out.push(.Awake(awake)) }
     false
+}
+
+/// Hands on what a film needs before its time. On a busy page the next step may be a whole frame away, so the pictures that another thread unpacks go
+/// there all at once, and sound for half a second.
+priv fn Page.get_ahead(mut p: Page, i: u64) -> bool {
+    if p.films.players[i].trouble != "" { return false }
+    let works = p.unpack_ahead(i)
+    while works && p.is_aside(i) && p.unpack_ahead(i) {}
+    for _ in 0..5u64 {
+        if !p.speak(i) { break }
+        works = true
+    }
+    works
 }
 
 /// When a film that runs has something to do by itself, once all is done for now. One that stands still only waits for others.
@@ -666,10 +682,16 @@ priv fn Page.load_film(mut p: Page, i: u64) -> bool {
         p.feed_film(i, at, bytes)
         return true
     }
-    p.make_space(i, now)
+    // What a camera writes in half a minute can be hundreds of megabytes.
+    if p.films.reels.cells[r].size() >= MAX_FILE {
+        p.films.reels.cells[r].pictures.keep_near(now)
+        p.films.reels.cells[r].sound.keep_near(now)
+        if p.films.players[i].ready >= 4 && p.films.reels.cells[r].size() >= MAX_FILE { return false }
+    }
     let id = p.take_id()
     p.films.players[i].supply.request = id
     p.films.players[i].supply.at = at
+    p.films.players[i].supply.asked = at
     let (url, how) = (p.upgraded(p.films.players[i].supply.url), p.films.players[i].supply.how)
     let ask = PolicyAsk { directive: "media-src", address: url.clone(), node: p.films.players[i].node }
     if !p.allows(ask) {
@@ -693,15 +715,6 @@ priv fn Page.load_film(mut p: Page, i: u64) -> bool {
     true
 }
 
-/// Forgets what is over when a file takes much room.
-priv fn Page.make_space(mut p: Page, i: u64, now: f64) {
-    for r in p.films.players[i].reels.clone() {
-        if p.films.reels.cells[r].size() < MAX_FILE { continue }
-        p.films.reels.cells[r].pictures.forget(now - 5.0)
-        p.films.reels.cells[r].sound.forget(now - 5.0)
-    }
-}
-
 /// The file is read up to its end.
 priv fn Page.film_read(mut p: Page, i: u64) {
     let r = p.films.players[i].reels[0]
@@ -722,7 +735,8 @@ priv fn Page.feed_film(mut p: Page, i: u64, at: u64, bytes: [u8]) {
         p.films.players[i].is_news = true
     } else if p.films.reels.cells[r].is_strange() {
         // Nobody waits for the rest, which may be large.
-        p.films.players[i].trouble = "There is nothing in it to play"
+        let why = p.films.reels.cells[r].refused.clone()
+        p.films.players[i].trouble = if why == "" { "There is nothing in it to play" } else { "It can't be unpacked: $why" }
         p.films.players[i].is_news = true
     }
     let known = p.films.reels.cells[r].duration()
@@ -779,8 +793,9 @@ fn Page.film_body(mut p: Page, id: u32, data: [u8], done: bool) -> bool {
 fn Page.film_failed(mut p: Page, id: u32, why: str) -> bool {
     let i = p.films.loading(id) ?? return false
     p.films.players[i].supply.request = 0
-    p.films.players[i].supply.trouble = why.clone()
     p.films.players[i].is_news = true
+    // What came of a part counts, and the next one begins there. Some servers say that they send more than there is.
+    if p.films.players[i].supply.is_own || p.films.players[i].supply.at <= p.films.players[i].supply.asked { p.films.players[i].supply.trouble = why.clone() }
     true
 }
 
@@ -869,11 +884,13 @@ priv fn Page.unpack_ahead(mut p: Page, i: u64) -> bool {
     p.return_trays(i, .Some(now))
     let x: view Player = p.films.players[i]
     if x.moves && !p.lacks_shots(i, now) { return false }
-    // What stands still needs no more than the picture for this moment.
-    if !x.moves && p.film_shot(i) is .Some(due) && x.seen >= due.decode { return false }
+    if p.is_enough(i) { return false }
     let ahead = if x.moves { p.shots_ahead(i) } else { 0.0 }
     if p.is_aside(i) { p.send_packed(i, now, ahead) } else { p.unpack_here(i, now, ahead) }
 }
+
+/// What stands still needs no more than the picture for this moment, broken or not.
+priv fn Page.is_enough(p: Page, i: u64) -> bool { !p.films.players[i].moves && p.film_shot(i) is .Some(due) && p.films.players[i].seen >= due.decode }
 
 /// How many seconds before their time samples are unpacked.
 priv fn Page.shots_ahead(p: Page, i: u64) -> f64 { if p.is_below(i) { BELOW_AHEAD } else { SHOT_AHEAD } }
@@ -915,7 +932,7 @@ fn Page.next_sample(p: Page, i: u64, now: f64, ahead: f64) -> Option<(u32, u64, 
 priv fn Page.awaits_shot(p: Page, i: u64, now: f64) -> bool {
     let x: view Player = p.films.players[i]
     let is_missing = if x.seeks { !p.has_shot(i) } else { x.shown == NEVER && !x.moves && x.shots.is_empty() }
-    is_missing && x.trouble == "" && (x.away > 0 || p.next_sample(i, now, 0.0).is_some())
+    is_missing && x.trouble == "" && (x.away > 0 || !p.is_enough(i) && p.next_sample(i, now, 0.0).is_some())
 }
 
 /// Whether there is a picture to show. When it stands still that has to be the one that is due: others that it is made from can come before it.

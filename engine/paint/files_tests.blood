@@ -38,6 +38,13 @@ test "the size of a photo is known without its pixels, whichever way up it is" {
     assert Bitmap.measure(b"nothing that we know").is_none() && Bitmap.measure([]).is_none()
 }
 
+test "nothing that a website sends reaches a decoder that pages don't need" {
+    let x = image.Image { w: 2, h: 2, pixels: Vec.filled(16, 200) }
+    for file in [image.tiff_encode(x)?, image.tga_encode(x)?] {
+        assert (try image.decode(file, FILE_CAPS)) is .Ok(_) && read_image(file).is_none() && Bitmap.measure(file).is_none()
+    }
+}
+
 /// How large a picture of rows is that are 16 pixels high, dark (d) and light (l) in turn, and which of them are there.
 priv fn stripes(file: [u8]) -> str {
     let .Some(x) = read_image(file) else { return "none" }
@@ -134,7 +141,7 @@ test "files that say too much, or too little, show what there is" {
     // Nine blue ones, whose rows come in rounds: the first is that of a corner alone, and the next brings the one on the right.
     let rounds = url.base64("iVBORw0KGgoAAAANSUhEUgAAAAMAAAADCAIAAAGuTRJ+AAAAGElEQVR4AQXBAQEAAACAEP9PFwghQggRDYaaCPgq1LVtAAAAAElFTkSuQmCC") ?? []
     assert Bitmap.decode(rounds) is .Some(x) && x.pixels == Vec.filled<u32>(9, want[0])
-    assert Bitmap.decode(rounds.slice(0, 57)) is .Some(x) && x.width == 3 && [x.pixels[0], x.pixels[2], x.pixels[8]] == [want[0], want[0], 0xFF00_0000]
+    assert Bitmap.decode(rounds.slice(0, 57)) is .Some(x) && x.width == 3 && [x.pixels[0], x.pixels[2], x.pixels[8]] == [want[0], want[0], want[0]]
     // Of broken ones only the pixels tell.
     assert "${sizes(png)}, ${sizes(png.slice(0, png.len() - 14))}, ${sizes(icon)}" == "1x1 1x1, ? 1x1, ? 3x2"
     assert Bitmap.decode(b"GIF89a\x01\0\x01\0\0\xFF\0,\0\0\0\0\x01\0\x01\0\0\x02\0;") is .Some(x) && x.pixels == [0]

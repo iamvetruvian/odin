@@ -110,6 +110,7 @@ extern service Kit {
     fn flag(from: Obj, name: Sel) -> bool = "objc_msgSend"
     fn flag_one(from: Obj, name: Sel, a: Option<Obj>) -> bool = "objc_msgSend"
     fn flag_number(from: Obj, name: Sel, a: u64) -> bool = "objc_msgSend"
+    fn flag_name(from: Obj, name: Sel, a: Sel) -> bool = "objc_msgSend"
     fn flag_output(from: Obj, name: Sel, to: Obj, kind: u64, queue: std.ffi.Ptr<u8>, why: u64) -> bool = "objc_msgSend"
     fn flag_folder(from: Obj, name: Sel, path: Obj, deep: bool, how: Option<Obj>, why: u64) -> bool = "objc_msgSend"
     fn rect(from: Obj, name: Sel) -> Rect = "objc_msgSend"
@@ -218,6 +219,9 @@ extern service Kit {
     @c_symbol("odin_cocoa_has") fn has_kind() -> std.ffi.CFn<u64>
     @c_symbol("odin_cocoa_hand_over") fn hand_over() -> std.ffi.CFn<u64>
     @c_symbol("odin_cocoa_take_back") fn take_back() -> std.ffi.CFn<u64>
+    @c_symbol("odin_cocoa_serves_kind") fn serves_kind() -> std.ffi.CFn<u64>
+    @c_symbol("odin_cocoa_serve_text") fn serve_text() -> std.ffi.CFn<u64>
+    @c_symbol("odin_cocoa_served") fn on_served() -> std.ffi.CFn<u64>
     @c_symbol("odin_cocoa_fact_names") fn fact_names() -> std.ffi.CFn<u64>
     @c_symbol("odin_cocoa_fact") fn fact() -> std.ffi.CFn<u64>
     @c_symbol("odin_cocoa_fact_for") fn fact_for() -> std.ffi.CFn<u64>

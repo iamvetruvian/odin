@@ -41,9 +41,7 @@ pub struct Input {
     priv beside: dom.Point = dom.Point { node: dom.NONE, at: 0 }
     /// The text in `Dom.start` that was pressed. Tab goes on from there, past what comes before it.
     priv start_text: dom.NodeId = dom.NONE
-    /// Of each group of radio buttons the one that had the focus last.
-    priv radios: Vec<dom.NodeId> = []
-    /// The field in which a script selected text last, until `MarkedIn` asks.
+    /// The field or the editor in which a script selected text last, until `MarkedIn` asks.
     priv marked: dom.NodeId = dom.NONE
     /// What draws the text that a person typed into a field which nobody sees, and that field: `find_stages`.
     priv stages: Vec<(dom.NodeId, dom.NodeId)> = []
@@ -90,14 +88,14 @@ pub struct Input {
     priv rested: (f32, f32, dom.NodeId)
     priv awaits: f64 = std.f64.NEG_INFINITY
     priv leads: bool = false
+    /// The box that it scrolls there instead, or `NONE`, and when it was that the page looked.
+    priv box: (dom.NodeId, f64)
     /// `In.Wheel.at` of the last turn.
     priv wheeled: f64 = 0.0
     /// `styleWithCSS` and `defaultParagraphSeparator`: whether commands write styles instead of elements such as `<b>`, and
     /// what a new line is.
     with_css: bool
     separator: str
-    /// The text copied last.
-    priv copied: str
     /// Files from an agent, for the field it named, or from the user for the field that `asks`.
     pub uploads: Vec<page.Upload>
     priv asks: dom.NodeId
@@ -114,7 +112,7 @@ pub fn Input.new() -> Input {
     Input {
         cursor: PointerLook {}, link: .Some(""), x: 0.0, y: 0.0, inside: false, by_key: true, autofocused: false, pressed: std.f64.NEG_INFINITY,
         picking: Picking {}, goal: .None, picked: (dom.NONE, 0, 0), menu: Menu {}, typed: "", typed_at: 0.0,
-        backs: Map.new(), closers: [], chosen: js.NO_KEY, undo: Map.new(), typing: .None, draft: .None, is_drafting: false, caret: .None, child_caret: .None, dragged: dom.NONE, rolling: (dom.NONE, 0.0), rested: (-1.0, -1.0, dom.NONE), with_css: false, separator: "div", copied: "", uploads: [], asks: dom.NONE, note: "",
+        backs: Map.new(), closers: [], chosen: js.NO_KEY, undo: Map.new(), typing: .None, draft: .None, is_drafting: false, caret: .None, child_caret: .None, dragged: dom.NONE, rolling: (dom.NONE, 0.0), box: (dom.NONE, 0.0), rested: (-1.0, -1.0, dom.NONE), with_css: false, separator: "div", uploads: [], asks: dom.NONE, note: "",
         places: ((0.0, 0.0), []),
     }
 }
@@ -128,7 +126,13 @@ pub fn Input.trace(i: Input, mut m: js.Marker) { m.key(i.chosen) }
 
 /// The trees outside of the page that nothing else keeps: what undo goes back to.
 priv fn undo_copies(p: page.Page, mut out: Vec<dom.NodeId>) {
-    p.web.input.undo.for_each { _, h => for s in h.steps { if s.copy.is_some() { out.push(s.copy) } } }
+    p.web.input.undo.for_each { _, h =>
+        for i in 0..h.steps.len() { for k in 0..h.steps[i].parts.len() {
+            // Most are those of the step before.
+            let x = h.steps[i].parts[k]
+            if i == 0 || k >= h.steps[i - 1].parts.len() || h.steps[i - 1].parts[k] != x { out.push(x) }
+        } }
+    }
 }
 
 priv fn is_gone(d: dom.Dom, n: dom.NodeId) -> bool { n.is_some() && d.kind(n) == .Free }
@@ -136,6 +140,7 @@ priv fn is_gone(d: dom.Dom, n: dom.NodeId) -> bool { n.is_some() && d.kind(n) ==
 /// Forgets nodes that are gone, since their numbers go to others.
 priv fn forget_nodes(mut p: page.Page) {
     if is_gone(p.dom, p.dom.start) { p.dom.start = dom.NONE }
+    p.dom.kept_radios = [n for n in p.dom.kept_radios if !is_gone(p.dom, n)]
     if is_gone(p.dom, p.web.input.start_text) { p.web.input.start_text = dom.NONE }
     if p.web.input.draft is .Some(x) && is_gone(p.dom, x.node) { p.web.input.draft = .None }
     let d: view dom.Dom = p.dom
@@ -144,8 +149,8 @@ priv fn forget_nodes(mut p: page.Page) {
     if p.web.input.corner is .Some(c) && is_gone(d, c.0.node) { p.web.input.corner = .None }
     if is_gone(d, p.web.input.picking.from.node) || is_gone(d, p.web.input.picking.to.node) { p.web.input.picking = Picking {} }
     p.web.input.closers = [n for n in p.web.input.closers if !is_gone(d, n)]
-    p.web.input.radios.retain { n => !is_gone(d, n) }
     if is_gone(d, p.web.input.rolling.0) { p.web.input.rolling.0 = dom.NONE }
+    if is_gone(d, p.web.input.box.0) { p.web.input.box.0 = dom.NONE }
     if is_gone(d, p.web.logins.typed) { p.web.logins.typed = dom.NONE }
     if is_gone(d, p.web.logins.name) { p.web.logins.name = dom.NONE }
     p.web.logins.passwords.retain { n => !is_gone(d, n) }
@@ -262,6 +267,8 @@ pub enum InputHelper {
     PullAlong
     /// `(used)`: `Out.Wheeled`
     Wheeled
+    /// `(x, y, held, mods)`: `Out.LedMouse`
+    LedMouse
     /// `(number, used)`: `Out.Took`, and `(dy)`: `Out.Zooms`
     Took
     Zooms
@@ -462,7 +469,14 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
         }
         .HeldFiles => {
             let out: Vec<js.Value> = []
-            for f in p.web.input.uploads.clone() { out.push(if f.name == "" { text_value(mut p, std.text.from_utf8_lossy(f.data)) } else { new_file(mut p, file_of(f))? }) }
+            for f in p.web.input.uploads.clone() {
+                if f.name != "" {
+                    out.push(new_file(mut p, file_of(f))?)
+                    continue
+                }
+                let (kind, said) = (text_value(mut p, if f.media_type == "" { "text/plain" } else { f.media_type.clone() }), text_value(mut p, std.text.from_utf8_lossy(f.data)))
+                out.push(p.vm.new_array([kind, said]).value())
+            }
             p.vm.new_array(move out).value()
         }
         .PutFiles => {
@@ -573,7 +587,7 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
             // Where many lines can be, the one with the caret is enough.
             if p.dom.is_tag(n, .Textarea) || is_editable(p, n) && !p.dom.is_text_field(n) { reveal_caret(mut p, n, "needed", "hidden") } else {
                 scroll_into_view(mut p, n, "needed", "hidden", .Styled)
-                if can_type(p, n) { reveal_caret(mut p, n, "nearest", "nearest") }
+                if can_type(p, n) { reveal_in_field(mut p, n) }
             }
             js.UNDEFINED
         }
@@ -595,6 +609,10 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
         .PullAlong => js.Value.bool(pull_along(mut p, n, number_arg(p, a, 1), number_arg(p, a, 2), number_arg(p, a, 3), if a.len > 4 { number_arg(p, a, 4) } else { 0.0 }))
         .Wheeled => {
             if p.opening.kind is .Frame { p.out.push(.Wheeled(p.vm.to_bool(p.vm.arg(a, 0)))) }
+            js.UNDEFINED
+        }
+        .LedMouse => {
+            if p.opening.kind is .Frame { p.out.push(.LedMouse { x: number_arg(p, a, 0), y: number_arg(p, a, 1), buttons: number_arg(p, a, 2).to_u8(), mods: number_arg(p, a, 3).to_u8() }) }
             js.UNDEFINED
         }
         .Took => {
@@ -906,6 +924,9 @@ pub fn user_did(mut p: page.Page, m: page.In) -> Option<js.Outcome> {
             run_hook(mut p, .Compose, [v, js.Value.int(at.to_u64()), js.Value.bool(done)])
         }
         .Paste(clip) => {
+            // The page around this frame has nothing for the keys of an agent. Then it is what was copied here.
+            let own = p.near.copied.clone()
+            let clip: view page.Clip = if clip.text == "" && clip.html == "" && clip.image.is_empty() && clip.files.is_empty() { own } else { clip }
             let (text, html) = (text_value(mut p, clip.text.clone()), text_value(mut p, clip.html.clone()))
             let image = if clip.image.is_empty() { js.UNDEFINED } else { new_bytes(mut p, clip.image.clone()) }
             p.web.input.uploads = clip.files.clone()
@@ -1016,6 +1037,17 @@ pub fn user_did(mut p: page.Page, m: page.In) -> Option<js.Outcome> {
             let n = p.node_of_child(id) ?? return .None
             scroll_by_key(mut p, n, key, mods)
             return .Some(.Done(js.UNDEFINED))
+        }
+        .ChildMouse { id, x, y, buttons, mods } => {
+            // What it did there may have taken the frame away. Then it is still where it was.
+            let (x, y) = if p.node_of_child(id) is .Some(n) {
+                let r = out_of_frame(mut p, n, paint.Rect { x, y, w: 0.0, h: 0.0 })
+                let (px, py, _) = frame_point(mut p, n, r.x, r.y)
+                if p.children.place_by(id) is .Some(i) { p.children.all[i].mouse = .Some((px, py)) }
+                (r.x, r.y)
+            } else { (p.web.input.x, p.web.input.y) }
+            if p.opening.kind is .Frame { p.out.push(.LedMouse { x, y, buttons, mods }) }
+            run_hook(mut p, .Mouse, [js.Value.int(5), js.Value.num(x.to_f64()), js.Value.num(y.to_f64()), js.ZERO, js.Value.int(buttons.to_u64()), js.ZERO, js.Value.int(mods.to_u64())])
         }
         .ChildReveal { id, part } => {
             show_in_frame(mut p, id, part)
@@ -1366,6 +1398,12 @@ priv fn show_menu(mut p: page.Page, n: dom.NodeId, x: f32, y: f32) {
     // Its buttons lie over it.
     let player = chain(p.dom, n).find({ x => p.dom.is_tag(x, .Video) || p.dom.is_tag(x, .Audio) }) ?? dom.NONE
     let film = p.films.address(player)
+    // One that can't be played here is still a file for another program.
+    if film == "" && player.is_some() {
+        let source = if p.dom.has_attr(player, "src") { player } else { p.dom.children(player).find({ x => p.dom.is_tag(x, .Source) }) ?? player }
+        let address = full_url(p, p.dom.attr_or_empty(source, "src").trim())
+        if address.starts_with("http") { film = address }
+    }
     let is_sound = film != "" && p.dom.is_tag(player, .Audio)
     let editable = p.dom.is_text_field(n) || is_editable(p, n)
     let wrong = if editable { take_wrong(mut p, x, y) } else { "" }
@@ -1555,11 +1593,7 @@ priv fn set_focus(mut p: page.Page, n: dom.NodeId, visible: bool, by_press: bool
     note_caret(mut p)
     // The text of a field shows from its start again once the user is done with it.
     if old.is_some() && p.dom.is_tag(old, .Input) && scroll_of(p.dom, old) != (0.0, 0.0) { scroll_to(mut p, old, 0.0, 0.0, .Now) }
-    if n.is_some() && is_radio(p.dom, n) {
-        let group = p.dom.radio_group(n)
-        p.web.input.radios.retain({ r => !group.contains(r) })
-        p.web.input.radios.push(n)
-    }
+    if n.is_some() && is_radio(p.dom, n) { p.dom.keep_radio(n) }
     if n.is_some() {
         p.dom.start = n
         p.dom.start_gone = false
@@ -1791,12 +1825,12 @@ priv fn is_list_stop(p: page.Page, n: dom.NodeId) -> bool {
     n == (all.find({ o => o == p.dom.focus }) ?? all.find({ o => p.dom.is_selected(o) }) ?? all[0])
 }
 
-/// Tab stops once in a group of radio buttons: at the one that is on, or else at the one that had the focus last, or at the first, and on its way back
+/// Tab stops once in a group of radio buttons: at the one that is on, or else at the one in `Dom.kept_radios`, or at the first, and on its way back
 /// at the last.
 priv fn is_group_stop(p: page.Page, n: dom.NodeId, back: bool) -> bool {
     if !is_radio(p.dom, n) || n == p.dom.focus { return true }
     let group = p.dom.radio_group(n).filter { r => !p.dom.is_disabled(r) }
-    group.is_empty() || n == group[group.find_index({ r => p.dom.is_checked(r) }) ?? group.find_index({ r => p.web.input.radios.contains(r) }) ?? if back { group.len() - 1 } else { 0 }]
+    group.is_empty() || n == group[group.find_index({ r => p.dom.is_checked(r) }) ?? group.find_index({ r => p.dom.kept_radios.contains(r) }) ?? if back { group.len() - 1 } else { 0 }]
 }
 
 priv fn next_radio(d: dom.Dom, n: dom.NodeId, forward: bool) -> dom.NodeId {
@@ -1831,7 +1865,8 @@ pub fn user_scrolls(p: page.Page, n: dom.NodeId, across: bool) -> bool {
         // What `<body>` says counts for the page unless `<html>` says something, whichever way.
         let body = layout.page_leader(p.dom, p.css)
         if body.is_some() && layout.speaks_for_page(p.dom, p.css, body) { how = if across { p.css.style(body).overflow_x } else { p.css.style(body).overflow_y } }
-        return !p.view.still && !(how is .Hidden | .Clip)
+        // As in Chrome nothing moves behind what fills the screen, by the wheel or by keys.
+        return !p.view.still && !(how is .Hidden | .Clip) && !p.dom.is_on_top(p.dom.full())
     }
     how is .Auto | .Scroll && !layout.speaks_for_page(p.dom, p.css, n) || p.dom.is_tag(n, .Textarea)
 }

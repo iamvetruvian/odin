@@ -21,6 +21,8 @@ pub struct Near {
     /// What is in the storages of all of them, and how many changes to those the browser was told of.
     pub shelves: Vec<web.Shelf>
     pub stored: u64
+    /// What was copied last in any of them, for the keys of agents and test suites: the clipboard of the desktop isn't theirs.
+    pub copied: Clip = Clip { text: "" }
     /// Who hears `load` or, of the windows, `pageshow` right now, with the jobs that this leaves.
     pub loaded: Vec<js.Object> = []
     /// Since when nothing runs here.
@@ -59,16 +61,20 @@ pub struct Near {
     pub film_aim: Option<FilmAim> = .None
     /// There is memory for pictures that somebody else shows, or makes: `In.Trays`.
     has_trays: bool = false
+    /// `In.Hevc`
+    has_hevc: bool = false
     /// What a chip of this computer can unpack, by `letters_of`. `None`: nobody asked yet.
     pub chips: Option<Vec<u32>> = .None
     /// Where the page asks for a picture in a tray, or 0: `new_reader`. There has to be one as soon as there is something in `chips`.
     pub reader: u64 = 0
-    /// So many rows more than the view has fit into the memory of the picture, and so many pixels for `Under`. What was painted for either of them is in `strips`, in the order of `Out`.
+    /// So many rows more than the view has fit into the memory of the picture, and so many pixels for `Under`. What was painted for either of them, or for a belt, is in `strips`, in the order of `Out`.
     pub spare: u32 = 0
     pub under: u64 = 0
     /// And so many it wants, from the next `Out.Shift` on that goes nowhere.
     pub wants_spare: u32 = 0
     pub strips: Vec<paint.Bitmap> = []
+    /// From which pixel of the memory on there is room for what scrolls in one box, and for how many: `belt.blood`.
+    pub belts: (u64, u64)
     /// The memory of the picture has room for another one beside it, and the next one goes there: `Page.goes_beside`.
     pub beside: bool = false
     pub aside: bool = false
@@ -120,7 +126,7 @@ const AT_WORK: u32 = std.u32.MAX
 const OWN_NUMBERS: u32 = 0x8000_0000
 
 fn Near.new() -> Near {
-    Near { away: [], seats: [Seat { place: AT_WORK, number: 0, held: true }], hearing: 0, made: 0, turn: 0, paused: .None, shelves: [web.Shelf.new("", [])], stored: 0, asleep: .None, calls: Calls.new() }
+    Near { away: [], seats: [Seat { place: AT_WORK, number: 0, held: true }], hearing: 0, made: 0, turn: 0, paused: .None, shelves: [web.Shelf.new("", [])], stored: 0, asleep: .None, belts: (0, 0), calls: Calls.new() }
 }
 
 // --- Changing places ----------------------------------------------------------------------------
@@ -450,6 +456,7 @@ priv fn Page.make_empty(mut p: Page, id: u32, is_tab: bool, view: View, name: st
         scripts: [], ancestors: if is_tab { [] } else { web.ancestors_with(p) }, kind: if is_tab { .Page } else { .Frame }, sandbox: sandbox.clone(),
         entries: [], entry: 0, before: .None, cookies: SeenCookies { heard: 0, ..p.opening.cookies.clone() },
         session_shelf: if is_tab { "own $number" } else { p.opening.session_shelf.clone() }, name: name.clone(), top: if is_tab { number } else { p.opening.top }, waited: 0.0, has_opener: is_tab, policies: p.policy_texts(),
+        acted: p.opening.acted && !is_tab, may_sound: web.may_sound(p),
         ..p.opening.clone()
     }
     let (seed, picture) = (web.random_bytes(mut p, 32), p.screen.picture)
@@ -646,6 +653,8 @@ priv fn Page.sleep(mut p: Page, on: bool, now: f64) {
         if i > 0 { js.turn(mut p, i.to_u8()) }
         if on {
             p.rest_streams()
+            // The bar in which somebody looks for a text closes when they leave, and who comes back finds no marks of that.
+            if p.finder.text != "" { p.find("", .Look) }
         } else {
             for t in mut p.timers { t.due += now - since }
             if p.loader.stage == .Loaded && p.loader.refresh is .Some((at, to)) { p.loader.refresh = .Some((at + now - since, to.clone())) }
@@ -666,11 +675,26 @@ pub fn Page.say_now(mut p: Page, move m: Out) {
     p.near.sent.push(move m)
 }
 
+/// Sends off the next pass of every WebGL picture that a frame waits for. The page of a frame is at work meanwhile: handed on out of `Near.away`,
+/// a page in a page down to what a context holds, `blood check` takes everything here for borrowed.
+priv fn Page.push_pictures(mut p: Page) {
+    if p.screen.left { web.push_scenes(mut p) }
+    if p.near.away.is_empty() || p.near.paused.is_some() { return }
+    let was = p.realm
+    for i in 0..p.near.seats.len() {
+        if i == was.to_u64() || !p.near.seats[i].held || !p.of_realm(i.to_u8()).screen.left { continue }
+        js.turn(mut p, i.to_u8())
+        web.push_scenes(mut p)
+    }
+    if p.realm != was { js.turn(mut p, was) }
+}
+
 /// Does the next thing there is to do, in whichever page. What they say is in `out` then: for the others, `Out.From`
 /// says whose it is.
 pub fn Page.work(mut p: Page, now: f64) -> Status {
     // What nobody has taken yet says itself whose it is.
     if p.realm != 0 { p.near.sent.append_move(std.mem.take(mut p.out)) }
+    p.push_pictures()
     if !p.near.leaving.is_empty() { p.drop_views() }
     // Ads make many frames that are soon gone, and there is only room for so many: `js.MAX_REALMS`. With 1, canvases ask for it.
     if p.vm.realms_made >= 64 || p.vm.live_limit == 1 { js.collect(mut p) }

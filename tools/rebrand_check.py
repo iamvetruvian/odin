@@ -143,34 +143,34 @@ def check_repo(root: pathlib.Path) -> tuple[list[str], list[str]]:
         invariants.append(f"engine/web/parts.blood: missing {expected_part}")
 
     # 3. User-Agent / Net.agent_at / UA-CH brand regex lockstep
-    browser = read("browser.blood")
+    browser = read("browser/browser.blood")
     req = read("net/request.blood")
     win_js = read("engine/web/script/window.blood")
     if f"; {display}/$VERSION)" not in browser:
-        invariants.append(f'browser.blood: USER_AGENT missing "; {display}/$VERSION)"')
+        invariants.append(f'browser/browser.blood: USER_AGENT missing "; {display}/$VERSION)"')
     if f'find("; {display}/")' not in req:
         invariants.append(f'net/request.blood: missing find("; {display}/")')
     if f"/(Chrome|{display})\\/" not in win_js:
         invariants.append(f"engine/web/script/window.blood: UA-CH regex missing /(Chrome|{display})\\/")
 
     # 4. Auto-updater must NOT point at upstream Hemoglobin releases
-    newer = read("newer.blood")
+    newer = read("browser/newer.blood")
     rm = re.search(r'const RELEASES: str = "([^"]*)"', newer)
     if not rm or upstream in rm.group(1):
-        invariants.append(f"newer.blood: RELEASES must not point at upstream {upstream}")
+        invariants.append(f"browser/newer.blood: RELEASES must not point at upstream {upstream}")
 
     # 5. Root package manifest
     pkg = read("package.blood")
     if f'name: "{cli}"' not in pkg or f'entry: "{cli}.main"' not in pkg:
         invariants.append(f'package.blood: expected name: "{cli}" and entry: "{cli}.main"')
 
-    # 6. Brand SVG parity with browser.blood MARK & ui/interface.blood <symbol id="logo">
+    # 6. Brand SVG parity with browser/browser.blood MARK & ui/interface.blood <symbol id="logo">
     mm = re.search(r'const MARK: str = "([^"]*)"', browser)
     mark_svg = read("brand/mark.svg")
     logo_svg = read("brand/logo.svg")
     iface = read("ui/interface.blood")
     if not mm or f'd="{mm.group(1)}"' not in mark_svg:
-        invariants.append(f"brand/mark.svg: does not match {cli}.MARK in browser.blood")
+        invariants.append(f"brand/mark.svg: does not match {cli}.MARK in browser/browser.blood")
     stripped_logo = logo_svg.replace(f' fill="{accent}"', "")
     start = stripped_logo.find("<path")
     end = stripped_logo.find("</svg>")

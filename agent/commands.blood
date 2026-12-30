@@ -115,6 +115,8 @@ struct Run {
     /// Its name and its parameters, to try once more if what it is about was made anew since the last answer, and whether it does so.
     again: Option<(str, str)> = .None
     is_looking_anew: bool = false
+    /// There is another step in the same call.
+    has_more: bool = false
     /// A key was pressed: where the focus is in the frames, or in the page around them, is worth a word.
     keys: bool = false
     /// When to give up on this stage, and on all of them: some pages lead on and on.
@@ -495,7 +497,7 @@ priv fn Browser.begin_run(mut b: Browser, id: u32, name: str, params: str) needs
         "location" => {
             let first = p.need("latitude")?
             let zone = p.text("zone") ?? if first.contains("/") || first == "UTC" { first.clone() } else { "" }
-            if zone != "" && js.zone_named(zone).is_none() { fail Wrong { why: "\"$zone\" is no time zone such as America/New_York" } }
+            if zone != "" && js.zone_named(zone, []).is_none() { fail Wrong { why: "\"$zone\" is no time zone such as America/New_York" } }
             if first == "off" { b.agents[k].place = .None } else if zone != first {
                 let (latitude, longitude) = (p.number("latitude")? ?? 0.0, p.number("longitude")? ?? fail Wrong { why: "A place has a latitude and a longitude" })
                 if !(latitude.abs() <= 90.0 && longitude.abs() <= 180.0) { fail Wrong { why: "A latitude goes from -90 to 90, a longitude from -180 to 180" } }
@@ -1423,7 +1425,8 @@ fn Browser.hear_reply(mut b: Browser, number: u32, id: u32, move reply: page.Rep
                         let head = if earlier == title || earlier.starts_with("$title\n") { title } else { "" }
                         earlier = earlier[head.len()..].trim_start().clone()
                         let passing = if meanwhile == "" { "" } else { b.passing(number, meanwhile, sight.lines) }
-                        text = b.tell_news(number, sight, if focus == page.IN_FRAME { "" } else { focus }, b.runs[r].command is .Some(.Press { .. } | .Key { .. }))
+                        let asked = b.runs[r].asked_for()
+                        text = b.tell_news(number, sight, if focus == page.IN_FRAME { "" } else { focus }, b.runs[r].command is .Some(.Press { .. } | .Key { .. }), asked)
                         b.runs[r].keys = b.runs[r].command is .Some(.Press { .. } | .Key { .. })
                         // What comes into a frame takes a moment, what happens in one can be for the page around it, and before
                         // nothing seems to have changed they are worth a look.
@@ -1441,13 +1444,10 @@ fn Browser.hear_reply(mut b: Browser, number: u32, id: u32, move reply: page.Rep
                     }
                     _ => {}
                 }
-                // A file that it saved is what came of it.
-                let saved = [says(x) for x in b.tabs[t].happened if x.starts_with("Saved ")]
-                b.tabs[t].happened.retain({ x => !x.starts_with("Saved ") })
-                text = lines_of(std.text.join(saved, "\n"), text)
+                text = lines_of(b.tabs[t].take_saved(), text)
                 let opened = b.runs[r].opened
-                if b.tab(opened).is_some() {
-                    let is_new = b.tab(opened) is .Some(o) && b.tabs[o].last_told.page == 0
+                if b.tab(opened) is .Some(o) {
+                    let is_new = b.tabs[o].last_told.page == 0
                     text = lines_of(text, if is_new { "= This opened tab $opened, which shows now:" } else { "= This brought tab $opened to the front:" })
                     b.runs[r].tab = opened
                 } else if b.tabs[t].going.is_none() && !b.is_downloading(tab) {
@@ -1467,7 +1467,15 @@ fn Browser.hear_reply(mut b: Browser, number: u32, id: u32, move reply: page.Rep
                 b.runs[r].frame = 0
                 b.runs[r].due = std.sys.Clock.now() + LOADING_TIME
                 b.runs[r].last = b.runs[r].due + DOING_TIME
-                if b.tab(opened) is .Some(o) && b.tabs[o].going.is_none() { b.settle(id) }
+                if b.tab(opened) is .Some(o) && b.tabs[o].going.is_none() {
+                    // The file can be on disk before the click answers. No page came with it.
+                    if b.tabs[o].live == 0 && b.tabs[o].visits.is_empty() {
+                        if b.is_downloading(opened) { return }
+                        let saved = b.tabs[o].take_saved()
+                        if saved != "" { return b.finish(id, opened, lines_of(b.runs[r].text, saved), [], false) }
+                    }
+                    b.settle(id)
+                }
             }
         }
     }
@@ -1491,6 +1499,13 @@ priv fn since(news: str) -> str { if news.contains("\n") { "= Since the last ans
 priv fn says(text: str, sign: str = "=") -> str { if text == "" { "" } else { "$sign $text" } }
 
 priv fn lines_of(a: str, b: str) -> str { if a == "" || b == "" { "$a$b" } else { "$a\n$b" } }
+
+/// A file that it saved is what came of it.
+priv fn Tab.take_saved(mut t: Tab) -> str {
+    let saved = [says(x) for x in t.happened if x.starts_with("Saved ")]
+    t.happened.retain({ x => !x.starts_with("Saved ") })
+    std.text.join(saved, "\n")
+}
 
 priv fn Browser.is_downloading(b: Browser, tab: u32) -> bool { b.downloads.any({ d => d.tab == tab && d.number != 0 }) }
 
@@ -1598,7 +1613,7 @@ fn Browser.next_due(b: Browser) -> u64 {
     for t in b.tabs { if t.stale_until != 0 { due = std.num.min(due, t.stale_until) } }
     for s in b.captures.shares { if s.due < due && b.has_page(s.page) && !b.is_full(s.page) { due = s.due } }
     if b.driver is .Some(d) { due = std.num.min(due, d.next_due()) }
-    for x in [b.service_due(), b.save_at, b.trim_at, b.next_leave(), b.next_waking(), b.next_agent(), b.newer.due, b.next_offer(), b.names_due(), b.routes.check_at, b.next_ceremony(), b.next_key(), b.next_pad(), b.next_packing(), b.next_chip(), b.looks_at] { due = std.num.min(due, x) }
+    for x in [b.service_due(), b.save_at, b.trim_at, b.next_leave(), b.next_waking(), b.next_agent(), b.newer.due, b.next_offer(), b.names_due(), b.routes.check_at, b.next_ceremony(), b.next_key(), b.next_pad(), b.next_packing(), b.next_chip(), b.chip_at, b.looks_at] { due = std.num.min(due, x) }
     for f in b.fronts { due = std.num.min(due, b.stuck_at(f.active)) }
     due
 }
@@ -1626,6 +1641,7 @@ fn Browser.tick(mut b: Browser) needs { Machine } {
     b.tend_keys(now)
     b.tend_pads(now)
     if b.newer.due <= now { b.look_for_newer() }
+    if b.chip_at <= now { b.try_chip() }
     b.tend_agents(now)
     b.tick_names()
     if b.routes.check_at <= now { b.check_routes() }

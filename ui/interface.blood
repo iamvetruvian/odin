@@ -129,7 +129,7 @@ button, input, select { font: inherit; color: inherit; margin: 0; }
 button { appearance: none; border: 0; background: transparent; padding: 0; border-radius: 7px; }
 input { caret-color: var(--red); }
 ::selection { background: var(--mark); }
-button:focus-visible, .row:focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; }
+button:focus-visible, .row:focus-visible, #list:focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; }
 svg { display: block; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .brand { fill: var(--red); stroke: none; }
 
@@ -238,7 +238,7 @@ html:not(.visit) #settle, .visit #new { display: none; }
 #star[aria-pressed=true] svg, .star { color: var(--red); fill: var(--red); }
 #place { position: relative; flex: 1; min-width: 0; display: flex; align-self: stretch; }
 #address { width: 100%; padding: 0 12px; border: 0; outline: 0; background: transparent; user-select: text; cursor: text; }
-#address::placeholder, #words::placeholder, #past::placeholder { color: var(--soft); }
+input::placeholder { color: var(--soft); }
 /* While nobody types, the address is shown with its host standing out. */
 #shown { position: absolute; inset: 0; padding: 0 12px; display: flex; align-items: center; color: var(--soft); pointer-events: none; }
 #shown span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
@@ -349,11 +349,6 @@ html:not(.side) :is(#sheet, #panes, #slot, #faves, #space-row, #lists, #agents, 
 /* These stay when the side goes away. */
 .side #tail { position: fixed; visibility: visible; background: none; }
 .side #others { display: none; }
-/* While the side is away the ground above the page says that an agent is in the tab, that a page hears or sees the user, and when a proxy is active. */
-.side #agent, .away:not(.out) #capture { position: fixed; left: calc(var(--lights, 0px) + 8px); top: 1px; height: 28px; visibility: visible; }
-.away:not(.out) #proxy.on { position: fixed; left: auto; right: calc(var(--tail, 0px) + 6px); top: 1px; height: 28px; visibility: visible; }
-.out #agent { display: none; }
-.away #bar:has(#capture:not([hidden])) #agent { left: calc(var(--lights, 0px) + 72px); }
 .side #slot { position: relative; flex: none; height: 32px; margin: 6px 0 8px; background: var(--field); }
 .side #field { height: 32px; margin: 0; background: none; }
 .side #busy { left: 8px; right: 8px; bottom: 0; }
@@ -491,28 +486,18 @@ html:not(.away) #verge, .away #pull { display: none; }
 #start { position: fixed; inset: 0 var(--right) var(--below) 0; overflow: hidden; background: var(--bar); }
 #start > * { z-index: 1; }
 #start::before, #start::after {
-    content: ''; position: absolute; inset: 0; z-index: 0;
-    pointer-events: none; transform-origin: 50% 100%;
+    content: ''; position: absolute; inset: 5.5% 0 -5.5% 0; z-index: 0;
+    pointer-events: none;
 }
 /* Core bottom-emerging vertical-column curtain glow: shallow middle, smooth rise toward edges. */
 #start::before {
     background-image: -odin-curtain(16% 62% 3.8 in oklab, var(--glow-core-0) 0%, var(--glow-core-1) 18%, var(--glow-core-2) 40%, var(--glow-core-3) 66%, var(--glow-core-4) 86%, transparent 100%);
-    animation: glow-core 9s ease-in-out infinite alternate;
 }
 /* Optical bloom halo: hot luminous bottom rim and wide atmospheric upward curtain haze. */
 #start::after {
     background-image:
         -odin-curtain(6% 18% 3.4 in oklab, var(--glow-rim-0) 0%, var(--glow-rim-1) 35%, var(--glow-rim-2) 70%, transparent 100%),
         -odin-curtain(28% 78% 2.8 in oklab, var(--glow-halo-0) 0%, var(--glow-halo-1) 25%, var(--glow-halo-2) 54%, var(--glow-halo-3) 80%, transparent 100%);
-    animation: glow-bloom 11s ease-in-out -3.5s infinite alternate;
-}
-@keyframes glow-core {
-    0% { opacity: 0.88; transform: scaleY(0.96); }
-    100% { opacity: 1; transform: scaleY(1.03); }
-}
-@keyframes glow-bloom {
-    0% { opacity: 0.65; transform: scaleY(0.92); }
-    100% { opacity: 1; transform: scaleY(1.08); }
 }
 .side #start { inset: var(--top) var(--right) var(--below) var(--left); border-radius: 8px; }
 .away :is(#start, #settings) { border-radius: 0; }
@@ -541,7 +526,7 @@ body:has(#suggest:not([hidden])) #promise { display: none; }
 /* The settings, which are in a tab as well: a sheet for each part, one below the other. */
 #settings { position: fixed; inset: var(--top) var(--right) var(--below) var(--left); overflow: auto; outline: 0; background: var(--bar); }
 .side #settings { border-radius: 8px; }
-.side #settings label:has([name=bar]) { display: none; }
+.side #settings label:has([name=bar]), .private #places-of small { display: none; }
 .tick:has(input:disabled) { opacity: 0.55; }
 #settings > div { max-width: 640px; margin: 0 auto; padding: 28px 16px 40px; }
 #settings h1 { margin: 0 0 14px 18px; font-size: 22px; line-height: 28px; font-weight: 600; }
@@ -553,7 +538,7 @@ body:has(#suggest:not([hidden])) #promise { display: none; }
 .pair .choices { flex-wrap: wrap; max-width: 100%; margin: 0; }
 .pair .choices label { flex: auto; padding: 5px 16px; }
 #default-zoom { accent-color: var(--ink); width: min(200px, 40vw); vertical-align: middle; }
-#default-zoom:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; border-radius: 4px; }
+:is(#default-zoom, #keeps, .tick [type=checkbox], .tick [type=radio]):focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; border-radius: 4px; }
 #zoom-value { display: inline-block; min-width: 46px; text-align: right; }
 /* Below the words of its switch. */
 #allowed { margin-left: 26px; }
@@ -639,7 +624,7 @@ body:has(#behind:not([hidden])) :is(#plea, #visitor.theirs) { display: none; }
 #dialog, #crash, #pick, #clear, #caret, #restart { left: var(--left); right: var(--right); top: calc(var(--top) + 12px); margin: 0 auto; max-width: min(100% - 32px, 100% - var(--left) - var(--right));
     /* A low window has less room than some of them need. */
     max-height: calc(100% - var(--top) - 76px); overflow: auto; }
-#find { top: var(--top); right: calc(var(--right) + 14px); display: flex; align-items: center; gap: 2px; padding: 5px; border-top: 0; border-radius: 0 0 11px 11px; }
+#find { right: calc(var(--right) + 14px); display: flex; align-items: center; gap: 2px; padding: 5px; border-top: 0; border-radius: 0 0 11px 11px; }
 /* A row of its own, or the first sheet would have its top behind it. */
 #print { top: var(--top); left: var(--left); right: var(--edge); display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px 14px; padding: 8px 14px; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; box-shadow: none; }
 .side:not(.away) #print { border-radius: 8px 8px 0 0; }
@@ -648,7 +633,7 @@ body:has(#behind:not([hidden])) :is(#plea, #visitor.theirs) { display: none; }
 #print .choice { margin-left: -4px; }
 #sheets { width: 92px; }
 #copies { width: 58px; }
-#count { min-width: 64px; padding: 0 8px; color: var(--soft); text-align: right; }
+#count { min-width: 80px; padding: 0 8px; color: var(--soft); text-align: right; }
 #px-name, #px-host, #px-port, #px-user, #px-pass, #px-bypass, #px-patterns, #words, #answer, #password, #path, #past, #which, #where, #sheets, #copies, #key-pin, #key-again, #called, #star-name, #star-folder { height: 32px; padding: 0 10px; border: 1px solid transparent; border-radius: 7px; background: var(--field); outline: 0; }
 #px-name:focus, #px-host:focus, #px-port:focus, #px-user:focus, #px-pass:focus, #px-bypass:focus, #px-patterns:focus, #words:focus, #answer:focus, #password:focus, #sheets:focus, #copies:focus, #path:focus, #past:focus, #which:focus, #where:focus, #key-pin:focus, #key-again:focus, #called:focus, #star-name:focus, #star-folder:focus { border-color: var(--ink); }
 /* It is only there to be read. */
@@ -673,6 +658,7 @@ body:has(:is(#passkey, #crash):not([hidden])) #dialog.wish, body:has(#dialog:not
 
 #clear, #caret, #restart { width: 400px; padding: 18px; }
 #clear b, #caret b, #restart b { font-size: 14px; }
+#restart .ends { flex-wrap: wrap; }
 #clear:not(:has([value="0"]:checked)) #all-sites { display: none; }
 .choices { display: flex; margin: 14px 0 10px; padding: 3px; border-radius: 9px; background: var(--field); }
 .choices label { flex: 1; padding: 5px 0; border-radius: 7px; text-align: center; color: var(--soft); }
@@ -683,7 +669,7 @@ body:has(:is(#passkey, #crash):not([hidden])) #dialog.wish, body:has(#dialog:not
 .choices input { position: absolute; opacity: 0; }
 .tick { display: flex; gap: 10px; padding: 6px 0; }
 .tick input { flex: none; width: 16px; height: 16px; margin: 1px 0 0; accent-color: var(--ink); }
-.tick small { display: block; font-size: 12px; color: var(--soft); }
+.tick small, #places-of small { display: block; font-size: 12px; color: var(--soft); }
 
 #history, #passwords { left: var(--first); right: 0; top: calc(var(--top) + 12px); bottom: calc(var(--edge) + 12px); margin: 0 auto; width: min(760px, 100% - var(--first) - 32px); display: flex; flex-direction: column; outline: 0; }
 #seek, #sift { display: flex; gap: 8px; padding: 14px 14px 8px; }
@@ -693,7 +679,8 @@ body:has(:is(#passkey, #crash):not([hidden])) #dialog.wish, body:has(#dialog:not
 #about-key { padding: 8px 14px 14px; }
 #secrets .file { gap: 4px; }
 #secrets code { flex: none; max-width: 40%; overflow: hidden; text-overflow: ellipsis; user-select: text; }
-#visits h2 { position: sticky; top: 0; margin: 0; padding: 8px 10px; font: 600 13px/18px var(--face); background: var(--raised); }
+#visits h2 { margin: 0; padding: 8px 10px; font: 600 13px/18px var(--face); overflow-wrap: anywhere; background: var(--raised); }
+#visits section:has(time) h2 { position: sticky; top: 0; }
 #visits p { margin: 0; padding: 8px 10px; }
 #visits time { flex: none; min-width: 58px; color: var(--soft); font-variant-numeric: tabular-nums; }
 
@@ -846,7 +833,7 @@ body:has(:is(#passkey, #crash):not([hidden])) #dialog.wish, body:has(#dialog:not
     <div id="news-of">
         <p id="newer" hidden><span></span><button type="button" id="news">What is new</button><button type="button" id="update"></button></p>
         <p id="aside" hidden>Tabs can stand at the side.<button type="button">Try it</button></p>
-        <p id="usual" hidden>Links in other programs open in another browser.<button type="button">Open them here</button><button type="button">No, thanks</button></p>
+        <p id="usual" hidden>Links in other programs open in your default browser, not here.<button type="button">Open them here</button><button type="button">No, thanks</button></p>
     </div>
     <p id="promise"><b>This window forgets.</b> Close it, and nothing is left of where you were and of what sites kept. Files that you download and bookmarks stay. Websites and your network still see you.</p>
 </main>
@@ -859,7 +846,7 @@ body:has(:is(#passkey, #crash):not([hidden])) #dialog.wish, body:has(#dialog:not
             <label><input type="radio" name="dark" value="dark">Dark</label>
         </div></div>
         <label class="tick"><input type="checkbox" name="night"><span>Dark for websites without such a look, too<small>Only when this window is dark. Photos and films stay as they are.</small></span></label>
-        <div class="pair"><span id="places-of">Tabs</span><div class="choices" role="radiogroup" aria-labelledby="places-of">
+        <div class="pair"><span id="places-of">Tabs<small>At the side you can pin tabs and make spaces.</small></span><div class="choices" role="radiogroup" aria-labelledby="places-of">
             <label><input type="radio" name="side" value="top">Above the page</label>
             <label><input type="radio" name="side" value="side">At the side</label>
         </div></div>
@@ -938,7 +925,7 @@ body:has(:is(#passkey, #crash):not([hidden])) #dialog.wish, body:has(#dialog:not
         <label class="tick"><input type="checkbox" name="ask_download"><span>Always ask where to save each file before downloading</span></label>
     </section>
     <section aria-labelledby="of-links"><h2 id="of-links">Links and updates</h2>
-        <p id="own" hidden>Links in other programs open in another browser. <button class="choice" type="button" id="take">Open them here</button></p>
+        <p id="own" hidden>Links in other programs open in your default browser, not here. <button class="choice" type="button" id="take">Open them here</button></p>
         <label class="tick"><input type="checkbox" name="small"><span>Open links from other programs in a small window<small>A button in it moves the page to your tabs.</small></span></label>
         <label class="tick"><input type="checkbox" name="newer"><span>Say when there is a newer version<small>Asks GitHub now and then, without cookies.</small></span></label>
     </section>
@@ -1113,7 +1100,7 @@ body:has(:is(#passkey, #crash):not([hidden])) #dialog.wish, body:has(#dialog:not
 <section class="sheet" id="restart" role="dialog" aria-labelledby="restart-title" aria-describedby="restart-help" hidden>
     <b id="restart-title"></b>
     <p id="restart-help"></p>
-    <div class="ends"><button class="choice" id="not-now">Cancel</button><button class="choice main" id="go-on">Restart</button></div>
+    <div class="ends"><button class="choice" id="not-now">Cancel</button><button class="choice" id="after-downloads" aria-label="Restart after downloads" hidden>After downloads</button><button class="choice main" id="go-on">Restart</button></div>
 </section>
 <form class="sheet" id="clear" role="dialog" aria-label="Clear history and data" hidden>
     <b>Clear history and data</b>
@@ -1152,7 +1139,7 @@ body:has(:is(#passkey, #crash):not([hidden])) #dialog.wish, body:has(#dialog:not
 </section>
 <section class="sheet" id="history" role="dialog" aria-label="History" hidden>
     <div id="seek">
-        <input id="past" aria-label="Search the history" placeholder="Search the history" spellcheck="false" autocomplete="off">
+        <input id="past" aria-label="Search the history" placeholder="Search" spellcheck="false" autocomplete="off">
         <button class="choice" type="button" id="barred" title="Bookmarks below the address (Ctrl+Shift+B)"></button>
         <button class="choice" type="button" id="wipe">Clear history and data</button>
     </div>
@@ -1160,7 +1147,7 @@ body:has(:is(#passkey, #crash):not([hidden])) #dialog.wish, body:has(#dialog:not
 </section>
 <section class="sheet" id="passwords" role="dialog" aria-label="Passwords" hidden>
     <div id="sift">
-        <input id="which" aria-label="Search the passwords" placeholder="Search the passwords" spellcheck="false" autocomplete="off">
+        <input id="which" aria-label="Search the passwords" placeholder="Search" spellcheck="false" autocomplete="off">
         <button class="choice" type="button" id="import" title="From the .csv file of another browser">Import</button>
         <button class="choice" type="button" id="export">Export</button>
     </div>
@@ -1393,8 +1380,9 @@ function draw_tabs() {
     if (now !== in_sight) in_sight = now, scroll_to_tab()
 }
 const scroll_to_tab = () => $('bar').querySelector('.tab[aria-selected=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-// At the side it gets shorter when agents come.
+// At the side it gets shorter when agents come, and above the page when the window does.
 new ResizeObserver(() => { if (side) scroll_to_tab() }).observe($('lists'))
+new ResizeObserver(() => { if (!side) scroll_to_tab() }).observe($('tabs'))
 /// The tabs that the strip has. At the side those of agents are in a list of their own, and so are those that stay.
 const in_list = () => side ? state.tabs.filter(t => t.agent?.is !== 'own' && !t.home && t.here) : state.tabs
 /// For which tabs the strip was scrolled last.
@@ -1517,6 +1505,8 @@ function cover() {
     const between = draw_panes(high, edge)
     // The sheets hang from there.
     document.body.style.setProperty('--top', high + 'px')
+    const top = high + height_of('print')
+    if (!$('find').hidden) $('find').style.top = top + 'px'
     const places = ids => ids.filter(id => $(id) && !$(id).hidden).map(id => {
         const r = $(id).getBoundingClientRect()
         return [r.x, r.y, r.width, r.height]
@@ -1525,7 +1515,7 @@ function cover() {
     // Whoever clicks right after a question came or moved means what was below the mouse until then.
     const boxes = JSON.stringify(places(['visitor', 'offer', 'plea', 'passkey', 'dialog']))
     if (boxes !== stood) stood = boxes, asked_at = performance.now()
-    const [right, below] = tools?.room() ?? [0, 0], next = { left, top: high + height_of('print'), edge, tab: state.active, right, below, rects, glass: places(['glass']) }, text = JSON.stringify(next)
+    const [right, below] = tools?.room() ?? [0, 0], next = { left, top, edge, tab: state.active, right, below, rects, glass: places(['glass']) }, text = JSON.stringify(next)
     for (const [name, size] of [['--left', begins], ['--end', end], ['--edge', edge], ['--right', end + right], ['--below', edge + below], ['--first', left]]) root.style.setProperty(name, size + 'px')
     if (text !== covered) covered = text, run('ui.cover', next)
 }
@@ -1553,9 +1543,8 @@ if (is_new) how = 'top'
 let side = false
 const LEAST = 640, MARGIN = 8, LID = 30
 const width = () => Math.round(Math.max(180, Math.min(+wide, 480, innerWidth / 2)))
-/// How much is free above the page. The buttons of the window may be there, and while the side is away the signs that an agent is in the tab, and that some page
-/// hears or sees the user.
-const lid = () => how === 'away' && frame?.room && !hides_title_bar() ? 36 : $('tail').childElementCount || how === 'away' && ($('front').childElementCount || has_agent(tab()) || capturing().length || proxy_is_on()) ? LID : how === 'away' ? 0 : MARGIN
+/// How much is free above the page. Only the buttons of the window may be there.
+const lid = () => how === 'away' && frame?.room && !hides_title_bar() ? 36 : $('tail').childElementCount || how === 'away' && $('front').childElementCount ? LID : how === 'away' ? 0 : MARGIN
 /// What of the window is ours beside a page in this place.
 function around(left, top, edge) {
     const across = innerWidth - left, down = innerHeight - top, is_out = root.classList.contains('out')
@@ -1575,7 +1564,7 @@ function arrange() {
     root.classList.toggle('side', side)
     draw_spaces()
     $('tabs').setAttribute('aria-orientation', side ? 'vertical' : 'horizontal')
-    if (side) put('ways', 'back', 'forward', 'reload', 'more'), put('row', 'front', 'ways'), put('slot', 'field', 'busy'), put('foot', 'private', 'capture', 'proxy', 'loads', 'zoom'), put('lists', 'tabs'), put('bar', 'row', 'slot', 'faves', 'space-row', 'lists', 'new', 'agents', 'foot', 'tail', 'agent')
+    if (side) put('ways', 'back', 'forward', 'reload', 'more'), put('row', 'front', 'ways'), put('slot', 'field', 'busy'), put('foot', 'private', 'capture', 'proxy', 'loads', 'zoom'), put('lists', 'tabs'), put('bar', 'row', 'slot', 'faves', 'space-row', 'lists', 'new', 'agents', 'agent', 'foot', 'tail')
     else put('strip', 'tabs', 'new'), put('row', 'back', 'forward', 'reload', 'field', 'agent', 'private', 'capture', 'zoom', 'others', 'proxy', 'loads', 'settle', 'more'), put('bar', 'strip', 'front', 'tail', 'row', 'shelf', 'busy')
     render_frame()
     draw_shelf()
@@ -1618,7 +1607,7 @@ let is_near = false, leaving = 0
 function stir() {
     const was = root.classList.contains('out'), at = document.activeElement
     // What stands above the page while the side is away doesn't bring that along.
-    const is_used = !tab()?.fresh && document.hasFocus() && $('bar').contains(at) && (was || !at.closest('#agent, #capture, #proxy, #tail'))
+    const is_used = !tab()?.fresh && document.hasFocus() && $('bar').contains(at) && (was || !at.closest('#tail'))
     const out = side && how === 'away' && (is_near || is_used || was && (!!open || dragged !== null))
     if (out === was) return
     root.classList.toggle('out', out)
@@ -2205,6 +2194,7 @@ odin.on('bar', on => {
     put_bar(!bar)
 })
 
+const book_apart = e => e.ctrlKey || e.metaKey || e.button === 1
 /// Opens one here, or `apart` in a tab behind this one.
 const open_book = (k, apart) => apart ? run('ui.open', { url: k.url, new_tab: true, behind: true }) : take({ url: k.url })
 /// Those that don't fit into the bar.
@@ -2221,8 +2211,9 @@ function open_books(all, from, name = from.k ? book_name(from.k) : 'More bookmar
         e.onclick = e.onauxclick = m => {
             if (m.button > 1 || m.target.closest('input')) return
             if (!k.url) return open_books(books_in(k.folder), from, book_name(k))
-            close_sheet()
-            open_book(k, m.ctrlKey || m.metaKey || m.button === 1)
+            const apart = book_apart(m)
+            if (!apart) close_sheet()
+            open_book(k, apart)
         }
         e.oncontextmenu = m => { m.preventDefault(); book_menu(k, m.clientX, m.clientY, from) }
         return e
@@ -2267,7 +2258,7 @@ $('shelf').addEventListener('mousedown', e => {
 for (const type of ['click', 'auxclick']) $('shelf').addEventListener(type, e => {
     const row = e.target.closest('.book')
     if (!row || e.button > 1 || is_dropped || e.target.closest('input')) return
-    if (row.k.url) open_book(row.k, e.ctrlKey || e.metaKey || e.button === 1)
+    if (row.k.url) open_book(row.k, book_apart(e))
     else open_books(books_in(row.k.folder), row)
 })
 $('shelf').addEventListener('contextmenu', e => {
@@ -2275,9 +2266,14 @@ $('shelf').addEventListener('contextmenu', e => {
     e.preventDefault()
     if (!e.target.closest('input, #beyond')) book_menu(row?.k, e.clientX, e.clientY)
 })
+for (const id of ['shelf', 'menu']) $(id).addEventListener('keydown', e => {
+    if (e.key !== 'Enter' || !e.target.k?.url || !book_apart(e)) return
+    e.preventDefault()
+    if (!e.repeat) open_book(e.target.k, true)
+})
 $('shelf').addEventListener('keydown', e => {
     const all = [...$('shelf').children].filter(e => !e.hidden && e.matches('.book, #beyond')), at = all.indexOf(e.target), { k } = e.target
-    if (at < 0) return
+    if (at < 0 || e.defaultPrevented) return
     const to = { ArrowRight: all[at + 1], ArrowLeft: all[at - 1], Home: all[0], End: all.at(-1) }[e.key]
     if (to) to.focus()
     else if (e.key === 'Enter' || e.key === ' ' || e.key === 'ArrowDown') e.target.click()
@@ -2296,12 +2292,21 @@ function aim_at_shelf(x, y, row) {
     }
     return { into: BAR, before: all[shown.length]?.key ?? '', line: [(shown.at(-1)?.getBoundingClientRect().right ?? 5) + 1, box.y + 1, 2, 25] }
 }
+/// What somebody holds over a tab that lies behind, as a file for the mail in there, brings that one to the front after a moment.
+let held_over = 0, comes = 0
+odin.on('over', at => {
+    const id = +(at && document.elementFromPoint(at.x, at.y)?.closest('.tab')?.dataset.id || 0)
+    if (id === held_over) return
+    held_over = id
+    clearTimeout(comes)
+    if (id && id !== state.active) comes = setTimeout(() => run('select', { tab: id }), 600)
+})
 /// A link that somebody drags out of a page is here now, or it is over.
 odin.on('hovers', at => show_aim(at && aim_at_shelf(at.x, at.y)))
 odin.on('dropped', d => {
     const a = aim_at_shelf(d.x, d.y)
     if (a) run('ui.pin', { what: d.url, into: a.into, before: a.before, name: d.name })
-    else run('ui.open', { url: d.url, new_tab: true })
+    else run('ui.open', { url: d.url, new_tab: true, page: d.page })
 })
 
 /// The row that somebody holds with the mouse, where that began, and whether it went along by now.
@@ -2453,7 +2458,8 @@ odin.on('frame', f => {
 const ends = [0, 0]
 function make_room() {
     const eff = !frame ? null : hides_title_bar() ? { ...frame, room: 0 } : frame
-    ;['paddingLeft', 'paddingRight'].forEach((name, i) => $('strip').style[name] = ends[i] && !side ? ends[i] + 'px' : '')
+    // A tab that lies below them isn't in sight.
+    ;['Left', 'Right'].forEach((end, i) => $('strip').style['padding' + end] = $('tabs').style['scrollPadding' + end] = ends[i] && !side ? ends[i] + 'px' : '')
     $('front').style.cssText = side && eff?.room ? `display: block; width: ${eff.room}px` : ''
     root.style.setProperty('--lights', (eff?.room ?? 0) + 'px')
     const n = $('tail').childElementCount, fallback = n ? (document.body.classList.contains('corner') ? n * 46 : n * 34 + 8) : 0
@@ -2497,12 +2503,15 @@ function focus_address() {
     $('address').focus()
     $('address').select()
 }
+/// The last time that a key gave us the keyboard: the window doesn't listen to what we say of the page before we heard of that.
+let given = 0
+odin.on('given', n => given = n)
 /// Gives the keyboard to the page. The settings are in the place of one, and go on where somebody was in there.
 let last_field = null
 $('settings').addEventListener('focusin', e => last_field = e.target)
 function to_page() {
     if (tab()?.downloads) return run('ui.focus', { to: 'interface' }), $('downloads-page').focus({ preventScroll: true })
-    if (!tab()?.settings) return run('ui.focus', { to: 'page' })
+    if (!tab()?.settings) return run('ui.focus', { to: 'page', given })
     run('ui.focus', { to: 'interface' })
     ;(last_field?.checkVisibility() ? last_field : $('settings')).focus({ preventScroll: true })
 }
@@ -2613,6 +2622,7 @@ async function look() {
         const all = await run('ui.others')
         if (typed.trim() || shown + asking !== at) return
         offers = all.map(from => ({ from, url: '', title: `Bring your ${from === 'Arc' ? 'spaces and pinned tabs' : 'bookmarks'} from ${from}`, names: '' }))
+        if (all.length) offers.push({ url: '', title: 'Import passwords from a CSV file', act: open_passwords })
     }
     if (side) add_own(text)
     chosen = r.go ? 0 : -1
@@ -3039,22 +3049,21 @@ odin.on('menu', m => {
 
 // --- Find in page ---
 
-/// By tab, as long as its page stays: the address of that, what the user looks for there, and what came of it.
+/// By tab, as long as its page stays: the number of that, what the user looks for there, and what came of it.
 const finds = new Map()
 let find_of = 0
-const page_of = t => t?.url.replace(/#.*/, '')
 
 function draw_find(t) {
     const f = finds.get(t?.id), left = find_of !== t?.id && finds.get(find_of)
     // Whoever goes to another tab in the middle of it goes on there once they are back.
     if (left) left.is_typing = $('find').contains(document.activeElement)
-    if (f && f.page !== page_of(t)) finds.delete(t.id)
+    if (f && f.page !== t.page) finds.delete(t.id)
     const is_on = finds.has(t?.id)
     if (is_on && find_of !== t.id) $('words').value = f.words, $('count').textContent = f.count
     find_of = is_on ? t.id : 0
     show('find', is_on)
 }
-function note_find() { finds.set(state.active, { page: page_of(tab()), words: $('words').value, count: $('count').textContent }) }
+function note_find() { finds.set(state.active, { page: tab()?.page, words: $('words').value, count: $('count').textContent }) }
 
 function find(back = false) {
     run('ui.find', { text: $('words').value, back })
@@ -3175,16 +3184,17 @@ function draw_dialog(d) {
     if (key === asked) return
     asked = key
     asked_at = performance.now()
-    const is_wish = d?.kind === 'wish', had = $('dialog').contains(document.activeElement)
-    if (d && !is_wish) close_sheet()
-    $('dialog').classList.toggle('wish', is_wish)
-    $('dialog').setAttribute('role', is_wish ? 'alert' : 'dialog')
+    // The page goes on while a calm one shows.
+    const is_wish = d?.kind === 'wish', is_calm = is_wish || d?.calm === true, had = $('dialog').contains(document.activeElement)
+    if (d && !is_calm) close_sheet()
+    $('dialog').classList.toggle('wish', is_calm)
+    $('dialog').setAttribute('role', is_calm ? 'alert' : 'dialog')
     show('dialog', d)
     // It can go by itself, with the page that asked.
     if (!d) return had && to_page()
     const host = /^https?:\/\/([^/?#]*)/.exec(tab().url)?.[1]
     const is_login = d.kind === 'login'
-    $('asker').textContent = { leave: 'Leave this page?', outside: 'Open this with another program?', login: d.proxy ? `Proxy ${d.proxy} wants you to sign in` : `${host} wants to know who you are`, wish: d.who }[d.kind] ?? (host ? `${host} says` : 'This page says')
+    $('asker').textContent = { leave: 'Leave this page?', outside: `${d.who || 'This page'} wants to open ${d.program || 'another program'}`, login: d.proxy ? `Proxy ${d.proxy} wants you to sign in` : `${host} wants to know who you are`, wish: d.who }[d.kind] ?? (host ? `${host} says` : 'This page says')
     $('message').textContent = d.kind === 'leave' ? 'What you have changed here may be lost.' : is_wish ? `May this site ${WISHES[d.message]}?` : d.message
     show('answer', d.kind === 'prompt' || is_login)
     $('answer').value = d.initial ?? ''
@@ -3198,11 +3208,11 @@ function draw_dialog(d) {
     // Who types on without looking up must not agree to anything.
     // Start inside the dialog. On the dialog itself Orca can miss the first Tab.
     // It can be the click of an agent that brings one up. Whoever writes an address meanwhile goes on with that.
-    const is_shared = has_agent(tab()), first = is_wish || is_shared ? $('message') : $('answer').hidden ? $('ok') : $('answer')
+    const is_shared = has_agent(tab()), first = is_calm || is_shared ? $('message') : $('answer').hidden ? $('ok') : $('answer')
     // When the message itself gets focus, let the reader say it just once.
     $('dialog').setAttribute('aria-describedby', first === $('message') ? '' : 'message')
     // Screen readers say what a website wants, and the keyboard stays where it is: `onward` leads there.
-    if (is_wish) return
+    if (is_calm) return
     run('ui.focus', { to: 'interface' })
     if (is_shared && document.activeElement === $('address')) return
     first.focus()
@@ -3235,8 +3245,8 @@ $('cancel').onclick = () => answer(false)
 const has_agent = t => /^(in|own|alone)$/.test(t?.agent?.is)
 let quiet_from = 0
 function draw_agent(a) {
-    // At the side it is in the list of the agents, as long as that shows.
-    show('agent', has_agent(tab()) && (!side || how === 'away'))
+    // At the side it stays in the list of agents above the footer.
+    show('agent', has_agent(tab()) && !side)
     show('as', a?.you && !a.blind)
     const asks = tab()?.asks ?? null
     show('lower', a?.is !== 'in')
@@ -3944,7 +3954,7 @@ odin.on('files', files => {
         what.children[1].classList.toggle('indeterminate', unknown)
         what.children[1].firstChild.style.width = unknown ? '' : f.part * 100 + '%'
         what.children[2].textContent = f.text
-        act.hidden = f.state === 'failed' && !f.again
+        act.hidden = f.moving || f.state === 'failed' && !f.again
         act.setAttribute('aria-label', `${label}: ${f.name}`)
         if (act.title !== label) act.dataset.do = name, act.title = label, act.innerHTML = drawing(path)
     })
@@ -4312,7 +4322,7 @@ function open_places(stars) {
     if (open === 'history' && of_stars === stars) return close_sheet()
     of_stars = stars
     $('history').setAttribute('aria-label', stars ? 'Bookmarks' : 'History')
-    for (const name of ['aria-label', 'placeholder']) $('past').setAttribute(name, stars ? 'Search bookmarks' : 'Search the history')
+    $('past').setAttribute('aria-label', stars ? 'Search bookmarks' : 'Search the history')
     $('wipe').textContent = stars ? 'Import' : 'Clear history and data'
     show('barred', stars && !side && !is_private && KEPT)
     $('barred').textContent = bar ? 'Hide the bar' : 'Show the bar'
@@ -4614,7 +4624,7 @@ let newer = null
 odin.on('newer', ([version, goes]) => {
     const [says, entry, does] = {
         there: ['is ready', `Restart with ${version}`, update], comes: ['is on its way', `${version} is on its way`, null], can: ['is out', `Update to ${version}`, update],
-    }[goes] ?? ['is out', `${version} is out`, news]
+    }[goes] ?? ['is out. Update this copy the way it was installed', `${version} is out`, news]
     newer = version && [entry, '', does]
     $('newer').firstChild.textContent = `Odin ${version} ${says}.`
     show('newer', version)
@@ -4629,10 +4639,13 @@ const news = () => { close_sheet(); run('ui.open', { url: 'https://github.com/ia
 $('update').onclick = update
 $('news').onclick = news
 $('renew').onclick = () => newer[2]()
-odin.on('restart', text => {
+odin.on('restart', ([text, files]) => {
     const [title, help] = text.split('\n')
     $('restart-title').textContent = title
     $('restart-help').textContent = help
+    show('after-downloads', files)
+    $('after-downloads').onclick = () => { close_sheet(); run('ui.update', { answer: text, after: true }) }
+    $('go-on').textContent = files ? 'Restart now' : 'Restart'
     $('go-on').onclick = () => { close_sheet(); run('ui.update', { answer: text }) }
     open_sheet('restart', null, $('not-now'))
 })
@@ -4700,10 +4713,19 @@ function notify(text, ...act) {
     clearTimeout(quiet)
     quiet = setTimeout(() => { show('notice', false); cover() }, 7000)
 }
+let opened = 0, say_opened = 0
+odin.on('opened_behind', () => {
+    opened++
+    clearTimeout(say_opened)
+    say_opened = setTimeout(() => {
+        document.ariaNotify(opened === 1 ? 'Opened a tab in the background.' : `Opened ${opened} tabs in the background.`)
+        opened = 0
+    }, 1000)
+})
 odin.on('notice', text => notify(text))
 odin.on('refused', r => r.system ? notify(`${r.system} doesn't let Odin ${WISHES[r.what]}.`, 'Open its settings', () => run('ui.privacy', { what: r.what }))
     : notify(`${r.who} wanted to ${WISHES[r.what]}, and you said never.`, 'Ask me again', () => run('ui.ask_again')))
-odin.on('popup', p => notify(`The page wanted to open ${short(p.url).slice(0, 80)}`, 'Open it', () => run('ui.open', { url: p.url, new_tab: true, kin: p.tab })))
+odin.on('popup', p => notify(`The page wanted to open ${short(p.url).slice(0, 80)}`, 'Open it', () => run('ui.open', { url: p.url, new_tab: true, kin: p.tab, page: p.page })))
 /// `h.height`: it says what is wrong with a field that is so high, and not what the mouse is over.
 let hinting = 0
 odin.on('hint', h => {

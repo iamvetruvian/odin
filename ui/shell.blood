@@ -17,6 +17,7 @@ priv struct Desktop {
     /// What the desktop says about how the user wants programs to look.
     wishes: odin.window.Wishes
     choosers: odin.window.Choosers = odin.window.Choosers {}
+    save_waits: bool = false
     /// What it shows for pages.
     notices: odin.window.Notices = odin.window.Notices {}
     remote: odin.window.Remote = odin.window.Remote {}
@@ -40,6 +41,8 @@ priv struct Desktop {
     /// tell the window there.
     carried: u32 = 0
     let_go: Option<(f32, f32)> = .None
+    /// What a page here gives, as long as the system has it, and which page that is, or 0 for the interface.
+    given: Option<(u32, desk.Load)> = .None
     /// The right of the next window to come to the front.
     token: str = ""
     /// The app goes on without any window, as they do on a Mac. Or it is that of another browser, and this one only has a private window there.
@@ -180,12 +183,20 @@ priv struct Shell {
     pinched: f32 = 0.0
     /// The questions to the page, about shortcuts and file drops, have separate answers.
     asked: u32 = 0
+    /// The last time that a key gave the keyboard to the interface. What that says of the page before it heard of this is older, and would take letters from the address.
+    given: u32 = 0
     /// A shortcut of which that page heard first, as it may have its own for that, and when we do ours whatever it does. The number of
     /// that question, and what the user typed meanwhile.
     hope: Option<(str, u32, u64)> = .None
     hopes: u32 = 0
     /// Who has it now: that page, or one in a frame of it.
     hoped: u32 = 0
+    /// The tab that showed when the user pressed it.
+    hope_tab: u32 = 0
+    /// When the user pressed the shortcut, so that no page holds it longer than `STUCK` all told.
+    hope_since: u64 = 0
+    /// That page already said scripts are about to hear the key and once made the wait longer.
+    hope_long: bool = false
     /// The key that was taken last, as the system has it. Others may wait behind it: `later`.
     raw: odin.window.RawKey = odin.window.RawKey { symbol: 0, code: 0, state: 0, down: false }
     /// Saving a file has to wait for the page's answer, not the next key. The question and the page that heard it.
@@ -247,8 +258,11 @@ priv struct Shell {
     held: Option<Held> = .None
     /// The page that this came from, once the desktop has it: that goes on with it as soon as the mouse is back.
     gives: u32 = 0
-    /// Files from another program are over the page, or a tab over the window.
+    /// Files from another program are over the page, or a tab over the window. When it said that last, or let go of them.
     carries: bool = false
+    carried_at: u64 = 0
+    /// They are over our own strip, and the interface knows where.
+    over_strip: bool = false
     carries_tab: bool = false
     /// Only the page that received this drop can leave the files for the browser to open.
     dropped: Option<(u32, u32, Vec<str>)> = .None
@@ -301,6 +315,8 @@ const FILES_PAUSE: u64 = 200_000_000
 const WARNING: u64 = 8_000_000_000
 /// For so long the mouse rests before a hint comes.
 const HINT_AFTER: u64 = 500_000_000
+/// Another program that said nothing of its files for so long doesn't hold them over our window any more.
+const LETTING_GO: u64 = 500_000_000
 /// How long an input method may think about a key.
 const THINKING: u64 = 1_000_000_000
 /// How long a page may be busy with something else before it hears of a shortcut. Once its scripts are at it they have as long as for a click.
@@ -493,6 +509,7 @@ priv fn go_on(mut shells: Vec<Shell>, mut d: Desktop, mut b: odin.Browser, has_a
             if is_little && !shells.any({ x => x.little.is_some() }) { d.leave_beside(mut b) }
         } }
         if b.is_through() { break }
+        if std.os.macos() && after_file_list(mut d.save_waits, shells) { for s in mut shells { if !s.pending_saves.is_empty() { s.next_save(mut d, mut b); break } } }
     }
     // Its picture is in a file.
     d.remote.show(.None, .None)
@@ -736,10 +753,7 @@ priv fn Shell.work(mut s: Shell, mut d: Desktop, mut b: odin.Browser) needs { De
         s.is_hinting = true
         s.tell(mut b, "hint", "{\"text\":${quote(s.hint)},\"x\":${s.mouse_at.0},\"y\":${s.mouse_at.1}}")
     }
-    if s.hope is .Some((_, asked, at)) && (now >= at || !can_answer(b, asked, s.hoped)) {
-        b.send(s.hoped, .KeyOver(s.hopes))
-        s.end_hope(mut d, mut b, false)
-    }
+    if s.hope is .Some((_, asked, at)) && (now >= at || !can_answer(b, asked, s.hoped)) { s.end_hope(mut d, mut b, false) }
     if !s.offered.is_empty() && now >= s.offered_at + THINKING { s.lose_method(mut d, mut b) }
     if s.asked_at != 0 && now >= s.asked_at + NO_BEAT { s.beat(mut b, 0) }
     s.access.work(mut b, if s.access.is_on() { s.sight(d, b) } else { odin.access.Sight {} })
@@ -827,6 +841,7 @@ priv fn pass(mut shells: Vec<Shell>, mut d: Desktop, mut b: odin.Browser, move n
             if std.os.linux() { d.wishes.downloading(on) } else { d.display.downloading(on) }
             if std.os.macos() { d.display.show_files([(x.part(), x.got, x.size ?? 0) for x in b.downloads if x.is_users() && !x.is_hidden_temp() && x.is_running() && x.got > 0 && x.size is .Some(_)]) }
             for s in mut shells { s.tell_files(mut d, mut b) }
+            if b.waited_for_downloads() && shells.find_index({ s => s.id == b.front() && !s.done }) is .Some(i) { shells[i].restart(mut d, mut b, "", false) }
             return
         }
         .SaveAs { id, window, name, folder } => {
@@ -835,6 +850,7 @@ priv fn pass(mut shells: Vec<Shell>, mut d: Desktop, mut b: odin.Browser, move n
                 return
             }
             shells[i].pending_saves.push((id, name.clone(), folder.clone()))
+            if std.os.macos() { d.save_waits = true }
             shells[i].next_save(mut d, mut b)
             return
         }
@@ -986,21 +1002,28 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: odin.Browser, move n: od
             d.display.paste(s.w, .Primary)
         }
         .Took { page, ask, used } => {
+            // A frame of the page hears the key, too.
+            let top_page = if b.top_of(page) is .Some((top, _)) { top } else { page }
+            let is_hoped = ask == s.hopes && s.hope is .Some((_, asked, _)) && asked == top_page
             let .Some(used) = used else {
-                if s.is_hope(b, page, ask) { s.hope_on(page, odin.STUCK) }
+                if s.hope is .Some((_, asked, _)) && longer_hope(s.hope_long, s.hopes, ask, asked, top_page) {
+                    s.hope_long = true
+                    s.hope_on(page, odin.STUCK)
+                }
                 return
             }
             let tab = b.active_in(s.id)
-            // A frame of the page hears the key, too.
-            let top_page = if b.top_of(page) is .Some((top, _)) { top } else { page }
             if s.save_key.is_some() && b.tab_with(top_page) == tab && wants_save(mut s.save_key, ask, used, s.shown) {
                 if b.tabs.any({ t => t.id == tab && t.live == s.shown }) { b.save_page(tab) }
-            } else if ask == s.hopes { s.end_hope(mut d, mut b, used) }
+            } else if is_hoped { s.end_hope(mut d, mut b, used) }
             let paths = left_files(mut s.dropped, page, ask, used)
             if !paths.is_empty() { s.open_dropped(mut b, paths) }
         }
-        // That one gets as long to say that it is at it as any other.
-        .Handed { page, ask } => if s.is_hope(b, page, ask) { s.hope_on(page, PATIENCE) }
+        // That one gets as long to say that it is at it as any other. A frame's own word may then wait as long as a page's.
+        .Handed { page, ask } => if ask == s.hopes && s.hope is .Some((_, asked, _)) && b.top_of(page) is .Some((top, _)) && top == asked {
+            s.hope_long = false
+            s.hope_on(page, PATIENCE)
+        }
         .Zooms { by, .. } if by == 0.0 => {
             let (far, on) = (std.mem.replace(mut s.pinched, 0.0), on_page(s.fingers, s.face))
             if on.len() > 1 { s.pinch(mut b, (on[0].0 + on[1].0) / 2.0, (on[0].1 + on[1].1) / 2.0, far) }
@@ -1012,17 +1035,18 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: odin.Browser, move n: od
             s.tell(mut b, "swipe", "{\"far\":${s.swiped},\"enough\":${s.swiped.abs() >= SWIPE_FAR}}")
         }
         // It may have been somewhere beside the window, too.
-        .DroppedAbove { text, .. } => if s.covers(s.mouse_at.0, s.mouse_at.1) {
+        .DroppedAbove { page, text, .. } => if s.covers(s.mouse_at.0, s.mouse_at.1) {
             let (address, _) = lead(text, b.search())
             // A page made this link, so it can't lead to files of this computer. The interface knows whether that is its bar of bookmarks.
             let name = if s.drags is .Some(x) { x.name.clone() } else { "" }
-            if odin.scheme_of(address) is "http" | "https" { s.tell(mut b, "dropped", "{\"url\":${quote(address)},\"name\":${quote(name)},\"x\":${s.mouse_at.0},\"y\":${s.mouse_at.1}}") }
+            if odin.scheme_of(address) is "http" | "https" { s.tell(mut b, "dropped", "{\"url\":${quote(address)},\"name\":${quote(name)},\"x\":${s.mouse_at.0},\"y\":${s.mouse_at.1},\"page\":${page}}") }
         }
         .Drags { page, what } => if b.window_of(page) == s.id {
             s.drop_held()
             if what is .Some(x) && s.is_held { s.held = .Some(s.look_of(d, b, x)) }
             s.move_held(d)
             s.drags = what
+            if s.drags.is_none() { s.hold_over(mut b, .None) }
             if d.side.bar && s.drags.is_none() { s.tell(mut b, "hovers", "null") }
         }
         .ReadsClipboard(number) => {
@@ -1054,7 +1078,7 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: odin.Browser, move n: od
         .Notice(text) => s.tell(mut b, "notice", quote(text))
         .Guessed { text, words } => s.tell(mut b, "guessed", "{\"text\":${quote(text)},\"words\":[${std.text.join([quote(x) for x in words], ",")}]}")
         .Start(x) => s.start(mut d, x)
-        .Popup { page: number, address } => s.tell(mut b, "popup", "{\"url\":${quote(address)},\"tab\":${b.tab_with(number)}}")
+        .Popup { page: number, address } => s.tell(mut b, "popup", "{\"url\":${quote(address)},\"tab\":${b.tab_with(number)},\"page\":${number}}")
         .Refuses(w) => s.tell(mut b, "refused", "{\"who\":${quote(w.who())},\"what\":${quote(w.what)},\"system\":${quote(if !w.by_system { "" } else if std.os.windows() { "Windows" } else if std.os.macos() { "macOS" } else { "This computer" })}}")
         .Locate(on) => d.display.locate(on)
         .Pads(on) => d.display.watch_pads(on)
@@ -1070,7 +1094,7 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: odin.Browser, move n: od
             s.above = view.top
             d.display.move_window(s.w, (view.left * scale).to_i32(), (view.top * scale).to_i32(), ((view.width + s.start_at + s.edge) * scale).round().to_u32(), ((view.height + s.top + s.edge) * scale).round().to_u32())
         }
-        .Answer(a) => if a.id == s.saving { s.save(mut b, a) } else if move std.mem.replace(mut s.on_paper, .None) is .Some(x) { s.take_sheet(mut d, mut b, move x, a) }
+        .Answer(a) => if a.id == s.saving { s.save(mut b, a) } else if move std.mem.replace(mut s.on_paper, .None) is .Some(x) { take_sheet(mut s, mut d, mut b, move x, a) }
         _ => {}
     }
 }
@@ -1098,6 +1122,8 @@ priv fn Shell.follow(mut s: Shell, mut d: Desktop, mut b: odin.Browser) needs { 
     let is_empty = s.little.is_none() && (b.tabs[i].is_settings() || b.tabs[i].is_downloads() || !b.is_driven && b.tabs[i].is_fresh())
     if b.tabs[i].page != s.shown || is_empty != s.is_empty {
         s.leave_draft(mut d)
+        // What the last page drags goes on into this one, as if it came from another program.
+        if s.is_held && s.drags.is_some() { let _ = s.give_away(mut d, mut b) }
         // What shows now stays until there is something of the other tab, or a white page would flash.
         if s.shown != 0 {
             s.whole_by = std.sys.Clock.now() + FOR_SIZE
@@ -1238,15 +1264,15 @@ priv fn describe(window: u32, tabs: [odin.Tab], starred: [u32], active: u32, ful
             dialog = "{\"kind\":\"$kind\",\"message\":${quote(d.message)},\"initial\":${quote(d.initial)}}"
         } else if t.login is .Some(realm) {
             dialog = "{\"kind\":\"login\",\"message\":${quote(realm)},\"proxy\":${quote(t.login_proxy)}}"
-        } else if t.outside != "" {
-            dialog = "{\"kind\":\"outside\",\"message\":${quote(t.outside)}}"
+        } else if t.outside is .Some(x) {
+            dialog = "{\"kind\":\"outside\",\"message\":${quote(start_shown(x.address))},\"who\":${quote(x.who)},\"program\":${quote(x.program)},\"calm\":${x.is_calm}}"
         } else if t.wish is .Some(w) {
             dialog = "{\"kind\":\"wish\",\"message\":${quote(w.what)},\"who\":${quote(w.who())},\"final\":${w.is_final}}"
         }
         let offer = if t.offer is .Some(o) && o.is_shown { "{\"host\":${quote(o.host())},\"name\":${quote(o.name())},\"other\":${o.is_other}}" } else { "null" }
         let print = "null"
         if t.print is .Some(p) { print = "{\"sheets\":${quote(p.sheets)},\"wide\":${p.is_wide},\"ground\":${p.has_ground},\"fixed\":${p.is_fixed}}" }
-        let what = "\"id\":${t.id},\"title\":${quote(if t.print.is_some() { "Print: ${t.name()}" } else if t.url.starts_with("file:") || t.is_settings() || t.is_downloads() { t.name() } else { t.title.clone() })},\"url\":${quote(if t.print.is_some() { "" } else { t.url.clone() })},\"to\":${quote(if t.visits.is_empty() && t.print.is_none() { t.goal.clone() } else { "" })},\"print\":$print,\"offer\":$offer,\"link\":${quote(t.link)},\"dialog\":$dialog,\"question\":${quote(t.question())}"
+        let what = "\"id\":${t.id},\"page\":${if t.print.is_some() { 0u32 } else { t.live }},\"title\":${quote(if t.print.is_some() { "Print: ${t.name()}" } else if t.url.starts_with("file:") || t.is_settings() || t.is_downloads() { t.name() } else { t.title.clone() })},\"url\":${quote(if t.print.is_some() { "" } else { t.url.clone() })},\"to\":${quote(if t.visits.is_empty() && t.print.is_none() { t.goal.clone() } else { "" })},\"print\":$print,\"offer\":$offer,\"link\":${quote(t.link)},\"dialog\":$dialog,\"question\":${quote(t.question())}"
         let how = "\"fresh\":${!is_driven && t.is_fresh()},\"settings\":${t.is_settings()},\"downloads\":${t.is_downloads()},\"crashed\":${quote(t.crashed)},\"stuck\":${t.is_stuck},\"failed\":${t.is_failed()},\"heard\":${t.is_heard},\"captures\":${quote(t.captures)},\"silent\":${t.is_silent},\"starred\":${starred.any({ id => id == t.id })},\"apart\":${!odin.is_ours(t.user)},\"asks\":${quote_some(t.asked())},\"home\":${quote(t.home)},\"gone\":${t.is_gone()},\"space\":${t.space},\"everywhere\":${t.is_everywhere()},\"row\":${if has_rows { t.row } else { 0 }},\"part\":${t.part},\"here\":${!elsewhere.contains(t.id)},\"agent\":${if all.len() < agents.len() { agents[all.len()].clone() } else { "null" }}"
         all.push("{$what,$how,\"loading\":${t.loading},\"can_back\":${t.can_back()},\"can_forward\":${t.can_forward()},\"safety\":\"$safety\",\"zoom\":${t.zoom}}")
     }
@@ -1278,6 +1304,16 @@ priv fn describe_place(x: odin.Suggestion) -> str {
 
 priv fn Shell.tell(s: Shell, mut b: odin.Browser, name: str, data: str) { b.tell(s.id, "{\"name\":\"$name\",\"data\":$data}") }
 
+priv fn Shell.restart(s: Shell, mut d: Desktop, mut b: odin.Browser, answer: str, after: bool) needs { Desk } {
+    b.newer.after_downloads = ""
+    if b.newer() == "" || b.newer.again { return }
+    let (question, files) = b.restart_question(d.stays && d.display.has_guests())
+    if question != "" && answer != question { return s.tell(mut b, "restart", "[${quote(question)},$files]") }
+    if !after || !files { return b.start_again() }
+    b.newer.after_downloads = b.newer()
+    s.tell(mut b, "notice", quote("Odin will restart when downloads finish. Choose Restart again to cancel."))
+}
+
 /// As JSON.
 priv fn quote(text: str) -> str { std.json.Value.Str(text.clone()).encode() }
 
@@ -1285,6 +1321,15 @@ priv fn quote_some(text: Option<str>) -> str { if text is .Some(x) { quote(x) } 
 
 /// `x`, or 0 when it isn't a place on a side of this length.
 priv fn within(x: f32, most: f32) -> f32 { if x >= 0.0 && x <= most { x } else { 0.0 } }
+
+/// As much as a question shows of an address for another program, since those of meetings are pages long. Who gets it stands there whole.
+priv fn start_shown(address: str) -> str {
+    let from = if (try address.find("://")) is .Ok(i) { i + 3 } else { 0 }
+    let end = address.len()
+    for c in ["/", "?", "#"] { end = std.num.min(end, from + (address[from..].find(c) ?? end)) }
+    let out = odin.cut(address, std.num.min(std.num.max(end, 120), 1000))
+    if out == address { out } else { "$out…" }
+}
 
 priv fn host_of(address: str) -> str { if (try url.parse(address, .None)) is .Ok(u) { u.host ?? "page" } else { "page" } }
 
@@ -1298,43 +1343,54 @@ priv fn Shell.print(mut s: Shell, mut b: odin.Browser, move p: odin.Print, goes_
 
 /// What the user wants with what shows before it is printed.
 priv fn Shell.go_on(mut s: Shell, mut b: odin.Browser, id: u32, what: str) needs { Desk } {
-    if what == "down" { b.print_down(id) } else if what == "out" && std.os.windows() { s.print_sheet(mut b, OnPaper { tab: id, how: s.copies.clone() }) } else if what == "out" { b.print_out(id, s.copies) }
+    if what == "down" { b.print_down(id) } else if what == "out" && std.os.windows() { print_sheet(mut s, mut b, OnPaper { tab: id, how: s.copies.clone() }) } else if what == "out" { b.print_out(id, s.copies) }
 }
 
 /// What a printer of Windows gets, sheet by sheet, from a tab that shows it.
 priv struct OnPaper {
     tab: u32
     how: odin.Copies
-    number: u32 = 0
+    /// So many the printer has already. It may be busy with the next one, or with the end.
+    taken: u32 = 0
+    is_busy: bool = false
     is_over: bool = false
-    /// `Browser.run`, which draws the next one.
+    /// `Browser.run`, which draws one meanwhile. That waits here until the printer is through: once a sheet fails, the next one would begin a new job.
     run: u32 = 0
+    drawn: Option<odin.Answer> = .None
 }
 
 /// Asks for the next sheet: `take_sheet`.
-priv fn Shell.print_sheet(mut s: Shell, mut b: odin.Browser, move x: OnPaper) needs { Desk } {
+priv fn print_sheet(mut s: Shell, mut b: odin.Browser, move x: OnPaper) needs { Desk } {
     let sheets = if b.tabs.find_index({ t => t.id == x.tab }) is .Some(i) && b.tabs[i].print is .Some(p) && p.is_fixed { p.sheets.clone() } else { "" }
-    s.tell(mut b, "notice", quote("Printing… ${x.number + 1}"))
-    x.run = b.run("sheet", "{\"tab\":${x.tab},\"number\":${x.number},\"sheets\":${quote(sheets)}}")
+    s.tell(mut b, "notice", quote("Printing… ${x.taken + 1}"))
+    x.run = b.run("sheet", "{\"tab\":${x.tab},\"number\":${x.taken + if x.is_busy { 1 } else { 0 }},\"sheets\":${quote(sheets)}}")
     s.on_paper = .Some(x)
 }
 
-/// The page has drawn it, or there are no more. What the printer thinks of that comes back: `printed`.
-priv fn Shell.take_sheet(mut s: Shell, mut d: Desktop, mut b: odin.Browser, move x: OnPaper, a: odin.Answer) needs { Desk } {
-    if a.failed && x.number == 0 { return s.tell(mut b, "notice", quote("Nothing was printed: ${a.text}")) }
+/// The page has drawn it, or there are no more. What the printer thinks of that comes back: `printed`. The page draws the next one meanwhile.
+priv fn take_sheet(mut s: Shell, mut d: Desktop, mut b: odin.Browser, move x: OnPaper, a: odin.Answer) needs { Desk } {
+    if x.is_busy {
+        x.drawn = .Some(a.clone())
+        s.on_paper = .Some(x)
+        return
+    }
+    if a.failed && x.taken == 0 { return s.tell(mut b, "notice", quote("Nothing was printed: ${a.text}")) }
     let (title, is_wide) = if b.tabs.find_index({ t => t.id == x.tab }) is .Some(i) && b.tabs[i].print is .Some(p) { (p.title.clone(), p.is_wide) } else { ("", false) }
     // A failure brings no data, and that says it was the last one.
     d.display.print(s.w, x.how.printer, title, x.how.count, x.how.sides(is_wide), a.data)
+    if a.failed && b.tab(x.tab).is_none() { s.tell(mut b, "notice", quote("The printer stopped after sheet ${x.taken}, as you closed its tab")) }
+    x.is_busy = true
     x.is_over = a.failed
-    s.on_paper = .Some(x)
+    if x.is_over { s.on_paper = .Some(x) } else { print_sheet(mut s, mut b, move x) }
 }
 
-priv fn Shell.printed(mut s: Shell, mut b: odin.Browser, ok: bool) needs { Desk } {
+priv fn printed(mut s: Shell, mut d: Desktop, mut b: odin.Browser, ok: bool) needs { Desk } {
     let .Some(x) = std.mem.replace(mut s.on_paper, .None) else { return }
-    if !ok { return s.tell(mut b, "notice", quote(if x.number == 0 { "Nothing was printed" } else { "The printer stopped after sheet ${x.number}" })) }
+    if !ok { return s.tell(mut b, "notice", quote(if x.taken == 0 { "Nothing was printed" } else { "The printer stopped after sheet ${x.taken}" })) }
     if x.is_over { return b.printed(x.tab) }
-    x.number += 1
-    s.print_sheet(mut b, move x)
+    x.taken += 1
+    x.is_busy = false
+    if std.mem.replace(mut x.drawn, .None) is .Some(a) { take_sheet(mut s, mut d, mut b, move x, a) } else { s.on_paper = .Some(x) }
 }
 
 /// Writes the picture of a page into a file of its own, or shows it as it is going to be printed.
@@ -1382,6 +1438,7 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: odin.Browser, name: str
             s.proxy_at = 0
             s.icons = Map.new()
             s.files_at = 0
+            s.tell(mut b, "given", "${s.given}")
             s.tell_frame(mut d, mut b)
             s.follow(mut d, mut b)
             s.tell_files(mut d, mut b)
@@ -1435,7 +1492,7 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: odin.Browser, name: str
         }
         "ui.set" => if !change_setting(mut d, mut b, word(p, "what"), is_on(p, "to"), word(p, "to")) { return "{\"error\":\"That can't be\"}" }
         "ui.dark_here" => b.set_night(b.active_in(s.id), is_on(p, "on"))
-        "ui.focus" => s.focus(mut d, mut b, word(p, "to") == "interface")
+        "ui.focus" => if word(p, "to") == "interface" { s.focus(mut d, mut b, true) } else if number(p.get_view("given")).to_u32() == s.given { s.focus(mut d, mut b, false) }
         "ui.frame" => match if std.os.linux() { deed_on_bar(word(p, "do"), d.wishes) } else { word(p, "do") } {
             "move" => d.display.drag_window(s.w)
             "menu" => d.display.open_menu(s.w, number(p.get_view("x")), number(p.get_view("y")))
@@ -1462,7 +1519,8 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: odin.Browser, name: str
             let spot = desk.Spot { x: part.x0.to_f32() / scale, y: part.y0.to_f32() / scale, width: across.to_f32() / scale, height: (part.y1 - part.y0).to_f32() / scale }
             let url = word(p, "url")
             let what = if url == "" { desk.Load { is_tab: true } } else { desk.Load { text: url.clone(), html: word(p, "html"), url, name: word(p, "name") } }
-            if !d.display.give(s.w, what, spot, across, [faded(c) for c in picture]) { return "{\"result\":false}" }
+            if !d.display.give(s.w, what.clone(), spot, across, [faded(c) for c in picture]) { return "{\"result\":false}" }
+            if !what.is_tab { d.given = .Some((0, move what)) }
             s.is_held = false
             return "{\"result\":true}"
         }
@@ -1523,13 +1581,22 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: odin.Browser, name: str
         "ui.open" => {
             let (guest, from) = (is_on(p, "private"), number(p.get_view("kin")).to_u32())
             let apart = guest || is_on(p, "new_window")
+            let page = number(p.get_view("page")).to_u32()
+            let lead_page = if page != 0 { page } else if from != 0 && b.tab_with(s.menu_by) == from { s.menu_by } else if from != 0 && b.tab(from) is .Some(i) { b.tabs[i].live } else { 0 }
+            let via: Option<odin.net.Initiator> = if lead_page != 0 { b.initiator_of(lead_page) } else { .None }
             let address = word(p, "url")
-            if from == 0 && !apart { address = lead(address, b.search()).0 }
+            if from == 0 && !apart {
+                let (to, is_search) = lead(address, b.search())
+                // Nobody typed the `https:` of these.
+                address = b.with_scheme(to, !is_search && to == "https://${address.trim()}")
+            }
             // What a page leads to has the cookies of that page. `kin`: its tab.
             let user = 0u32
             if from != 0 || apart {
                 let i = b.tab(from) ?? return "{}"
                 user = b.tabs[i].user
+            } else if lead_page != 0 { user = b.who_at(lead_page).user }
+            if from != 0 || apart || page != 0 {
                 // A link may become a program argument. Only pass a parsed address, never a search or a path from the page.
                 let to = (try url.parse(address, .None)).ok() ?? return "{}"
                 if apart {
@@ -1538,19 +1605,24 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: odin.Browser, name: str
                     to.password = ""
                 }
                 address = to.text()
-                let source = (try url.parse(if apart { b.url_of_page(s.menu_by) } else { b.tabs[i].url.clone() }, .None)).ok() ?? return "{}"
+                let base = if lead_page != 0 && b.url_of_page(lead_page) != "" { b.url_of_page(lead_page) } else if from != 0 && b.tab(from) is .Some(i) { b.tabs[i].url.clone() } else { b.url_of_page(s.menu_by) }
+                let source = (try url.parse(base, .None)).ok() ?? return "{}"
                 if odin.net.keeps_out(source, to) is .Some(why) { s.tell(mut b, "notice", quote(why)); return "{}" }
             }
             let beside = number(p.get_view("beside")).to_u32()
             if guest { open_private(mut d, b, [address.clone()]) }
-            else if apart { b.open_window(address, user, from) }
+            else if apart { b.open_window(address, user, from, via) }
             else if beside != 0 {
-                let id = b.open_tab(address, false, user, beside)
+                let id = b.open_tab(address, false, user, beside, 0, via)
                 if !b.put_beside(id, beside, is_on(p, "left")) { b.select(id) }
             }
-            else if is_on(p, "last") { let _ = b.open_tab(address, true, 0, 0, s.id) }
-            else if is_on(p, "new_tab") { let _ = b.open_tab(address, !is_on(p, "behind"), user, if from != 0 { from } else { b.active_in(s.id) }) }
-            else { b.visit(b.active_in(s.id), address) }
+            else if is_on(p, "last") { let _ = b.open_tab(address, true, 0, 0, s.id, via) }
+            else if is_on(p, "new_tab") {
+                let behind = is_on(p, "behind")
+                let id = b.open_tab(address, !behind, user, if from != 0 { from } else { b.active_in(s.id) }, 0, via)
+                if behind { b.opened_behind(id) }
+            }
+            else { b.visit(b.active_in(s.id), address, via) }
             return "{\"result\":${quote(address)}}"
         }
         "ui.suggest" => {
@@ -1640,11 +1712,7 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: odin.Browser, name: str
         }
         "ui.privacy" => if !(std.os.target() is .Linux) { s.start(mut d, odin.privacy_settings(word(p, "what"))) }
         "ui.end_visit" => b.end_visit(s.id)
-        "ui.update" => if b.update_goes() != "there" { b.update() } else if b.newer() != "" && !b.newer.again {
-            let question = b.restart_question(d.stays && d.display.has_guests())
-            // Ask again if a download began while the question was up.
-            if question == "" || word(p, "answer") == question { b.start_again() } else { s.tell(mut b, "restart", quote(question)) }
-        }
+        "ui.update" => if b.update_goes() != "there" { b.update() } else { s.restart(mut d, mut b, word(p, "answer"), is_on(p, "after")) }
         "ui.keep" => b.keep_icon(word(p, "url"), word(p, "icon"))
         "ui.print" => {
             // It is on its way sheet by sheet, and stays as it is.
@@ -1700,8 +1768,11 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: odin.Browser, name: str
         "ui.choose" => b.send(s.choosing, .Chosen { value: word(p, "value"), done: is_on(p, "done") })
         "ui.copy" => d.display.offer(page.Clip { text: word(p, "text") }, .Clipboard)
         "ui.offer" => {
-            let how: desk.Offer = match word(p, "how") { "look up" => .LookUp, "share" => .Share, _ => .Services }
-            d.display.hand_out(s.w, how, word(p, "text"), word(p, "url"), number(p.get_view("x")), number(p.get_view("y")))
+            let (how, x, y) = (word(p, "how"), number(p.get_view("x")), number(p.get_view("y")))
+            if how == "services" {
+                let ((left, top), scale) = (d.display.place_of(s.w), s.scale(d))
+                d.choosers.serve(word(p, "text"), left.to_f32() / scale + x, top.to_f32() / scale + y)
+            } else { d.display.hand_out(s.w, if how == "share" { .Share } else { .LookUp }, word(p, "text"), word(p, "url"), x, y) }
         }
         "ui.folder" => return try {
             "{\"result\":{${look_into(word(p, "path"), s.accept)?}}}"
@@ -1784,6 +1855,11 @@ priv fn lead(typed: str, search: str) -> (str, bool) needs { std.sys.Fs, std.sys
     let text = typed.trim()
     if !text.starts_with("?") {
         if odin.read_address(text) is .Some(found) && (text.contains("/") || std.os.windows() && text.contains("\\") || !found.starts_with("file:")) { return (found, false) }
+        // The slash in “intranet/” asks for a computer rather than a search. A number can turn into an IP address.
+        if text.len() > 1 && text.ends_with("/") {
+            let name = std.url.domain_to_ascii_with(text[..text.len() - 1].clone(), std.url.IdnaOptions { use_std3_ascii_rules: true }) ?? ""
+            if name != "" && !name.contains(".") && (try url.parse("http://$text", .None)) is .Ok(u) && u.host == .Some(name) { return ("http://$text", false) }
+        }
         text = "?$text"
     }
     (odin.address_of(text, search), true)
@@ -1798,6 +1874,13 @@ priv fn Shell.site(s: Shell, b: odin.Browser) -> str {
     let i = b.tabs.find_index({ t => t.id == b.active_in(s.id) }) ?? return ""
     let u = url.parse(b.tabs[i].url, .None) catch { url.BadUrl { .. } => return "" }
     if u.origin() == "null" { "" } else { b.of_user(i, u.origin()) }
+}
+
+/// A Mac has one panel for all windows. The download may be through before that panel is free.
+priv fn after_file_list(mut waiting: bool, shells: [Shell]) -> bool {
+    if !waiting || shells.any({ s => s.picking != 0 }) { return false }
+    waiting = false
+    true
 }
 
 /// Starts another program, together with the right to come to the front if the desktop gives any.
@@ -1947,7 +2030,7 @@ priv fn Shell.next_save(mut s: Shell, mut d: Desktop, mut b: odin.Browser) needs
     s.save_folder = folder.clone()
     s.accept = ""
     s.wants_folder = false
-    if d.display.choose_save(s.w, name, folder) || d.choosers.ask_save(s.id, d.display.handle_of(s.w), name, folder) { return }
+    if d.display.save_where(s.w, id, folder, name) || d.choosers.ask(s.id, d.display.handle_of(s.w), false, "", false, name, folder) { return }
     s.list_files(mut b, false)
 }
 
@@ -2030,6 +2113,8 @@ priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: odin.Browser, what: str) 
     if what is "new tab" | "address" | "onward" {
         // Without the toolbar there is nothing to type into.
         if s.lacks_place() || s.page_full { s.act(mut d, mut b, "full screen") }
+        // What it does with F6 may be to give them back at once, and that counts only with the new number.
+        s.count_keys(mut b)
         // With the tabs at the side one says first where to, unless there is nothing yet to say it over.
         if what != "new tab" || tab != 0 && d.side.how != .Top && s.may_have_side(b.size_of(s.id).is_some()) && s.view(d).width >= LEAST {
             s.tell(mut b, if what == "onward" { what } else { "address" }, "${what == "new tab"}")
@@ -2050,13 +2135,15 @@ priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: odin.Browser, what: str) 
         "private window" => open_private(mut d, b)
         "reopen" => b.reopen()
         "bookmark" => if b.star(tab) is .Some((star, folders, added)) {
+            // What the user types right behind is for its field.
+            s.give_keys(mut d, mut b)
             let names = std.text.join([quote(x) for x in folders], ",")
             s.tell(mut b, "bookmark", "{\"star\":${describe_place(star)},\"folders\":[$names],\"added\":$added}")
         }
         "caret" | "start caret" => {
             let mode = b.caret_browsing()
             if mode.is_none() && what == "caret" {
-                s.focus(mut d, mut b, true)
+                s.give_keys(mut d, mut b)
                 s.tell(mut b, "caret", "null")
             } else {
                 let on = what == "start caret" || mode != .Some(true)
@@ -2067,11 +2154,11 @@ priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: odin.Browser, what: str) 
         "downloads" => {
             b.show_downloads(s.id)
             s.follow(mut d, mut b)
-            s.focus(mut d, mut b, true)
+            s.give_keys(mut d, mut b)
             s.tell(mut b, "downloads page", "null")
         }
         "history" | "bookmarks" | "clear" | "more" => {
-            s.focus(mut d, mut b, true)
+            s.give_keys(mut d, mut b)
             s.tell(mut b, what, "null")
         }
         "about" => s.act(mut d, mut b, "settings about")
@@ -2080,7 +2167,7 @@ priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: odin.Browser, what: str) 
             b.show_settings(s.id)
             // The interface has to know of the tab before it hears to which part of it to go.
             s.follow(mut d, mut b)
-            s.focus(mut d, mut b, true)
+            s.give_keys(mut d, mut b)
             s.tell(mut b, "settings", quote(what[8..].trim()))
         }
         "side" => s.tell(mut b, "side", "null")
@@ -2102,7 +2189,7 @@ priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: odin.Browser, what: str) 
         "reload" | "reload all" => b.reload(tab, what == "reload all")
         "stop" => b.stop(tab)
         "find" => {
-            s.focus(mut d, mut b, true)
+            s.give_keys(mut d, mut b)
             s.tell(mut b, "find", quote(d.display.sought()))
         }
         "find next" | "find before" => {
@@ -2349,17 +2436,23 @@ priv fn Shell.take(mut s: Shell, mut d: Desktop, mut b: odin.Browser, e: odin.wi
             b.send(s.page_of(s.tab_at(x)), .TapTwice { x: at.0, y: at.1 })
         }
         .Carried { x, y, dropped } => s.carry_over(mut b, x, y, dropped)
-        .LetGo => if s.gives != 0 {
-            s.is_held = false
-            b.send(std.mem.take(mut s.gives), .MouseLeft)
-            s.point(mut d)
-        } else { b.move_out(std.mem.take(mut d.carried)) }
-        .MouseLeft => if std.mem.replace(mut s.carries_tab, false) { s.tell(mut b, "carried", "null") } else if s.carries { s.leave_files(mut b) } else if !s.is_held {
-            b.send(s.under(), .MouseLeft)
-            // Nobody tells where it goes, and a quick one was last seen some way from the edge. A Mac says the same of one that stays, as another window gets the keyboard.
-            if s.mouse_at.0 < 64.0 && (s.is_focused || !std.os.macos()) { s.tell(mut b, "past", "null") }
+        .LetGo => {
+            d.given = .None
+            if s.gives != 0 {
+                s.is_held = false
+                b.send(std.mem.take(mut s.gives), .MouseLeft)
+                s.point(mut d)
+            } else { b.move_out(std.mem.take(mut d.carried)) }
         }
-        .Files { x, y, paths, text, dropped } => s.take_files(mut b, x, y, paths, text, dropped)
+        .MouseLeft => {
+            s.hold_over(mut b, .None)
+            if std.mem.replace(mut s.carries_tab, false) { s.tell(mut b, "carried", "null") } else if s.carries { s.leave_files(mut b) } else if !s.is_held {
+                b.send(s.under(), .MouseLeft)
+                // Nobody tells where it goes, and a quick one was last seen some way from the edge. A Mac says the same of one that stays, as another window gets the keyboard.
+                if s.mouse_at.0 < 64.0 && (s.is_focused || !std.os.macos()) { s.tell(mut b, "past", "null") }
+            }
+        }
+        .Files { x, y, paths, text, dropped } => s.take_files(d, mut b, x, y, paths, text, dropped)
         .Key { press, raw } => s.take_key(mut d, mut b, press, raw)
         .Place { x, y } => s.method.place(x, y, 1, s.caret_height)
         .Method(n) => {
@@ -2380,7 +2473,18 @@ priv fn Shell.take(mut s: Shell, mut d: Desktop, mut b: odin.Browser, e: odin.wi
         .Looks => s.look_again(mut d, mut b)
         .Picked(what) => if what == "end" { b.end_now() } else { s.act(mut d, mut b, what) }
         .Chose(paths) => s.chose(mut d, mut b, paths)
-        .Printed(ok) => s.printed(mut b, ok)
+        .SaveAt { ask, path } => {
+            if s.picking == SAVE_AS && s.saving_id == ask {
+                s.picking = 0
+                s.saving_id = 0
+                s.save_name = ""
+                s.save_folder = ""
+                let chosen: Option<str> = if path.trim() == "" { .None } else { .Some(path.trim().clone()) }
+                b.finish_save_as(ask, chosen)
+                s.next_save(mut d, mut b)
+            }
+        }
+        .Printed(ok) => printed(mut s, mut d, mut b, ok)
         .Opens(addresses) => {
             // Nobody reads their mail to have it in a private window, or in one of an agent.
             // A guest hears of it only once the browser of the app is gone, and brings that back into the same app.
@@ -2495,6 +2599,12 @@ priv fn held_files(paths: [str]) -> Vec<page.Upload> {
     if paths.is_empty() { [odin.upload("", [])] } else { [page.Upload { name: "file", ..odin.upload(p, []) } for p in paths] }
 }
 
+/// The same of what a page of ours gives, or once that is dropped all of it: the page there gets its address and its HTML, too.
+priv fn forms_of(x: desk.Load, dropped: bool) -> Vec<page.Upload> {
+    let all = [("text/plain", x.text.clone()), ("text/uri-list", x.url.clone()), ("text/html", x.html.clone())]
+    [page.Upload { name: "", media_type: a.0.clone(), data: if dropped { std.bytes.of_str(a.1) } else { [] } } for a in all if a.1 != ""]
+}
+
 priv fn left_files(mut pending: Option<(u32, u32, Vec<str>)>, page: u32, ask: u32, used: bool) -> Vec<str> {
     if !(pending is .Some((who, id, _)) && who == page && id == ask) { return [] }
     let .Some((_, _, paths)) = std.mem.replace(mut pending, .None) else { return [] }
@@ -2503,22 +2613,27 @@ priv fn left_files(mut pending: Option<(u32, u32, Vec<str>)>, page: u32, ask: u3
 
 /// Files from another program are over the window, or dropped on it, or without `paths` a text. Files that the page doesn't take
 /// open in a tab.
-priv fn Shell.take_files(mut s: Shell, mut b: odin.Browser, x: f32, y: f32, paths: [str], text: str, dropped: bool) needs { Desk } {
+priv fn Shell.take_files(mut s: Shell, d: Desktop, mut b: odin.Browser, x: f32, y: f32, paths: [str], text: str, dropped: bool) needs { Desk } {
     let (is_ours, tab) = (s.covers(x, y), s.tab_at(x))
+    // A picture that scripts may read is a file, as from any other program.
+    let forms: Vec<page.Upload> = if d.given is .Some((_, x)) && (paths.is_empty() || b.has_secret(paths)) { forms_of(x, dropped) } else { [] }
+    s.hold_over(mut b, if is_ours && !dropped { .Some((x, y)) } else { .None })
     let ((x, y), to) = (s.in_page(b, tab, x, y), s.page_of(tab))
     if tab != s.over { s.leave_files(mut b) }
     s.over = tab
+    s.carried_at = std.sys.Clock.now()
     if !is_ours && !dropped {
         s.carries = true
-        return b.send(to, .Files { x, y, files: held_files(paths), dropped })
+        return b.send(to, .Files { x, y, files: if forms.is_empty() { held_files(paths) } else { forms }, dropped })
     }
     // What a page doesn't want of its own opens nowhere.
-    let own = !is_ours && to != 0 && s.gives == to
+    let own = !is_ours && to != 0 && d.given is .Some((by, _)) && by == to
     // The page shows by its pointer what it would do with them.
     let taken = !is_ours && s.carries && s.page_look.name != .NoDrop
     if taken {
         s.carries = false
         let (to, x, y) = b.under_files(to, x, y)
+        if !forms.is_empty() { return b.send(to, .Files { x, y, files: forms, dropped }) }
         if paths.is_empty() { return b.send(to, .Files { x, y, files: [odin.upload("", std.bytes.of_str(text))], dropped }) }
         let ask = if own { 0u32 } else { s.next_ask() }
         if !own { s.dropped = .Some((to, ask, paths.to_vec())) }
@@ -2526,9 +2641,15 @@ priv fn Shell.take_files(mut s: Shell, mut b: odin.Browser, x: f32, y: f32, path
     }
     s.leave_files(mut b)
     if !dropped || own { return }
-    // Of another program.
-    if paths.is_empty() && is_link(text.trim()) { return s.open_beside(mut b, text.trim().clone()) }
+    let link = address_in(d.given, paths, text)
+    if link != "" { return s.open_beside(mut b, link) }
     s.open_dropped(mut b, paths)
+}
+
+/// Where in our own strip somebody holds something, or nothing any more. The interface goes to the tab there after a moment: a file for a mail in another tab.
+priv fn Shell.hold_over(mut s: Shell, mut b: odin.Browser, at: Option<(f32, f32)>) {
+    let was = std.mem.replace(mut s.over_strip, at.is_some())
+    if at is .Some((x, y)) { s.tell(mut b, "over", "{\"x\":$x,\"y\":$y}") } else if was { s.tell(mut b, "over", "null") }
 }
 
 priv fn Shell.open_dropped(mut s: Shell, mut b: odin.Browser, paths: [str]) needs { Desk } {
@@ -2538,6 +2659,12 @@ priv fn Shell.open_dropped(mut s: Shell, mut b: odin.Browser, paths: [str]) need
         if !odin.can_show(odin.net.file_type(p)) { s.tell(mut b, "notice", quote("${file.name} is nothing that opens here, and the page doesn't take it.")); continue }
         s.open_beside(mut b, odin.file_address(p))
     }
+}
+
+/// The address of a website in what somebody dropped: that of a picture or a link of a page of ours, or a text that is one.
+priv fn address_in(given: Option<(u32, desk.Load)>, paths: [str], text: str) -> str {
+    let link = if given is .Some((_, x)) && x.url != "" { x.url.clone() } else if paths.is_empty() { text.trim().clone() } else { "" }
+    if is_link(link) { link } else { "" }
 }
 
 /// Whether a text is the address of a website.
@@ -2574,9 +2701,11 @@ priv fn Shell.is_outside(s: Shell, d: Desktop, x: f32, y: f32) -> bool {
 priv fn Shell.give_away(mut s: Shell, mut d: Desktop, mut b: odin.Browser) -> bool needs { Desk } {
     let .Some(x) = std.mem.take(mut s.drags) else { return false }
     let (file, h) = (b.file_to_give(x.url, x.file, x.is_secret), std.mem.take(mut s.held) ?? s.look_of(d, b, x))
-    let is_taken = d.display.give(s.w, desk.Load { text: x.text.clone(), html: x.html.clone(), url: x.url.clone(), name: x.name.clone(), files: if file == "" { [] } else { [file] } }, h.spot, h.across, h.pixels)
+    let what = desk.Load { text: x.text.clone(), html: x.html.clone(), url: x.url.clone(), name: x.name.clone(), files: if file == "" { [] } else { [file] } }
+    let is_taken = d.display.give(s.w, what.clone(), h.spot, h.across, h.pixels)
     s.held = .Some(move h)
     if !is_taken { return false }
+    d.given = .Some((s.under(), move what))
     s.drop_held()
     if std.os.linux() {
         // The page hears where the mouse is now, and that the button is still down.
@@ -2749,6 +2878,8 @@ priv fn Shell.move_mouse(mut s: Shell, mut d: Desktop, mut b: odin.Browser, m: p
     if m.finger != 0 { return s.move_finger(mut d, mut b, m) }
     if s.locked != 0 { return s.move_locked(mut d, mut b, m) }
     s.mouse_at = (m.x, m.y)
+    // Whoever lets go of files may say so only after the mouse is ours again, and the page has yet to get them.
+    if (s.carries || s.dropped.is_some()) && m.kind == .Move && std.sys.Clock.now() < s.carried_at + LETTING_GO { return }
     s.leave_files(mut b)
     if m.button > 2 && m.kind != .Move && !(m.button == 5 && m.pen.is_some()) {
         // The buttons at the side. The rubber of a pen is for the page.
@@ -2782,7 +2913,10 @@ priv fn Shell.move_mouse(mut s: Shell, mut d: Desktop, mut b: odin.Browser, m: p
         s.press_on(mut d, mut b, s.over_face)
     }
     if m.kind == .Up { s.drop_held() } else { s.move_held(d) }
-    if m.kind == .Move && s.is_held && s.drags.is_some() && s.is_outside(d, m.x, m.y) && s.give_away(mut d, mut b) { return }
+    let (is_ours, pulls) = (s.covers(m.x, m.y), m.kind == .Move && s.is_held && s.drags.is_some())
+    s.hold_over(mut b, if is_ours && pulls { .Some((m.x, m.y)) } else { .None })
+    // The page beside this one gets it as another program does.
+    if pulls && (s.is_outside(d, m.x, m.y) || !is_ours && s.page_of(s.tab_at(m.x)) != s.under()) && s.give_away(mut d, mut b) { return }
     // The bar of bookmarks shows where a link would go.
     if m.kind == .Move && d.side.bar && m.y < s.top + 60.0 && s.drags is .Some(x) && x.url != "" { s.tell(mut b, "hovers", "{\"x\":${m.x},\"y\":${m.y}}") }
     let (x, y) = s.place(b, m.x, m.y)
@@ -2839,24 +2973,30 @@ priv fn wants_save(mut pending: Option<(u32, u32)>, ask: u32, used: bool, shown:
 /// that has one.
 priv fn can_answer(b: odin.Browser, page: u32, hoped: u32) -> bool { b.tabs.any({ t => t.live == page }) && b.top_of(hoped) is .Some((top, _)) && top == page }
 
-/// Whether a page means the shortcut that waits.
-priv fn Shell.is_hope(s: Shell, b: odin.Browser, page: u32, ask: u32) -> bool { ask == s.hopes && s.hope is .Some((_, asked, _)) && b.top_of(page) is .Some((top, _)) && top == asked }
+/// Whether this answer to `ask` from `top` makes the wait longer: once per key, and only from the page that was asked.
+priv fn longer_hope(long: bool, hopes: u32, ask: u32, asked: u32, top: u32) -> bool { !long && ask == hopes && top == asked }
+
+/// When a wait that began at `since` ends: at most `STUCK` after it began.
+priv fn hope_due(since: u64, now: u64, wait: u64) -> u64 { std.num.min(now + wait, since + odin.STUCK) }
 
 /// A page is at the shortcut now, and has so long from here on.
 priv fn Shell.hope_on(mut s: Shell, page: u32, long: u64) needs { Desk } {
     let .Some((what, asked, _)) = std.mem.replace(mut s.hope, .None) else { return }
-    s.hope = .Some((what, asked, std.sys.Clock.now() + long))
+    s.hope = .Some((what, asked, hope_due(s.hope_since, std.sys.Clock.now(), long)))
     s.hoped = page
 }
 
-/// Whether the keyboard is still where it was when that page heard of a shortcut, or at the page that came in its place.
-priv fn is_still_there(asked: u32, typed_into: u32, is_typing: bool, answers: bool) -> bool { asked == typed_into || !is_typing && !answers }
-
-/// The page did something with a shortcut or not, or takes too long: then we do.
+/// The page did something with a shortcut or not, or takes too long: then we do, as long as the user is still in that tab, whichever page it has now. What they typed
+/// meanwhile goes to no other tab either.
 priv fn Shell.end_hope(mut s: Shell, mut d: Desktop, mut b: odin.Browser, used: bool) needs { Desk } {
     let .Some((what, asked, _)) = std.mem.replace(mut s.hope, .None) else { return }
-    if !used && is_still_there(asked, s.typed_into(), s.is_typing, b.tabs.any({ t => t.live == asked })) { s.act(mut d, mut b, what) }
-    for (k, raw) in std.mem.take(mut s.later) { s.take_key(mut d, mut b, k, raw) }
+    let is_here = b.active_in(s.id) == s.hope_tab
+    if !used {
+        // One that sleeps by now would do its own once somebody comes back to it.
+        b.send(s.hoped, .KeyOver(s.hopes))
+        if is_here && !s.is_typing { s.act(mut d, mut b, what) }
+    }
+    for (k, raw) in std.mem.take(mut s.later) { if is_here { s.take_key(mut d, mut b, k, raw) } else { b.send(asked, .Key(k.clone())) } }
 }
 
 priv fn Shell.take_key(mut s: Shell, mut d: Desktop, mut b: odin.Browser, k: page.KeyPress, raw: odin.window.RawKey) needs { Desk } {
@@ -2898,7 +3038,11 @@ priv fn Shell.take_key(mut s: Shell, mut d: Desktop, mut b: odin.Browser, k: pag
                 s.hopes = s.next_ask()
                 if what == "save" { s.save_key = .Some((s.hopes, s.shown)) }
                 else {
-                    s.hope = .Some((what, s.shown, std.sys.Clock.now() + PATIENCE))
+                    let now = std.sys.Clock.now()
+                    s.hope = .Some((what, s.shown, now + PATIENCE))
+                    s.hope_since = now
+                    s.hope_long = false
+                    s.hope_tab = tab
                     s.hoped = s.shown
                 }
                 return b.send(s.shown, .Key(page.KeyPress { ask: s.hopes, ..k.clone() }))
@@ -3056,6 +3200,17 @@ priv fn Shell.type_key(mut s: Shell, mut d: Desktop, mut b: odin.Browser, to: u3
         s.is_read = false
         d.display.paste(s.w, .Clipboard)
     }
+}
+
+/// A key gives the keyboard to the interface.
+priv fn Shell.give_keys(mut s: Shell, mut d: Desktop, mut b: odin.Browser) needs { Desk } {
+    s.count_keys(mut b)
+    s.focus(mut d, mut b, true)
+}
+
+priv fn Shell.count_keys(mut s: Shell, mut b: odin.Browser) {
+    s.given = s.next_ask()
+    s.tell(mut b, "given", "${s.given}")
 }
 
 /// Gives the keyboard to the interface or to the page.

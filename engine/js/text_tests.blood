@@ -23,6 +23,21 @@ test "strings find and cut" {
     assert text_do(mut p, "ab", "padStart", [Value.int(7), b])? == "nananab"
 }
 
+test "what is found in a text or replaced there once is what a plain walk finds" {
+    let p = page.Page.new()
+    assert eval_text(mut p, r##"
+        const walk = (s, x, from) => { for (let i = from; i + x.length <= s.length; i++) { let j = 0; while (j < x.length && s.charCodeAt(i + j) === x.charCodeAt(j)) j++; if (j === x.length) return i } return -1 }
+        let seed = 5, bad = 0
+        const r = n => (seed = Math.imul(seed, 1103515245) + 12345 >>> 0) / 65536 % n | 0
+        const text = n => { let t = ''; while (t.length < n) t += 'ab'[r(9) >> 3]; return t }
+        for (let k = 0; k < 1000; k++) {
+            const s = text(r(400)) + (k % 7 ? '' : 'é'), at = r(s.length + 1), x = k % 3 ? s.slice(at, at + r(30)) : text(r(30)), y = ['', 'X', '$&'][k % 5 % 3], i = walk(s, x, 0)
+            if (s.indexOf(x) !== i || s.indexOf(x, at) !== walk(s, x, at) || s.includes(x) !== i >= 0) bad++
+            if (s.replace(x, y) !== (i < 0 ? s : s.slice(0, i) + (y === '$&' ? x : y) + s.slice(i + x.length))) bad++
+        }
+        bad"##) == "0"
+}
+
 test "strings change case" {
     let p = page.Page.new()
     assert text_do(mut p, "Straße ﬁ ᾠὨᾺ", "toUpperCase", [])? == "STRASSE FI ὨΙὨᾺ"
@@ -31,6 +46,14 @@ test "strings change case" {
     assert text_do(mut p, "\u{1D4A2}Σ\u{180E}. AΣ'b", "toLowerCase", [])? == "\u{1D4A2}ς\u{180E}. aσ'b"
     let same = p.vm.new_str("lower")
     assert p.vm.lower(same) == same
+    assert text_do(mut p, "ÀŜÉ×Þß÷", "toLowerCase", [])? == "àŝé×þß÷" && text_do(mut p, "µßÿ÷×þŝ", "toUpperCase", [])? == "ΜSSŸ÷×ÞŜ"
+    // Those up to ÿ have a way of their own.
+    for c in 0x80u32..0x100 {
+        let x = "a${std.text.from_scalar(c)}Z"
+        assert text_do(mut p, x, "toLowerCase", [])? == std.text.lower(x) && (c == 0xDF || text_do(mut p, x, "toUpperCase", [])? == std.text.upper(x))
+        let small = p.vm.new_str(std.text.lower(x))
+        assert p.vm.lower(small) == small
+    }
 }
 
 test "replacing understands templates" {
@@ -129,4 +152,18 @@ test "normal forms" {
         assert text_do(mut p, text, "normalize", [forms[2]])? == kc
         assert text_do(mut p, text, "normalize", [forms[3]])? == kd
     }
+}
+
+test "UTF-8 and UTF-16 with runs of ASCII between other letters" {
+    let p = page.Page.new()
+    for (text, units) in [("", 0u64), ("abcdefgh", 8), ("å", 1), ("abcdefghå", 9), ("åabcdefghijklmnopqrstuvwä", 25), ("Zürich, 東京, Привет 123456789 \u{1F600}\u{1F600}x", 34), ("\u{7FF}\u{800}\u{FFFF}\u{10000}\u{10FFFF}", 7)] {
+        let wide = to_utf16(text)
+        let simple: Vec<u16> = []
+        for c in text.chars() { push_utf16(mut simple, c) }
+        assert wide.len() == units && wide == simple && from_utf16(wide) == text
+        // Both joined, with ASCII on either side, and what is left once the others are gone.
+        assert eval_text(mut p, "(() => { const a = '$text', b = 'x'.repeat(300); let s = b; s += a; s += b; return [s.length === a.length + 600, s === b + a + b, s.slice(300, 300 + a.length) === a, [...s].length === [...a].length + 600].join() })()") == "true,true,true,true"
+    }
+    assert from_utf16([0x61u16, 0xD800, 0x62, 0xDC00, 0xD83D]) == "a\u{FFFD}b\u{FFFD}\u{FFFD}"
+    assert eval_text(mut p, "const long = 'a'.repeat(255) + 'é' + 'b'.repeat(300); [long.indexOf('é'), long.slice(256).length, long.replace('é', '').length].join()") == "255,300,555"
 }

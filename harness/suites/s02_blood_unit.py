@@ -13,13 +13,13 @@ OK_RE = re.compile(
 TEST_DECL_RE = re.compile(r'^test\s+"', re.MULTILINE)
 PAGE_REF_RE = re.compile(r"\b(page\.Page|Page\.new|eval_text)\b")
 
-NON_ENGINE_DIRS = ("access", "agent", "desk", "driver", "fido", "net", "plugin", "sound", "ui", "user32", "window")
+NON_ENGINE_DIRS = ("access", "adblock", "agent", "browser", "desk", "driver", "fido", "net", "plugin", "processes", "profile", "sound", "system", "ui", "user32", "window")
 
 # Subsystems whose Blood tests reach `page.Page.new()` / `odin` (~10-12 GiB in Blood 0.0.25 `dispatch`).
 HEAVY_DIRS = {"engine/web", "engine/page", "ui", "desk", "sound", "user32"}
 HEAVY_INLINE_DIRS = {"engine/paint", "window"}
 HEAVY_INLINE_FILES = {"net/local.blood", "net/login.blood", "net/net.blood"}
-HEAVY_ROOT_TESTS = {"databases_tests.blood", "files_tests.blood", "private_tests.blood", "quiet_tests.blood"}
+HEAVY_ROOT_TESTS = {"profile/databases_tests.blood", "profile/files_tests.blood", "profile/private_tests.blood", "adblock/quiet_tests.blood"}
 LIGHT_JS_FILES = {
     "engine/js/parser_tests.blood",
     "engine/js/unicode_tests.blood",
@@ -30,7 +30,7 @@ SPLIT_SMALL_DIRS = {"engine/layout", "engine/paint", "engine/css", "engine/font"
 
 # Fuzz-bearing directories/files swept with extended seeds in Tier C (batched 4 at a time).
 FUZZ_TARGETS = [
-    "sandbox_tests.blood",
+    "processes/sandbox_tests.blood",
     "driver/driver_tests.blood",
     "agent/session.blood",
     "access/access_tests.blood",

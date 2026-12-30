@@ -57,6 +57,7 @@ test "whoever signed in on a connection has it for all that they are known to th
                 }
                 let made = try {
                     let q = Quest { method: "POST", body: Load { bytes: std.bytes.of_str("a letter") }, ..opens("$site$path")? }
+                    h.circle = q.circle()
                     net.sign_on(mut h, q, .Local, .Local, [("X-Mine", "yes"), ("Content-Length", "8"), ("Authorization", "old")], "NTLM", ours)?
                 }
                 let said = match move made {
@@ -109,8 +110,8 @@ test "Windows says who somebody is, ties that to a certificate, and says nothing
             let (h, binding) = (hand_of(net), std.bytes.of_str("tls-server-end-point:abc"))
             let made = try {
                 let who = h.signer(net, odin.Introduction { way: "NTLM", goal: "HTTP/wiki.corp.example", name: "CORP\\anna", password: "secret" })? ?? -1
-                let first = h.hears<Vec<u8>>(net, who, binding)? ?? []
-                let last = h.hears<Vec<u8>>(net, who, challenge())? ?? []
+                let first = h.hears<Vec<u8>, Vec<u8>>(net, who, binding)? ?? []
+                let last = h.hears<Vec<u8>, Vec<u8>>(net, who, challenge())? ?? []
                 std.sys.close_raw(who)
                 // Nobody typed a name here. The second one is only in the intranet by a rule, and could be anybody's.
                 let is_silent = true

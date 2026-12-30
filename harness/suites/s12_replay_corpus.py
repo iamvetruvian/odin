@@ -101,28 +101,28 @@ def run(ctx: RunContext) -> SuiteResult:
     details: list[str] = []
     if allow_heavy(ctx):
         blood = find_blood_bin()
-        qproc = run_blood_cmd([blood, "test", "quiet_tests.blood"], ctx, timeout=300, max_mem_override=ctx.heavy_mem)
+        qproc = run_blood_cmd([blood, "test", "adblock/quiet_tests.blood"], ctx, timeout=300, max_mem_override=ctx.heavy_mem)
         adblock_ok = qproc.returncode == 0
         if not adblock_ok:
             bugs.append(BugRecord(
                 id="REPLAY-ADBLOCK-FAIL",
-                title="quiet_tests.blood failed",
+                title="adblock/quiet_tests.blood failed",
                 severity="High",
                 subsystem="adblock",
-                file_ref="quiet_tests.blood",
-                repro="blood test quiet_tests.blood",
+                file_ref="adblock/quiet_tests.blood",
+                repro="blood test adblock/quiet_tests.blood",
                 observed=(qproc.stdout + qproc.stderr)[-300:],
-                expected="All quiet_tests.blood assertions pass",
+                expected="All adblock/quiet_tests.blood assertions pass",
             ))
-            details.append("FAIL quiet_tests.blood")
+            details.append("FAIL adblock/quiet_tests.blood")
         else:
-            details.append("OK   quiet_tests.blood passed")
+            details.append("OK   adblock/quiet_tests.blood passed")
     else:
         adblock_ok = True
-        details.append("SKIP quiet_tests.blood (heavy page.Page target; pass --include-heavy)")
+        details.append("SKIP adblock/quiet_tests.blood (heavy page.Page target; pass --include-heavy)")
 
-    # 2. Check quiet_names.blood covers core known tracker markers
-    qn = (ctx.repo_root / "quiet_names.blood").read_text(encoding="utf-8")
+    # 2. Check adblock/quiet_names.blood covers core known tracker markers
+    qn = (ctx.repo_root / "adblock/quiet_names.blood").read_text(encoding="utf-8")
     required_markers = ("doubleclick.net", "googlesyndication.com", "googletagmanager.com")
     missing_markers = [m for m in required_markers if m not in qn]
     adblock_ratio = round((len(required_markers) - len(missing_markers)) / len(required_markers) * 100.0, 2)

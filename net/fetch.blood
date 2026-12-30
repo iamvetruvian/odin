@@ -192,7 +192,8 @@ fn Net.route(n: Net, mut q: Quest) needs { std.sys.Clock } fails { Error } {
     }
     let host = q.to.host ?? ""
     if q.to.scheme == "http" {
-        let secure = n.is_strict(host)
+        // Only on the way to a whole page, or its parts could tell which hosts of a website somebody has been at before, in whatever space or window: a mark that nobody can clear.
+        let secure = q.goes() && q.frame.is_none() && n.is_strict(host)
         if !(q.mode is .Navigate) && !is_here(host) && q.from is .Some(d) && d.url.scheme == "https" {
             match q.purpose {
                 // Mixed Content §4.1 leaves out bare numbers and images chosen by srcset or picture.
@@ -224,6 +225,7 @@ fn Net.route(n: Net, mut q: Quest) needs { std.sys.Clock } fails { Error } {
 /// Gets the answer from memory or from the server.
 priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest, plain: Option<Relation> = .None) -> Reply from {} needs { Outside } fails { Error } {
     if q.given is .Some(s) { return s.clone().reply() }
+    h.circle = q.circle()
     if q.seen_as is .Cors && (q.asks || !is_simple_method(q.method) || !q.special_headers().is_empty()) { n.get_consent(mut h, q)? }
     let now = wall_seconds()
     let reach = q.cookie_reach()
@@ -275,6 +277,8 @@ priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest, plain: Option<Relation> = .No
     let said = if knows && !is_named { n.login_for(q, .None, "") } else { "" }
     if !said.is_empty() { sent.push(("Authorization", said.clone())) }
     let plain = if word is .Change { .. } { Option<Relation>.None } else { plain }
+    // Whoever knows the way there can take long to say it, and that isn't the server's doing.
+    n.ask_script(mut h, q.to)?
     if plain.is_some() { h.trying_until = std.sys.Clock.now() + 3 * SECOND }
     let (conn, a) = n.exchange(mut h, q, from.space, sent, knows && !is_named) catch {
         Error.Aborted => fail .Aborted
@@ -285,7 +289,7 @@ priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest, plain: Option<Relation> = .No
             let before = plain ?? fail .Failed(why)
             // Only before any answer. Ask anew: no secure cookies, login or cache entry goes along.
             h.check(n)?
-            n.allow_http(q.to.host ?? "")
+            n.allow_http(q.to.host ?? "", q.who.user)
             q.to.scheme = "http"
             q.relation = before
             n.route(mut q)?
@@ -311,7 +315,7 @@ priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest, plain: Option<Relation> = .No
     let auth_tries: u32 = 0
     while knows && a.status == 401 && header(a.headers, "www-authenticate") is .Some(asked) && auth_tries < 2 {
         auth_tries += 1
-        if move std.mem.replace(mut named, .None) is .Some((name, password)) { n.set_login(q.to.origin(), name, password) } else if is_named { break }
+        if move std.mem.replace(mut named, .None) is .Some((name, password)) { n.set_login(q.to.origin(), name, password, q.who.user) } else if is_named { break }
         let given = if is_named { Result<Word, Error>.Ok(.Go) } else { try n.show(mut h, q, HOLD_LOGIN, .Login(Told.of(q, a, protocol_of(conn)))) }
         if given is .Ok(w) && w is .Answer { .. } {
             n.hang_up(move conn)
@@ -341,9 +345,9 @@ priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest, plain: Option<Relation> = .No
         conn = move again
         a = b
     }
-    if is_named && a.status == 401 { n.forget_logins(q.to.origin()) }
+    if is_named && a.status == 401 { n.forget_logins(q.to.origin(), q.who.user) }
     // It may be the name that we carry for the others: once more, by our own.
-    if a.status == 403 && q.mode is .Navigate && q.method == "GET" && q.who.agent.is_empty() && n.agent_of(q) == n.agent && n.name_ourselves(q.to.origin(), true) {
+    if a.status == 403 && q.mode is .Navigate && q.method == "GET" && q.who.agent.is_empty() && n.agent_of(q) == n.agent && n.name_ourselves(q.to.origin(), true, q.who.user) {
         let same = q.clone()
         let again = try n.ask(mut h, mut same)
         if move again is .Ok(r) {
@@ -353,10 +357,10 @@ priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest, plain: Option<Relation> = .No
             }
             n.put_away(move r)
         }
-        let _ = n.name_ourselves(q.to.origin(), false)
+        let _ = n.name_ourselves(q.to.origin(), false, q.who.user)
     }
     // Who lets us in by that name doesn't mind it. What is refused later has another reason, such as a check that a person can pass.
-    if a.status < 300 && q.mode is .Navigate && n.agent_of(q) == n.agent { let _ = n.name_ourselves(q.to.origin(), false) }
+    if a.status < 300 && q.mode is .Navigate && n.agent_of(q) == n.agent { let _ = n.name_ourselves(q.to.origin(), false, q.who.user) }
     n.take_cookies(q, a, now)
     // From now on it gets what it can't do without.
     if n.take_hints(q, a, now) && q.method == "GET" {
@@ -380,7 +384,7 @@ priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest, plain: Option<Relation> = .No
         }
     }
     let protocol = protocol_of(conn)
-    let r = Reply { decoder: Decoder.new(header(a.headers, "content-encoding") ?? ""), answer: move a, conn: move conn, body, space, protocol }
+    let r = Reply { decoder: Decoder.new(header(a.headers, "content-encoding") ?? "", q.mode is .Navigate), answer: move a, conn: move conn, body, space, protocol }
     if r.answer.status == 304 && move known is .Some(fresh) {
         fresh.renew(r.answer, now, q.mode is .Navigate)
         n.put_away(move r)
@@ -439,10 +443,27 @@ priv fn Net.get_consent(n: Net, mut h: Hand, q: Quest) needs { Outside } fails {
 /// A page or a resumed download can wait for a route. A player may give up on its own clock instead.
 fn Quest.may_redial(q: Quest) -> bool { q.purpose is .Document && q.method == "GET" && q.body.is_empty() }
 
+/// So often a request goes out once more at the most.
+const MOST_TRIES: u32 = 3
+
+/// Whether it goes out once more when its connection ended before anything of an answer, after so many `tries`. A server that closes a new one at the first request
+/// would do so again. Where nobody said a word, not even that, a router or the line was at fault: a GET has one more try then.
+fn Quest.goes_again(q: Quest, why: Error, was_used: bool, tries: u32) -> bool {
+    q.may_repeat() && tries < MOST_TRIES && why is .Failed(text) && (was_used || tries == 0 && q.method == "GET" && fell_silent(text))
+}
+
+/// By our own ping, or by the system, which waits for acknowledgements: `Conn.bound`.
+priv fn fell_silent(why: str) -> bool { why == LOST || why.ends_with(lower_first(std.sys.IoKind.TimedOut.message())) }
+
+/// Milliseconds without an acknowledgement. What doesn't go out again takes its time on a new connection. Over HTTP/2: `Traffic.watch_acks`.
+fn Quest.unheard(q: Quest, goes_again: bool, was_used: bool) -> i32 {
+    if !q.body.is_empty() { 0 } else if goes_again { REPEAT_TIME } else if was_used { OLD_CONN_TIME } else { 0 }
+}
+
 /// Sends a request and reads the start of the answer. `knows`: whether the server may know who this is, also by the connection.
 priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, str)], knows: bool = false) -> (Conn, Answer) from {}
     needs { Outside } fails { Error } {
-    n.ask_script(q.to)
+    n.ask_script(mut h, q.to)?
     let repeatable = q.may_repeat()
     let fresh = false
     let tries: u32 = 0
@@ -450,14 +471,11 @@ priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, st
         h.steps = page.Steps { leads: h.steps.leads, led: h.steps.led }
         // Servers close idle connections after a few seconds. What must not arrive twice only goes
         // over one that was in use just now.
-        let age: u64 = if fresh { 0 } else if repeatable { 60 * SECOND } else { 2 * SECOND }
+        let age: u64 = if fresh { 0 } else if repeatable { 60 * SECOND } else { JUST_NOW }
         let c = match move n.best_conn(q, from, age, knows) {
             .Some(c) => c
-            .None => match move n.idle_conn(q.to, from, age) {
-                .Some(c) => {
-                    c.bound(if q.body.is_empty() { OLD_CONN_TIME } else { 0 })
-                    c
-                }
+            .None => match move n.idle_conn(q, from, age, h.key) {
+                .Some(c) => c
                 .None => {
                     h.spare_dial = !fresh && q.may_redial()
                     let c = n.request_line(mut h, q.to, from)?
@@ -466,12 +484,14 @@ priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, st
                 }
             }
         }
+        let has_more = q.goes_again(.Failed(LOST), c.used, tries)
+        c.bound(q.unheard(has_more, c.used))
         h.steps.sent = wall_ms()
         let lost: Option<Error> = .None
         let early: Option<Answer> = .None
         let sending: Result<(), Error> = try {
             if c.line is .Stream(s, trunk) {
-                n.send_on(h.key, s, trunk, q, sent)
+                n.send_on(h.key, s, trunk, q, sent, has_more)
             } else {
                 let head = n.head_of(h.tab, c.forward, q.method, q.to, sent)
                 c.send(n, mut h, head.view_of())?
@@ -500,18 +520,20 @@ priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, st
                     }
                 }
                 h.steps.came = wall_ms()
+                // An answer that has begun can't go out again.
+                c.bound(0)
                 return (c, a)
             }
             .Err(why) => {
                 // Silence doesn't tell us whether the server acted on a POST (RFC 9110, 9.2.2).
                 // Nor should an upload start over by itself on a new network, even a PUT.
-                let again = repeatable && c.used && c.rx.is_empty() && !(why is .Aborted) && (q.body.is_empty() || c.is_current(n))
+                let again = q.goes_again(why, c.used, tries) && c.rx.is_empty() && (q.body.is_empty() || c.is_current(n))
                 if c.line is .Stream(s, _) {
                     // It has gone out for sure, but for one that the server refused.
                     let refused = std.sync.Shared.with_mutex(s, { mut x => x.end is .Refused(_) })
-                    again = (again || refused) && tries < 3
-                    tries += 1
+                    again = again || refused && tries < MOST_TRIES
                 }
+                tries += 1
                 n.hang_up(move c)
                 if !again {
                     if sending is .Err(first) { fail first.clone() }
@@ -525,8 +547,8 @@ priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, st
 
 /// The connection on which this user is signed in already, if the server may know them, or else one for many requests.
 priv fn Net.best_conn(n: Net, q: Quest, from: Space, age: u64, knows: bool) -> Option<Conn> from {} needs { Outside } {
-    if knows && move n.idle_conn(q.to, from, age, signed_by(q.who.user)) is .Some(c) { return .Some(c) }
-    n.join_trunk(n.destination(q.to), from, false)
+    if knows && move n.idle_conn(q, from, age, 0, signed_by(q.who.user)) is .Some(c) { return .Some(c) }
+    n.join_trunk(n.destination(q.to, q.circle()), from, false)
 }
 
 /// Sends the body, listening for a refusal meanwhile (RFC 9112, 9.5).
@@ -585,13 +607,15 @@ fn Conn.answer(mut c: Conn, n: Net, mut h: Hand, size: u64 = 0) -> Answer needs 
     loop {
         if !is_stream && c.received(mut h, mut seen)? is .Some(a) { return a }
         let got = try c.receive(n, mut h, until)
-        // All of the answer may be here, up to its end.
-        if is_stream && c.take_answer() is .Some(a) { return a }
-        if is_stream && c.has_sent() > sent {
-            sent = c.has_sent()
-            until = std.sys.Clock.now() + SILENCE
-            if size != 0 { n.say_sent(mut h, sent, size)? }
-            if got is .Ok(.Late) { continue }
+        if is_stream {
+            let (answer, so_far) = c.take_answer()
+            if so_far > sent {
+                sent = so_far
+                until = std.sys.Clock.now() + SILENCE
+                if size != 0 { n.say_sent(mut h, sent, size)? }
+                if answer.is_none() && got is .Ok(.Late) { continue }
+            }
+            if move answer is .Some(a) { return a }
         }
         match got? {
             .Bytes | .Called => {}
@@ -622,7 +646,7 @@ fn Reply.next(mut r: Reply, n: Net, mut h: Hand) -> Vec<u8> needs { Outside } fa
         r.decoder.push([], mut out)?
         if !out.is_empty() { return out }
         if r.body.done {
-            if r.decoder.coding is .Brotli { n.wait_turn(mut h)? }
+            if r.decoder.coding is .Brotli && !r.decoder.in_steps { n.wait_turn(mut h)? }
             r.decoder.finish(mut out)?
             return out
         }
@@ -632,7 +656,7 @@ fn Reply.next(mut r: Reply, n: Net, mut h: Hand) -> Vec<u8> needs { Outside } fa
             r.taken += raw.len()
             r.peeked = false
             r.decoder.push(raw, mut out)?
-            if r.decoder.coding is .Brotli { n.gather(h.key, r.decoder.held.len())? }
+            if r.decoder.coding is .Brotli { n.gather(h.key, r.decoder.held.len() + r.decoder.brotli.past.len())? }
             if !out.is_empty() { return out }
             continue
         }
@@ -751,7 +775,8 @@ priv fn Net.deliver(n: Net, mut h: Hand, q: Quest, mut r: Reply, mut e: Entry) n
     }
     if q.mode is .Navigate {
         if q.frame is .Some(f) && !f.lets_show(q.to, a.headers) { fail .Failed("${q.to.origin()} doesn't let other websites show this page") }
-        let d = Document.of(q.to, if q.from is .Some(d) && !is_network(q.to) { d.space } else { r.space })
+        let space = if q.from is .Some(d) && !is_network(q.to) && q.to.scheme != "data" { d.space } else { r.space }
+        let d = Document.of(q.to, space)
         d.followed = q.from.is_some() && q.frame.is_none() && q.by_user && q.cache is .Default
         if q.frame is .Some(f) { d.place(f) }
         d.policy = policy_of(a)

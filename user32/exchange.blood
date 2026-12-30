@@ -40,7 +40,7 @@ fn copy(w: u64, text: str, html: str, png: [u8], secret: bool) needs { System } 
     if html != "" { give(format(HTML), html_for_all(html)) }
     if !png.is_empty() {
         give(format(PNG), png)
-        give(DIB, on_white(png))
+        if move picture_in(png) is .Some(x) { give(DIB, on_white(x)) }
     }
     if secret { give(format(SECRET), [0]) }
     let _ = user(c"CloseClipboard", [])
@@ -118,10 +118,11 @@ test "HTML for other programs says where it is" {
     for bad in ["", "StartFragment:5", "StartFragment:9\r\nEndFragment:2\r\n", "StartFragment:0\r\nEndFragment:99999999999999999999999\r\n"] { assert whole_html(std.bytes.of_str(bad)) == "" }
 }
 
+/// What a PNG shows. A page can say that anything is one, and the package reads more than that.
+fn picture_in(png: [u8]) -> Option<image.Image> { if png.starts_with(b"\x89PNG") { (try image.decode(png, image.Caps { max_pixels: image.MAX_RASTER_PIXELS })).ok() } else { .None } }
+
 /// A picture for programs and printers that don't know PNG. There, white is behind what one can see through, and the last row comes first.
-fn on_white(png: [u8]) -> Vec<u8> {
-    let read = try image.decode(png, image.Caps { max_pixels: image.MAX_RASTER_PIXELS })
-    let .Ok(x) = move read else { return [] }
+fn on_white(x: image.Image) -> Vec<u8> {
     let (out, one_plane_of_32_bits, wide) = (std.bytes.Bytes.new(), 1u32 | 32 << 16, x.w.to_u64() * 4)
     for n in [40u32, x.w, x.h, one_plane_of_32_bits, 0, 0, 0, 0, 0, 0] { out.push_u32_le(n) }
     for row in 0..x.h.to_u64() {
@@ -137,9 +138,9 @@ fn on_white(png: [u8]) -> Vec<u8> {
 }
 
 test "a picture for programs that know no PNG" {
-    let png = image.png_encode(image.Image { w: 1, h: 2, pixels: [255, 0, 0, 255, 0, 0, 0, 0] })?
-    let made = on_white(png)
-    assert made.len() == 48 && made[40..].to_vec() == [255, 255, 255, 255, 0, 0, 255, 255] && on_white([1, 2, 3]).is_empty()
+    let x = image.Image { w: 1, h: 2, pixels: [255, 0, 0, 255, 0, 0, 0, 0] }
+    let made = if move picture_in(image.png_encode(x)?) is .Some(y) { on_white(y) } else { [] }
+    assert made.len() == 48 && made[40..].to_vec() == [255, 255, 255, 255, 0, 0, 255, 255] && picture_in([1, 2, 3]).is_none() && picture_in(image.tiff_encode(x)?).is_none()
 }
 
 // --- Paste --------------------------------------------------------------------------------------
@@ -262,54 +263,58 @@ fn choose(w: u64, id: u32, many: bool, called: str, kinds: [str]) needs { System
     tell(.Chosen { id, paths: chosen(names_in(units)) })
 }
 
-/// Lets the user pick a destination file path in Windows' native Save dialog.
-fn save_file(w: u64, id: u32, name: str, start_dir: str) needs { System } {
-    if low(user(c"IsWindowEnabled", [w])) == 0 { return tell(.Chosen { id, paths: [] }) }
-    let _ = Kit.LoadLibraryExW(std.sys.utf8_to_utf16_nul("comdlg32.dll"), 0, ONLY_THE_SYSTEM)
-    // OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR
-    let (room, base_flags, nobody_remembers) = (1u64 << 20, 0x8_080Au32, 0x200_0000u32)
-    let into = Kit.calloc(room, 2)
-    if name != "" {
-        let initial = std.sys.utf8_to_utf16_nul(name)
-        let copy_len = std.num.min(initial.len(), room)
-        let _ = Kit.put_units(into, initial[..copy_len], copy_len * 2)
-    }
-    let flags = base_flags | if see<Pane>(own(w)).is_private { nobody_remembers } else { 0 }
-    let (downloads, owned) = (0u64, 0u64)
-    let folder = if start_dir != "" {
-        owned = lend_text(start_dir)
-        owned
-    } else {
-        let (known, out_dir) = (lend(guid("374de290-123f-4565-9164-39c4925e467b")), lend(0u64))
-        let _ = call("shell32.dll", c"SHGetKnownFolderPath", [known, 0, 0, out_dir])
-        downloads = back(out_dir)
-        Kit.free(known)
-        Kit.free(out_dir)
-        downloads
-    }
-    let about = lend(Choice { owner: w, into, room: room.to_u32(), folder, flags })
-    let did = low(call("comdlg32.dll", c"GetSaveFileNameW", [about]))
-    Kit.free(about)
-    if owned != 0 { Kit.free(owned) }
-    if downloads != 0 { let _ = call("ole32.dll", c"CoTaskMemFree", [downloads]) }
-    let units = Vec.filled<u16>(room, 0)
-    if did != 0 { let _ = Kit.fetch_units(mut units, into, room * 2) }
-    Kit.free(into)
-    let picked = names_in(units)
-    tell(.Chosen { id, paths: if picked.is_empty() { [] } else { [picked[0].clone()] } })
-}
-
 /// The same for a folder: `IFileOpenDialog`, whose words are in the language of the user.
 fn choose_folder(w: u64, id: u32) needs { System } {
     if low(user(c"IsWindowEnabled", [w])) == 0 { return tell(.Chosen { id, paths: [] }) }
-    let (dialog, folders_on_the_disk, nobody_remembers) = (classic_object("dc1c5a9c-e88a-4dde-a5a1-60f82a20aef7", "d57c7288-d4ad-4768-be02-9d969532d960"), 0x868u64, 0x200_0000u64)
-    let _ = method(dialog, 9, [folders_on_the_disk | if see<Pane>(own(w)).is_private { nobody_remembers } else { 0 }])
-    let (found, its_path) = (if method(dialog, 3, [w]) < 0 { 0 } else { given(dialog, 20, []) }, 0x8005_8000u64)
+    let (dialog, folders_on_the_disk) = (classic_object("dc1c5a9c-e88a-4dde-a5a1-60f82a20aef7", "d57c7288-d4ad-4768-be02-9d969532d960"), 0x868u64)
+    let path = path_from(w, dialog, folders_on_the_disk)
+    tell(.Chosen { id, paths: if path == "" { [] } else { [path] } })
+}
+
+/// Asks where a file shall go, beginning with this folder and this name: `IFileSaveDialog`, which asks itself before one that is there is replaced. No path is the answer of somebody who
+/// doesn't want it.
+fn choose_place(w: u64, id: u32, ask: u32, folder: str, name: str) needs { System } {
+    if low(user(c"IsWindowEnabled", [w])) == 0 { return tell(.SaveAt { id, ask, path: "" }) }
+    let (dialog, asks_first_and_where_one_may_write) = (classic_object("c0b4e2f3-ba21-4773-8dba-335ec946eb8b", "84bccd23-5fde-4cdb-aea4-af64b83d78ab"), 0x884Au64)
+    let (file, place, item, into) = (lend_text(name), lend_text(folder.replace("/", "\\")), lend(guid("43826d1e-e718-42ee-bc55-a1e261c37bfe")), lend(0u64))
+    let _ = method(dialog, 15, [file])
+    let _ = call("shell32.dll", c"SHCreateItemFromParsingName", [place, 0, item, into])
+    let start: u64 = back(into)
+    if start != 0 { let _ = method(dialog, 12, [start]) }
+    // Whoever types another name without the ending gets it all the same.
+    let dot = name.rfind(".") ?? name.len()
+    let words = [lend_text(kind_of(name[dot..])), lend_text("*${name[dot..]}"), lend_text("All files"), lend_text("*.*")]
+    let (kinds, has_ending, past_the_first, past_the_star_and_the_dot) = (lend([words[0], words[1], words[2], words[3]]), dot + 1 < name.len(), 16u64, 4u64)
+    let _ = method(dialog, 4, if has_ending { [2, kinds] } else { [1, kinds + past_the_first] })
+    if has_ending { let _ = method(dialog, 22, [words[1] + past_the_star_and_the_dot]) }
+    let path = path_from(w, dialog, asks_first_and_where_one_may_write)
+    let_go([start])
+    for at in [file, place, item, kinds] { Kit.free(at) }
+    for at in words { Kit.free(at) }
+    tell(.SaveAt { id, ask, path })
+}
+
+/// Shows such a window, which lets nobody click into ours until then, and answers with the path that somebody chose, or with nothing. The window is gone then.
+priv fn path_from(w: u64, dialog: u64, how: u64) -> str needs { System } {
+    let (nobody_remembers, its_path) = (0x200_0000u64, 0x8005_8000u64)
+    let _ = method(dialog, 9, [how | if see<Pane>(own(w)).is_private { nobody_remembers } else { 0 }])
+    let found = if method(dialog, 3, [w]) < 0 { 0 } else { given(dialog, 20, []) }
     let at = given(found, 5, [its_path])
-    let paths: Vec<str> = if at == 0 { [] } else { [text_at(at, kernel(c"lstrlenW", [at]) & 0xFFFF)] }
+    let path = if at == 0 { "" } else { text_at(at, kernel(c"lstrlenW", [at]) & 0xFFFF) }
     let _ = call("ole32.dll", c"CoTaskMemFree", [at])
     let_go([found, dialog])
-    tell(.Chosen { id, paths })
+    path
+}
+
+/// What Windows calls files with this ending, in the language of the user: `PDF Document` for `.pdf`.
+priv fn kind_of(ending: str) -> str needs { System } {
+    // `SHFILEINFOW`
+    let (size, its_name, as_usual, the_name_alone) = (696u64, 536u64, 0x80u64, 0x410u64)
+    let (asked, about) = (lend_text(ending), Kit.calloc(size, 1))
+    let _ = call("shell32.dll", c"SHGetFileInfoW", [asked, as_usual, about, size, the_name_alone])
+    let out = text_at(about + its_name, kernel(c"lstrlenW", [about + its_name]) & 0x7F)
+    for at in [asked, about] { Kit.free(at) }
+    if out == "" { "Files with $ending" } else { out }
 }
 
 /// What Windows knows of the endings of files: each with its kind, such as `.png` and `image/png`.
@@ -454,19 +459,26 @@ priv fn promised_in(all: [u8]) -> Vec<Promised> {
     if all.len() < 4 { return out }
     for i in 0..std.num.min(std.bytes.load_u32_le(all, 0).to_u64(), (all.len() - 4) / one) {
         let x = all[4 + i * one..4 + (i + 1) * one]
-        let (flags, name) = (std.bytes.load_u32_le(x, 0), plain(x[72..]).replace("/", "\\"))
+        let (flags, parts) = (std.bytes.load_u32_le(x, 0), [as_kept(part) for part in plain(x[72..]).replace("/", "\\").split("\\")])
         // Out of our folder leads none.
-        if name.contains(":") || name.split("\\").any({ part => part.trim() is "" | "." | ".." }) { continue }
+        if parts.any({ part => part.contains(":") || part.trim() == "" }) { continue }
         let size = std.bytes.load_u32_le(x, 64).to_u64() << 32 | std.bytes.load_u32_le(x, 68).to_u64()
-        out.push(Promised { number: i.to_i32(), name, is_folder: flags & has_kind != 0 && std.bytes.load_u32_le(x, 36) & a_folder != 0, size: if flags & has_size != 0 { .Some(size) } else { .None } })
+        out.push(Promised { number: i.to_i32(), name: std.text.join(parts, "\\"), is_folder: flags & has_kind != 0 && std.bytes.load_u32_le(x, 36) & a_folder != 0, size: if flags & has_size != 0 { .Some(size) } else { .None } })
     }
     out
 }
 
+/// What Windows makes of a name for a file: dots and spaces at its end go. Blood opens no file by a name that still has them.
+priv fn as_kept(name: str) -> str {
+    let end = name.len()
+    while end > 0 && (name.byte(end - 1) == '.' || name.byte(end - 1) == ' ') { end -= 1 }
+    name[..end].clone()
+}
+
 test "files that Outlook promises" {
-    let all = Vec.zeroed_u8(4 + 6 * 592)
-    all[0] = 7
-    let names = ["a.pdf", "Mail", "Mail/ö.msg", "..\\b", "C:\\c", ""]
+    let all = Vec.zeroed_u8(4 + 7 * 592)
+    all[0] = 8
+    let names = ["a.pdf", "Mail", "Mail/ö.msg", "..\\b", "C:\\c", "", "Mail ./.. to you. ."]
     for i in 0..names.len() {
         let at = 4 + i * 592
         let name = units(names[i])
@@ -475,7 +487,7 @@ test "files that Outlook promises" {
         if i == 1 { all[at] = 0x4; all[at + 36] = 0x10 }
     }
     let said = ["${x.number} ${x.name} ${x.is_folder} ${x.size ?? 0}" for x in promised_in(all)]
-    assert said == ["0 a.pdf false 4294967305", "1 Mail true 0", "2 Mail\\ö.msg false 0"] && promised_in([1, 0]).is_empty() && promised_in([9, 9, 9, 9]).is_empty()
+    assert said == ["0 a.pdf false 4294967305", "1 Mail true 0", "2 Mail\\ö.msg false 0", "6 Mail\\.. to you false 0"] && promised_in([1, 0]).is_empty() && promised_in([9, 9, 9, 9]).is_empty()
 }
 
 /// Our folder among the temporary ones. It goes with this process.
@@ -560,7 +572,8 @@ priv fn show_drag(w: u64, place: u64, can: u32, dropped: bool) -> u32 needs { Sy
     let (at, scale) = (inside_of(w, Point { x: low(place), y: low(place >> 32) }), scale_of(w))
     let (x, y) = (points(at.x, scale), points(at.y, scale))
     match move made {
-        .Ok(.Files { id, paths, text, .. }) => tell(.Files { id, x, y, paths, text, dropped })
+        // On its way over an edge of the window it is nowhere yet, or the page would hear of it before our own strip does.
+        .Ok(.Files { id, paths, text, .. }) => tell(if dropped || p.has(at) { .Files { id, x, y, paths, text, dropped } } else { .MouseLeft(id) })
         .Ok(.Carried { id, .. }) => {
             tell(.Carried { id, x, y, dropped })
             return MOVE.to_u32()
