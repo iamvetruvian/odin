@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: (sudo fallocate -l 20G /mnt/room || sudo fallocate -l 12G /mnt/room) && sudo chmod 600 /mnt/room && sudo mkswap -q /mnt/room && sudo swapon /mnt/room
+      - run: (sudo fallocate -l 20G /mnt/room || sudo fallocate -l 12G /mnt/room) && sudo chmod 600 /mnt/room && sudo mkswap -q /mnt/room && sudo swapon /mnt/room && sudo sysctl -w vm.swappiness=10
       - uses: actions/cache@v4
         with:
           path: ~/.cache/blood
@@ -60,23 +60,25 @@ jobs:
             cmd: blood test net fido --timeout 90
           - name: processes-system-sound
             cmd: blood test processes system sound --timeout 90
-          - name: browser-profile-adblock-agent-driver
-            cmd: blood test browser profile adblock agent driver --timeout 90
+          - name: browser
+            cmd: blood test browser --timeout 90
+          - name: profile-adblock-agent-driver
+            cmd: blood test profile adblock agent driver --timeout 90
           - name: engine-other
             cmd: blood test $(git grep -l '^test "' -- engine | grep -vE '^engine/(page|web|layout|css|font|js)/') --timeout 90
           - name: root-and-ui
             cmd: blood test $(git grep -l '^test "' -- '*.blood' | grep -vE '^(engine|net|fido|processes|system|sound|browser|profile|adblock|agent|driver)/') --timeout 90
     name: test (${{ matrix.chunk.name }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 40
     env:
-      BLOOD_JOBS: 2
+      BLOOD_JOBS: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # The compiler and full page.Page tests can take more than the 16 GB of these machines at one moment.
-      - run: (sudo fallocate -l 20G /mnt/room || sudo fallocate -l 12G /mnt/room) && sudo chmod 600 /mnt/room && sudo mkswap -q /mnt/room && sudo swapon /mnt/room
+      - run: (sudo fallocate -l 20G /mnt/room || sudo fallocate -l 12G /mnt/room) && sudo chmod 600 /mnt/room && sudo mkswap -q /mnt/room && sudo swapon /mnt/room && sudo sysctl -w vm.swappiness=10
       - uses: actions/cache@v4
         with:
           path: ~/.cache/blood
@@ -96,7 +98,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: (sudo fallocate -l 20G /mnt/room || sudo fallocate -l 12G /mnt/room) && sudo chmod 600 /mnt/room && sudo mkswap -q /mnt/room && sudo swapon /mnt/room
+      - run: (sudo fallocate -l 20G /mnt/room || sudo fallocate -l 12G /mnt/room) && sudo chmod 600 /mnt/room && sudo mkswap -q /mnt/room && sudo swapon /mnt/room && sudo sysctl -w vm.swappiness=10
       - uses: actions/cache@v4
         with:
           path: ~/.cache/blood
