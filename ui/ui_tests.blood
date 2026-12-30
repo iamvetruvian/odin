@@ -952,7 +952,8 @@ test "a page gives another one all forms that it has, and before the drop only w
 test "what is held over a tab behind brings that one to the front after a moment, and not when it only goes past" {
     let tabs = [odin.Tab { id, page: 1, live: 1, url: "https://$id.example/", title: "T$id", session: Map.new(), told: Set.new() } for id in 1..=2u32]
     let state = "{\"name\":\"state\",\"data\":${describe(0, tabs, [], 1, false, false, false, [])}}"
-    let (behind, front, below): (Option<(u32, u32)>, Option<(u32, u32)>, Option<(u32, u32)>) = (.Some((300, 20)), .Some((100, 20)), .Some((60, 119)))
+    // Odin keeps #space-row visible in side mode, so tab 2 sits on row 2 (y = 146..178).
+    let (behind, front, below): (Option<(u32, u32)>, Option<(u32, u32)>, Option<(u32, u32)>) = (.Some((300, 20)), .Some((100, 20)), .Some((60, 149)))
     let cases: Vec<(bool, Vec<Option<(u32, u32)>>, bool)> = [(false, [behind], true), (false, [behind, .None], false), (false, [behind, front], false), (false, [front], false), (true, [below], true), (true, [below, .None], false)]
     // From one word of the browser to the next a second goes by here.
     let slow = INTERFACE.replace("run('select', { tab: id }), 600)", "run('select', { tab: id }), 1600)")
@@ -1469,7 +1470,8 @@ test "of more tabs than there is room for, the open one stands beside the window
     let at = ["{\"name\":\"state\",\"data\":${describe(0, tabs, [], shows, false, false, false, [])}}" for shows in [40u32, 1]]
     let frame = ["{\"name\":\"frame\",\"data\":{$is,\"large\":false}}" for is in ["\"buttons\":\":minimize,maximize,close\"", "\"buttons\":\"\",\"room\":70"]]
     // Three buttons at the right, which may also come when the tabs are there, and those of a Mac at the left.
-    let cases: Vec<(Vec<str>, f32, u32)> = [([frame[0].clone(), at[0].clone()], 740.0, 40), ([at[0].clone(), frame[0].clone()], 740.0, 40), ([frame[1].clone(), at[0].clone(), at[1].clone()], 96.0, 1)]
+    // In Odin's strip #new sits beside #tabs (at 730..758 with 3 right buttons), so tab 40 ends at 728.
+    let cases: Vec<(Vec<str>, f32, u32)> = [([frame[0].clone(), at[0].clone()], 710.0, 40), ([at[0].clone(), frame[0].clone()], 710.0, 40), ([frame[1].clone(), at[0].clone(), at[1].clone()], 96.0, 1)]
     for (told, x, id) in cases {
         let (asked, wrong, _) = interface_told(told, [], [], 1000.0, "", 0, .Some((x, 20.0)))
         let clicked = [a.clone() for a in asked if a.contains("\"select\"")]

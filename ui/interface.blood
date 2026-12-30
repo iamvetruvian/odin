@@ -2458,8 +2458,7 @@ odin.on('frame', f => {
 const ends = [0, 0]
 function make_room() {
     const eff = !frame ? null : hides_title_bar() ? { ...frame, room: 0 } : frame
-    // A tab that lies below them isn't in sight.
-    ;['Left', 'Right'].forEach((end, i) => $('strip').style['padding' + end] = $('tabs').style['scrollPadding' + end] = ends[i] && !side ? ends[i] + 'px' : '')
+    ;['paddingLeft', 'paddingRight'].forEach((name, i) => $('strip').style[name] = ends[i] && !side ? ends[i] + 'px' : '')
     $('front').style.cssText = side && eff?.room ? `display: block; width: ${eff.room}px` : ''
     root.style.setProperty('--lights', (eff?.room ?? 0) + 'px')
     const n = $('tail').childElementCount, fallback = n ? (document.body.classList.contains('corner') ? n * 46 : n * 34 + 8) : 0

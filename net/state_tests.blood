@@ -417,7 +417,7 @@ test "what is kept looks the same on the disk, whichever Blood built the browser
         let folder = "${std.sys.temp_dir()}/odin-kept-${std.sync.next_unique_id()}-${std.sys.Clock.now()}"
         std.sys.Fs.make_dir_all(folder) ?? ()
         let lines = std.bytes.Bytes.new()
-        lines.push_str("What Odin keeps, version 2        ")
+        lines.push_str(VERSION)
         // The sum is the one that the standard has for these three letters.
         push_line(mut lines, 1, Place { origin: 2, box: 1, size: 3, at: 0, sum: 0x44BC2CF5AD770999 })
         std.sys.Fs.write("$folder/list", lines.into_vec()) ?? ()
