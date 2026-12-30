@@ -34,7 +34,7 @@ test "the star saves a page, and a second press keeps its name and folder" {
             assert b.edit_star(address, "Wrong", (PINNED, "Pinned/Gone")) == ""
             assert b.edit_star(address, "Trip", (PINNED, PINNED)) == "Bookmark renamed."
             assert b.set_star(address, "", false, PINNED) && !b.set_star(address, "", false, PINNED)
-            assert b.profile.stars.is_empty()
+            assert !b.profile.is_starred(address) && b.profile.stars == [""]
         }
     } }
 }
