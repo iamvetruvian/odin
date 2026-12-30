@@ -1,0 +1,11 @@
+{
+  "display_name": "Odin",
+  "cli_name": "odin",
+  "env_prefix": "ODIN",
+  "repo_owner": "iamvetruvian",
+  "repo_name": "odin",
+  "homepage_url": "https://github.com/iamvetruvian/odin",
+  "bundle_id": "io.github.iamvetruvian.odin",
+  "accent_hex": "#d99b26",
+  "upstream_repo": "G-man3207/Hemoglobin"
+}

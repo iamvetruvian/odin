@@ -1,0 +1,20 @@
+/// Microbenchmark for streaming HTML5 document parsing (`caps: []`, no `page.Page`).
+namespace htm
+
+priv const BENCH_HTML: str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Bench</title></head><body><main><h1>Article</h1><div class="grid"><article><h2>Card 1</h2><p>Hello &amp; welcome to <b>Odin</b> parsing.</p><ul><li>One</li><li>Two</li><li>Three</li></ul></article><article><h2>Card 2</h2><table><tr><th>K</th><th>V</th></tr><tr><td>a</td><td>1</td></tr><tr><td>b</td><td>2</td></tr></table></article><article><h2>Card 3</h2><p>Text with entities: &lt;tag&gt; &quot;quoted&quot; &#39;ok&#39; &#x41;.</p></article></div></main></body></html>"#
+
+pub fn bench_html_parse_doc(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 0
+    while b.step() {
+        let d = dom.Dom.new()
+        let p = Parser.new()
+        for _ in 0..8u64 {
+            p.feed(BENCH_HTML)
+            while p.run(mut d, false) is .Script(_) {}
+        }
+        p.end()
+        while p.run(mut d, false) is .Script(_) {}
+        n += d.nodes.len()
+    }
+    n
+}

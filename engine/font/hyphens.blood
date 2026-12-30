@@ -1,0 +1,124 @@
+/// Where words can be divided at the end of a line, by the patterns that Frank Liang invented for TeX: each says how good the places
+/// around a few letters are. The highest number for a place counts, and a word may be divided there if that one is odd.
+namespace font
+
+/// Longer ones are no words.
+priv const LONGEST_WORD: u64 = 200
+
+/// Whether words of a language can be divided.
+pub fn has_hyphens(language: u32) -> bool { language == ENGLISH || language == GERMAN || language == SWEDISH }
+
+/// The places in a word, in bytes, where a line may end with a hyphen. None in languages that have no patterns. `limits`: how many
+/// letters the word has to have, and how many of them before and after such a place, if the page says so.
+pub fn hyphens(word: str, language: u32, limits: [Option<i32>; 3]) -> Vec<u32> {
+    let patterns: [str] = if language == ENGLISH { ENGLISH_PATTERNS } else if language == GERMAN { GERMAN_PATTERNS } else if language == SWEDISH { SWEDISH_PATTERNS } else { return [] }
+    let out: Vec<u32> = []
+    // The letters as the patterns have them, with a dot on both sides, and where each begins.
+    let (text, places): (Vec<u8>, Vec<u32>) = (['.'], [])
+    let at: u64 = 0
+    while at < std.num.min(word.len(), LONGEST_WORD) {
+        let x = word.decode_char(at)
+        let small = std.text.lower_char(x.c)
+        // Names keep their shape in English, where they are what begins with a capital letter.
+        if language == ENGLISH && small != x.c { return out }
+        text.push(pattern_letter(small))
+        places.push(at.to_u32())
+        at += x.len
+    }
+    let count = places.len()
+    let least = limits[0] ?? 5
+    if at < word.len() || count.to_i64() < least.to_i64() { return out }
+    text.push('.')
+    // For each letter how good the place before it is.
+    let levels = Vec.filled<u8>(text.len() + 1, 0)
+    for i in 0..text.len() - 1 { levels_from(patterns, text, i, mut levels) }
+    let before = std.num.max(limits[1] ?? 2, 1).to_u64()
+    let after = std.num.max(limits[2] ?? 3, 1).to_u64()
+    for k in before..(count + 1).saturating_sub(after) { if levels[k + 1] & 1 == 1 { out.push(places[k]) } }
+    out
+}
+
+/// How `tools/hyphens.py` writes a letter, or 0 for one that no pattern has.
+priv fn pattern_letter(c: u32) -> u8 {
+    match c {
+        'ä' => ']'
+        'ö' => '^'
+        'ü' => '_'
+        'ß' => '`'
+        'å' => '{'
+        'é' => '|'
+        _ => if c >= 'a' && c <= 'z' { c.to_u8() } else { 0 }
+    }
+}
+
+/// Takes in what all patterns that begin at letter `i` say.
+priv fn levels_from(patterns: [str], text: Vec<u8>, i: u64, mut levels: Vec<u8>) {
+    let (a, b) = (text[i], text[i + 1])
+    let n = patterns.partition_point({ x => x.byte(0) < a || x.byte(0) == a && x.byte(1) < b })
+    if n == patterns.len || patterns[n].byte(0) != a || patterns[n].byte(1) != b { return }
+    let line: [u8] = patterns[n]
+    // After the first two letters: how many the last pattern has, and how many of them the text has, too.
+    let (last, same, at) = (0u64, 0u64, 2u64)
+    while at < line.len {
+        let size = last.saturating_sub(1)
+        if line[at] < '.' {
+            size = (line[at] - '!').to_u64()
+            at += 1
+        }
+        // All others differ from the text even earlier.
+        if size < same { return }
+        let fits = size == same
+        while line[at] == '.' || line[at] >= ']' {
+            fits = fits && i + 2 + size < text.len() && text[i + 2 + size] == line[at]
+            size += 1
+            if fits { same = size }
+            at += 1
+        }
+        last = size
+        let code = (line[at] - '/').to_u64()
+        at += 1
+        if code >= 32 {
+            code = 32 + (code - 32) * 94 + (line[at] - '!').to_u64()
+            at += 1
+        }
+        if !fits { continue }
+        let (all, k) = (HYPHEN_LEVELS[code], i)
+        while all != 0 {
+            levels[k] = std.num.max(levels[k], (all & 15).to_u8())
+            all >>= 4
+            k += 1
+        }
+    }
+}
+
+/// A word with a stroke at each place.
+priv fn divided(word: str, language: u32, limits: [Option<i32>; 3] = [.None, .None, .None]) -> str {
+    let (out, from) = ("", 0u64)
+    for at in hyphens(word, language, limits) {
+        out.push("${word[from..at.to_u64()]}/")
+        from = at.to_u64()
+    }
+    "$out${word[from..]}"
+}
+
+test "words of English, German and Swedish are divided" {
+    for word in ["ex/am/ple", "im/ple/men/ta/tion", "reg/u/la/tion", "of/fice", "every", "as/so/ciate", "present", "phil/an/thropic", "the"] {
+        assert divided(word.replace("/", ""), ENGLISH) == word
+    }
+    for word in ["Do/nau/dampf/schiff/fahrt", "Bun/des/ver/fas/sungs/ge/richt", "Straße", "Über/le/gung", "lang/jäh/rig", "abends", "Auto", "Zu/cker/guss", "GRÖS/SER", "Fuß/bälle"] {
+        assert divided(word.replace("/", ""), GERMAN) == word
+    }
+    for word in ["nä/rings/liv", "mel/lan/ös/tern", "kund/ser/vice", "To/le/ri/ane", "åt/tio/tre", "idéer", "För/säk/rings/kas/san"] {
+        assert divided(word.replace("/", ""), SWEDISH) == word
+    }
+    // A name, no letters, no language, and too many of them.
+    assert divided("Implementation", ENGLISH) == "Implementation" && divided("naïveté", ENGLISH) == "naïveté" && hyphens("", ENGLISH, [.None, .None, .None]).is_empty()
+    assert divided("implementation", JAPANESE) == "implementation" && hyphens("implementation".repeat(15), ENGLISH, [.None, .None, .None]).is_empty()
+}
+
+test "a page says how short words and their parts may be" {
+    assert divided("example", ENGLISH, [.Some(8), .None, .None]) == "example" && divided("example", ENGLISH, [.None, .Some(3), .Some(2)]) == "exam/ple"
+    assert divided("example", ENGLISH, [.None, .Some(2), .Some(4)]) == "ex/ample" && divided("example", ENGLISH, [.None, .Some(3), .Some(4)]) == "example"
+    assert divided("really", ENGLISH) == "re/ally" && divided("really", ENGLISH, [.None, .Some(2), .Some(2)]) == "re/al/ly"
+    assert divided("example", ENGLISH, [.Some(-1), .Some(0), .Some(90)]) == "example" && divided("example", ENGLISH, [.Some(1), .Some(90), .Some(0)]) == "example"
+}

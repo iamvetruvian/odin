@@ -1,0 +1,280 @@
+/// Unit and property-fuzz tests for WebDriver Classic routes, BiDi message/shape validation,
+/// RFC 6455 WebSocket transport, capability parsing, and virtual WebAuthn authenticators.
+namespace odin.driver
+
+// --- WebDriver Classic route table & error framing ----------------------------------------------
+
+test "Classic routes cover CRUD, frames, shadow roots, actions, print and WebAuthn" {
+    assert (try route("GET", ["status"])).ok() == .Some(.Status)
+    assert (try route("POST", ["session"])).ok() == .Some(.NewSession)
+    assert (try route("DELETE", ["session", "abc"])).ok() == .Some(.DeleteSession)
+    assert (try route("POST", ["session", "abc", "url"])).ok() == .Some(.NavigateTo)
+    assert (try route("GET", ["session", "abc", "element", "e1", "shadow"])).ok() == .Some(.ShadowRoot)
+    assert (try route("POST", ["session", "abc", "shadow", "s1", "element"])).ok() == .Some(.Find)
+    assert (try route("GET", ["session", "abc", "element", "e1", "css", "color"])).ok() == .Some(.Css)
+    assert (try route("GET", ["session", "abc", "element", "e1", "computedrole"])).ok() == .Some(.Role)
+    assert (try route("GET", ["session", "abc", "element", "e1", "computedlabel"])).ok() == .Some(.Label)
+    assert (try route("POST", ["session", "abc", "actions"])).ok() == .Some(.Act)
+    assert (try route("DELETE", ["session", "abc", "actions"])).ok() == .Some(.Release)
+    assert (try route("POST", ["session", "abc", "print"])).ok() == .Some(.Print)
+    assert (try route("POST", ["session", "abc", "webauthn", "authenticator"])).ok() == .Some(.AddAuthenticator)
+    assert (try route("POST", ["session", "abc", "webauthn", "authenticator", "a1", "credentials", "c1", "props"])).ok() == .Some(.SetPasskey)
+    assert (try route("POST", ["session", "abc", "webauthn", "authenticator", "a1", "uv"])).ok() == .Some(.SetVerified)
+
+    // Wrong HTTP method -> unknown method; unknown path / empty segment -> unknown command.
+    let bad_method = try route("GET", ["session"])
+    assert bad_method is .Err(e) && e.code == "unknown method" && status_of(e.code) == 405
+    let bad_path = try route("GET", ["session", "abc", "nope"])
+    assert bad_path is .Err(e) && e.code == "unknown command" && status_of(e.code) == 404
+    let empty_seg = try route("GET", ["session", "", "title"])
+    assert empty_seg is .Err(e) && e.code == "unknown command"
+}
+
+test "status_of and error_body map WebDriver error codes accurately" {
+    assert status_of("invalid argument") == 400
+    assert status_of("invalid session id") == 404
+    assert status_of("no such element") == 404
+    assert status_of("unknown command") == 404
+    assert status_of("unknown method") == 405
+    assert status_of("unknown error") == 500
+    let body = error_body("invalid argument", "bad \"x\"", "{\"a\":1}")
+    let parsed = std.json.Value.parse(body)?
+    let v = parsed.get_view("value") ?? std.json.Value.Null
+    assert v.get_view("error").is_some()
+    assert (v.get_view("error") ?? std.json.Value.Null).as_str() == .Some("invalid argument")
+    assert (v.get_view("message") ?? std.json.Value.Null).as_str() == .Some("bad \"x\"")
+    assert (v.get_view("data") ?? std.json.Value.Null).is_object()
+}
+
+// --- BiDi message parsing & fuzzing -------------------------------------------------------------
+
+test "read_message validates BiDi envelopes across all modules" {
+    let ok_cases: [(str, str)] = [
+        ("{\"id\":0,\"method\":\"session.status\",\"params\":{}}", "session.status"),
+        ("{\"id\":1,\"method\":\"session.new\",\"params\":{\"capabilities\":{}}}", "session.new"),
+        ("{\"id\":2,\"method\":\"browsingContext.getTree\",\"params\":{}}", "browsingContext.getTree"),
+        ("{\"id\":3,\"method\":\"browsingContext.navigate\",\"params\":{\"context\":\"w1\",\"url\":\"https://example.com\",\"wait\":\"complete\"}}", "browsingContext.navigate"),
+        ("{\"id\":4,\"method\":\"script.evaluate\",\"params\":{\"expression\":\"1+1\",\"target\":{\"context\":\"w1\"},\"awaitPromise\":false}}", "script.evaluate"),
+        ("{\"id\":5,\"method\":\"input.releaseActions\",\"params\":{\"context\":\"w1\"}}", "input.releaseActions"),
+        ("{\"id\":6,\"method\":\"network.addIntercept\",\"params\":{\"phases\":[\"beforeRequestSent\"]}}", "network.addIntercept"),
+        ("{\"id\":7,\"method\":\"storage.getCookies\",\"params\":{}}", "storage.getCookies"),
+        ("{\"id\":8,\"method\":\"emulation.setTimezoneOverride\",\"params\":{\"timezone\":\"UTC\"}}", "emulation.setTimezoneOverride"),
+        ("{\"id\":9,\"method\":\"permissions.setPermission\",\"params\":{\"descriptor\":{\"name\":\"geolocation\"},\"state\":\"denied\",\"origin\":\"https://example.com\"}}", "permissions.setPermission"),
+        ("{\"id\":10,\"method\":\"browser.createUserContext\",\"params\":{}}", "browser.createUserContext"),
+    ]
+    for (raw, want) in ok_cases {
+        let m = read_message(raw)?
+        assert m.name == want
+    }
+
+    // Invalid JSON, bad id, missing method, unknown command, invalid params.
+    let bad_cases: [(str, str)] = [
+        ("{not json", "invalid argument"),
+        ("{\"id\":-1,\"method\":\"session.status\",\"params\":{}}", "invalid argument"),
+        ("{\"id\":1.5,\"method\":\"session.status\",\"params\":{}}", "invalid argument"),
+        ("{\"id\":1,\"method\":\"\",\"params\":{}}", "invalid argument"),
+        ("{\"id\":1,\"method\":\"noDot\",\"params\":{}}", "unknown command"),
+        ("{\"id\":1,\"method\":\"fake.command\",\"params\":{}}", "unknown command"),
+        ("{\"id\":1,\"method\":\"browsingContext.navigate\",\"params\":{\"context\":\"w1\"}}", "invalid argument"),
+        ("{\"id\":1,\"method\":\"session.subscribe\",\"params\":{\"events\":[]}}", "invalid argument"),
+    ]
+    for (raw, want_code) in bad_cases {
+        let res = try read_message(raw)
+        assert res is .Err(e) && e.code == want_code
+    }
+}
+
+priv fn rng_next(mut s: u64) -> u64 {
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    s
+}
+
+test "whatever JSON arrives over BiDi, nothing traps" (seed: u64) {
+    let s = seed | 1u64
+    let seeds: [str; 4] = [
+        "{\"id\":1,\"method\":\"browsingContext.navigate\",\"params\":{\"context\":\"w1\",\"url\":\"https://a.example\",\"wait\":\"none\"}}",
+        "{\"id\":2,\"method\":\"script.callFunction\",\"params\":{\"functionDeclaration\":\"f\",\"awaitPromise\":true,\"target\":{\"context\":\"w1\"},\"arguments\":[]}}",
+        "{\"id\":3,\"method\":\"network.addIntercept\",\"params\":{\"phases\":[\"responseStarted\"],\"urlPatterns\":[{\"type\":\"pattern\",\"hostname\":\"a.example\"}]}}",
+        "{\"id\":4,\"method\":\"input.performActions\",\"params\":{\"context\":\"w1\",\"actions\":[{\"type\":\"key\",\"id\":\"k\",\"actions\":[{\"type\":\"keyDown\",\"value\":\"a\"}]}]}}",
+    ]
+    let alphabet = "{}\"[]:,0123456789-truefalsn.abcdefghij\\u0000\n"
+    for round in 0..100u64 {
+        let base = std.bytes.of_str(seeds[rng_next(mut s) % seeds.len()])
+        let flips = 1 + (rng_next(mut s) % 6)
+        for _ in 0..flips {
+            if base.is_empty() { break }
+            let at = rng_next(mut s) % base.len()
+            let ch = alphabet.byte(rng_next(mut s) % alphabet.len())
+            base[at] = ch
+        }
+        let text = std.text.from_utf8_lossy(base)
+        match try read_message(text) {
+            .Ok(m) => assert m.name != "" && m.id != "null"
+            .Err(e) => assert e.code != ""
+        }
+        let _ = round
+    }
+}
+
+// --- RFC 6455 WebSocket BiDi framing & handshake ------------------------------------------------
+
+priv fn masked_ws_frame(fin: bool, opcode: u8, payload: [u8], mask: [u8; 4]) -> std.bytes.Bytes {
+    http.ws_encode_frame(fin, opcode, payload, .Some(mask))
+}
+
+priv fn make_front() -> Front needs { std.sys.Poll } {
+    let poll = std.sys.Poll.open() ?? std.sys.test_poller()
+    Front { program: "/usr/bin/true", port: 4444, poll: move poll, listener: -1, launched: .None }
+}
+
+test "WebSocket open_socket enforces RFC 6455 handshake and session existence" {
+    provide { std.sys.Host } {
+        let f = make_front()
+        f.callers.push(Caller { fd: -1, outbox: std.buf.new<u8>() })
+        let key = "dGhlIHNhbXBsZSBub25jZQ=="
+        let req = Request { method: "GET", path: ["session"], body: .None, host: "127.0.0.1:4444", is_from_page: false, key: key.clone() }
+        f.open_socket(0, req)
+        let head = std.text.from_utf8_lossy(f.callers[0].outbox.view_of())
+        assert head.contains("101 Switching Protocols")
+        assert head.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+        assert f.callers[0].socket == 1 && !f.callers[0].leaves
+
+        // Bad key -> 400.
+        f.callers.push(Caller { fd: -1, outbox: std.buf.new<u8>() })
+        f.open_socket(1, Request { method: "GET", path: ["session"], body: .None, host: "127.0.0.1:4444", is_from_page: false, key: "bad" })
+        assert std.text.from_utf8_lossy(f.callers[1].outbox.view_of()).contains("400 Bad Request")
+        assert f.callers[1].leaves
+
+        // Unknown session -> 404.
+        f.callers.push(Caller { fd: -1, outbox: std.buf.new<u8>() })
+        f.open_socket(2, Request { method: "GET", path: ["session", "missing"], body: .None, host: "127.0.0.1:4444", is_from_page: false, key })
+        assert std.text.from_utf8_lossy(f.callers[2].outbox.view_of()).contains("404 Not Found")
+        assert f.callers[2].leaves
+    }
+}
+
+test "WebSocket hear_socket handles masking, ping/pong, fragmentation and BiDi status" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.sys.FsSys, odin.Sockets, odin.Paper, odin.Jail, std.Unsafe } {
+        let f = make_front()
+        f.callers.push(Caller { fd: -1, outbox: std.buf.new<u8>(), socket: 1 })
+        let mask: [u8; 4] = [0x37, 0xFA, 0x21, 0x3D]
+
+        // Fragmented masked text frame for session.status.
+        let part1 = std.bytes.of_str("{\"id\":7,\"method\":\"session.status\",")
+        let part2 = std.bytes.of_str("\"params\":{}}")
+        let m1 = masked_ws_frame(false, http.WS_OPCODE_TEXT, part1, mask)
+        let m2 = masked_ws_frame(true, 0, part2, mask)
+        let mp = masked_ws_frame(true, http.WS_OPCODE_PING, std.bytes.of_str("hi"), mask)
+        let bad = std.bytes.of_str("{\"id\":8,\"method\":\"browsingContext.getTree\",\"params\":{}}")
+        let m3 = masked_ws_frame(true, http.WS_OPCODE_TEXT, bad, mask)
+        f.callers[0].inbox.push_bytes(m1.view_of())
+        f.callers[0].inbox.push_bytes(m2.view_of())
+        f.callers[0].inbox.push_bytes(mp.view_of())
+        f.callers[0].inbox.push_bytes(m3.view_of())
+        f.hear_socket(0)
+
+        let out = f.callers[0].outbox.view_of()
+        let first = http.ws_decode_frame(out, 1024 * 1024)
+        let .Frame { frame: f1, consumed: c1 } = first else { assert false; return }
+        let t1 = std.text.from_utf8_lossy(f1.payload)
+        assert t1.contains("\"type\":\"success\"") && t1.contains("\"id\":7") && t1.contains("\"ready\":true")
+
+        let second = http.ws_decode_frame(out[c1..], 1024 * 1024)
+        let .Frame { frame: f2, consumed: c2 } = second else { assert false; return }
+        assert f2.opcode == http.WS_OPCODE_PONG && std.text.from_utf8_lossy(f2.payload) == "hi"
+
+        let third = http.ws_decode_frame(out[c1 + c2..], 1024 * 1024)
+        let .Frame { frame: f3, .. } = third else { assert false; return }
+        let t3 = std.text.from_utf8_lossy(f3.payload)
+        assert t3.contains("\"error\":\"invalid session id\"") && t3.contains("\"id\":8")
+
+        // Unmasked client frame -> protocol error close (1002).
+        f.callers.push(Caller { fd: -1, outbox: std.buf.new<u8>(), socket: 2 })
+        let unmasked = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str("{}"), .None)
+        f.callers[1].inbox.push_bytes(unmasked.view_of())
+        f.hear_socket(1)
+        assert f.callers[1].leaves
+
+        // Invalid UTF-8 text frame -> close (1007).
+        f.callers.push(Caller { fd: -1, outbox: std.buf.new<u8>(), socket: 3 })
+        let bad_utf8 = masked_ws_frame(true, http.WS_OPCODE_TEXT, [0xFF, 0xFE], mask)
+        f.callers[2].inbox.push_bytes(bad_utf8.view_of())
+        f.hear_socket(2)
+        assert f.callers[2].leaves
+    }
+}
+
+// --- Capabilities (`wants.blood`) ---------------------------------------------------------------
+
+test "read_wants parses odin:options, timeouts, prompt behavior and rejects bad types" {
+    let body = "{\"capabilities\":{\"alwaysMatch\":{\"browserName\":\"odin\",\"pageLoadStrategy\":\"eager\",\"unhandledPromptBehavior\":{\"alert\":\"accept\",\"confirm\":\"dismiss\"},\"timeouts\":{\"implicit\":150,\"pageLoad\":9000,\"script\":4000},\"webSocketUrl\":true,\"odin:options\":{\"width\":800,\"height\":600,\"scale\":2,\"dark\":true,\"touch\":true}}}}"
+    let (w, greeting) = read_wants(body, "s1", "ws://127.0.0.1:4444/session/s1", false)?
+    assert w.strategy == .Eager && w.speaks && w.view.width == 800.0 && w.view.height == 600.0 && w.view.scale == 2.0 && w.view.dark && w.view.touch
+    assert w.implicit == .Some(150) && w.load == .Some(9000) && w.script == .Some(4000)
+    assert greeting.contains("\"sessionId\":\"s1\"") && greeting.contains("\"webSocketUrl\"")
+    assert w.handler("alert").0 == "accept" && w.handler("confirm").0 == "dismiss"
+
+    let bad = try read_wants("{\"capabilities\":{\"alwaysMatch\":{\"timeouts\":{\"implicit\":-5}}}}", "s2", "", false)
+    assert bad is .Err(_)
+}
+
+// --- Virtual WebAuthn authenticators (`authenticators.blood`) -----------------------------------
+
+test "virtual authenticators enforce CTAP2, resident keys, UV and U2F lifecycle" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, odin.Sockets, odin.Paper, odin.window.Memory, odin.Jail, std.Unsafe, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Test } {
+        let home = "${std.sys.temp_dir()}/odin-drv-auth-${odin.hex(std.sys.Random.bytes(6) ?? [])}"
+        for name in ["HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"] { std.sys.Env.TestControl.set(name, home) }
+        let res = try odin.with_browser(odin.Options { program: if std.os.windows() { "C:\\Windows\\System32\\whoami.exe" } else { "/usr/bin/true" }, view: odin.DEFAULT_VIEW, window: false, profile: "test" }, { mut b =>
+            let d = Driver { orders: std.VecDeque.new(), wants: Wants {}, greeting: "", devices: Map.new(), lost: Map.new(), normal: (Wants {}).view, talk: Talk {} }
+            let add_body = "{\"protocol\":\"ctap2_1\",\"transport\":\"internal\",\"hasResidentKey\":true,\"hasUserVerification\":true,\"isUserVerified\":true}"
+            let id_json = (try d.with_authenticators(mut b, Job {
+                id: 1, verb: .AddAuthenticator, path: ["session", "s", "webauthn", "authenticator"],
+                params: std.json.Value.parse(add_body) ?? std.json.Value.Null, begun: 0,
+            })).ok() ?? ""
+            let id = id_json.replace("\"", "")
+            assert id != "" && b.authenticators.len() == 1 && b.authenticators[0].is_inside() && b.authenticators[0].stores
+
+            // Initially 0 passkeys.
+            let empty_list = (try d.with_authenticators(mut b, Job {
+                id: 2, verb: .GetPasskeys, path: ["session", "s", "webauthn", "authenticator", id.clone(), "credentials"],
+                params: std.json.Value.Null, begun: 0,
+            })).ok() ?? ""
+            assert empty_list == "[]"
+
+            // Add a valid ES256 resident passkey.
+            let (_, secret) = odin.new_pair([odin.ES256]) ?? (0, [])
+            let pk_bytes = package_of(odin.Passkey { id: [1, 2, 3], rp: "example.com", user: [9], name: "ada", shown: "Ada", alg: odin.ES256, secret })
+            let add_pk = "{\"credentialId\":\"${encoded([1, 2, 3])}\",\"isResidentCredential\":true,\"rpId\":\"example.com\",\"privateKey\":\"${encoded(pk_bytes)}\",\"userHandle\":\"${encoded([9])}\",\"signCount\":4}"
+            let added = try d.with_authenticators(mut b, Job {
+                id: 3, verb: .AddPasskey, path: ["session", "s", "webauthn", "authenticator", id.clone(), "credential"],
+                params: std.json.Value.parse(add_pk) ?? std.json.Value.Null, begun: 0,
+            })
+            assert added.is_ok() && b.authenticators[0].keys.len() == 1
+
+            // Toggle UV off and verify state updates.
+            let uv_off = try d.with_authenticators(mut b, Job {
+                id: 4, verb: .SetVerified, path: ["session", "s", "webauthn", "authenticator", id.clone(), "uv"],
+                params: std.json.Value.parse("{\"isUserVerified\":false}") ?? std.json.Value.Null, begun: 0,
+            })
+            assert uv_off.is_ok() && !b.authenticators[0].is_verified
+
+            // Remove credentials and authenticator.
+            let _ = try d.with_authenticators(mut b, Job {
+                id: 5, verb: .RemovePasskeys, path: ["session", "s", "webauthn", "authenticator", id.clone(), "credentials"],
+                params: std.json.Value.Null, begun: 0,
+            })
+            assert b.authenticators[0].keys.is_empty()
+            let _ = try d.with_authenticators(mut b, Job {
+                id: 6, verb: .RemoveAuthenticator, path: ["session", "s", "webauthn", "authenticator", id],
+                params: std.json.Value.Null, begun: 0,
+            })
+            assert b.authenticators.is_empty()
+        })
+        std.sys.Fs.remove_tree(home) ?? ()
+        assert res.is_ok()
+        }
+    }
+}

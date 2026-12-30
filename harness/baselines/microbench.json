@@ -1,0 +1,153 @@
+{
+  "git_sha": "743c53d5c407",
+  "kind": "metrics",
+  "machine": "linux-x86_64",
+  "metrics": {
+    "css.bench_css_cascade.allocs": {
+      "direction": "lower_is_better",
+      "tol_pct": 5.0,
+      "unit": "allocs/iter",
+      "value": 3544.0
+    },
+    "css.bench_css_cascade.copies": {
+      "direction": "lower_is_better",
+      "tol_pct": 5.0,
+      "unit": "copies/iter",
+      "value": 68.0
+    },
+    "css.bench_css_cascade.heap_bytes": {
+      "direction": "lower_is_better",
+      "tol_pct": 5.0,
+      "unit": "bytes/iter",
+      "value": 1663384.0
+    },
+    "css.bench_css_cascade.min_ns": {
+      "direction": "lower_is_better",
+      "tol_pct": 25.0,
+      "unit": "ns/iter",
+      "value": 887999.66
+    },
+    "htm.bench_html_parse_doc.allocs": {
+      "direction": "lower_is_better",
+      "tol_pct": 5.0,
+      "unit": "allocs/iter",
+      "value": 137.0
+    },
+    "htm.bench_html_parse_doc.copies": {
+      "direction": "lower_is_better",
+      "tol_pct": 5.0,
+      "unit": "copies/iter",
+      "value": 0.0
+    },
+    "htm.bench_html_parse_doc.heap_bytes": {
+      "direction": "lower_is_better",
+      "tol_pct": 5.0,
+      "unit": "bytes/iter",
+      "value": 186712.0
+    },
+    "htm.bench_html_parse_doc.min_ns": {
+      "direction": "lower_is_better",
+      "tol_pct": 25.0,
+      "unit": "ns/iter",
+      "value": 85850.1
+    },
+    "js.bench_js_parse_ast.allocs": {
+      "direction": "lower_is_better",
+      "tol_pct": 5.0,
+      "unit": "allocs/iter",
+      "value": 103.0
+    },
+    "js.bench_js_parse_ast.copies": {
+      "direction": "lower_is_better",
+      "tol_pct": 5.0,
+      "unit": "copies/iter",
+      "value": 0.0
+    },
+    "js.bench_js_parse_ast.heap_bytes": {
+      "direction": "lower_is_better",
+      "tol_pct": 5.0,
+      "unit": "bytes/iter",
+      "value": 9682296.0
+    },
+    "js.bench_js_parse_ast.min_ns": {
+      "direction": "lower_is_better",
+      "tol_pct": 25.0,
+      "unit": "ns/iter",
+      "value": 277208.07
+    },
+    "layout.bench_layout_flex_grid.allocs": {
+      "direction": "lower_is_better",
+      "tol_pct": 5.0,
+      "unit": "allocs/iter",
+      "value": 774.0
+    },
+    "layout.bench_layout_flex_grid.copies": {
+      "direction": "lower_is_better",
+      "tol_pct": 5.0,
+      "unit": "copies/iter",
+      "value": 182.0
+    },
+    "layout.bench_layout_flex_grid.heap_bytes": {
+      "direction": "lower_is_better",
+      "tol_pct": 5.0,
+      "unit": "bytes/iter",
+      "value": 361868.0
+    },
+    "layout.bench_layout_flex_grid.min_ns": {
+      "direction": "lower_is_better",
+      "tol_pct": 25.0,
+      "unit": "ns/iter",
+      "value": 180167.79
+    },
+    "paint.bench_paint_raster.allocs": {
+      "direction": "lower_is_better",
+      "tol_pct": 5.0,
+      "unit": "allocs/iter",
+      "value": 31.0
+    },
+    "paint.bench_paint_raster.copies": {
+      "direction": "lower_is_better",
+      "tol_pct": 5.0,
+      "unit": "copies/iter",
+      "value": 0.0
+    },
+    "paint.bench_paint_raster.heap_bytes": {
+      "direction": "lower_is_better",
+      "tol_pct": 5.0,
+      "unit": "bytes/iter",
+      "value": 318416.0
+    },
+    "paint.bench_paint_raster.min_ns": {
+      "direction": "lower_is_better",
+      "tol_pct": 25.0,
+      "unit": "ns/iter",
+      "value": 44668.87
+    },
+    "wasm.bench_wasm_exec.allocs": {
+      "direction": "lower_is_better",
+      "tol_pct": 5.0,
+      "unit": "allocs/iter",
+      "value": 0.0
+    },
+    "wasm.bench_wasm_exec.copies": {
+      "direction": "lower_is_better",
+      "tol_pct": 5.0,
+      "unit": "copies/iter",
+      "value": 0.0
+    },
+    "wasm.bench_wasm_exec.heap_bytes": {
+      "direction": "lower_is_better",
+      "tol_pct": 5.0,
+      "unit": "bytes/iter",
+      "value": 0.0
+    },
+    "wasm.bench_wasm_exec.min_ns": {
+      "direction": "lower_is_better",
+      "tol_pct": 25.0,
+      "unit": "ns/iter",
+      "value": 559.49
+    }
+  },
+  "schema_version": 1,
+  "updated_at": "2026-12-28T23:35:47+00:00"
+}

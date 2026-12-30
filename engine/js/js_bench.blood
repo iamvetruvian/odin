@@ -1,0 +1,33 @@
+/// Microbenchmark for JS parsing without instantiating `page.Page` (`caps: []`).
+namespace js
+
+priv const BENCH_JS: str = r#"
+function fib(n) {
+  let a = 0, b = 1;
+  for (let i = 0; i < n; i++) {
+    const t = a + b;
+    a = b;
+    b = t;
+  }
+  return a;
+}
+class Box {
+  #val = 0;
+  constructor(v) { this.#val = v; }
+  map(fn) { return new Box(fn(this.#val)); }
+  get value() { return this.#val; }
+}
+const items = [1, 2, 3, 4, 5].map(x => new Box(fib(x + 5)).map(v => v * 2).value);
+const sum = items.reduce((acc, x) => acc + x, 0);
+export { fib, Box, sum };
+"#
+
+pub fn bench_js_parse_ast(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 0
+    while b.step() {
+        let vm = Vm.new()
+        let ast = parse(mut vm, BENCH_JS, true, true) catch { SyntaxProblem { .. } => continue }
+        n += ast.nodes.len()
+    }
+    n
+}

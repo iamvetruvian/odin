@@ -1,0 +1,32 @@
+/// Structure-aware `std.Tape` fuzzer for CSS parsing, selectors, and cascade (`caps: []`).
+namespace css
+
+test "fuzz CSS parser and cascade never trap" (seed: u64, mut t: std.Tape) {
+    let view = Viewport { width: 800.0, height: 600.0, scale: 1.0, dark: t.bool(), reduced_motion: t.bool(), touch: t.bool(), print: false }
+    let d = dom.Dom.new()
+    let html = d.new_element("html")
+    let head = d.new_element("head")
+    let st = d.new_element("style")
+    let body = d.new_element("body")
+    let box = d.new_element("div")
+    d.set_attr(box, "class", "a b")
+    d.set_attr(box, "id", "x")
+    d.append(dom.DOCUMENT, html)
+    d.append(html, head)
+    d.append(head, st)
+    d.append(html, body)
+    d.append(body, box)
+
+    let sel = match t.pick(4) { 0 => "div", 1 => ".a > .b", 2 => "#x:hover", _ => ":root" }
+    let prop = match t.pick(4) { 0 => "color", 1 => "display", 2 => "margin", _ => "width" }
+    let sheet = if t.bool() {
+        "$sel { $prop: ${t.ascii(20)}; --v: ${t.ascii(10)}; }"
+    } else {
+        t.ascii(80)
+    }
+    let c = Css.new()
+    let fonts = font.Fonts.new()
+    c.add_sheet(mut d, st, sheet, "https://fuzz.example/")
+    let _ = c.update(mut d, mut fonts, view)
+    assert c.styles.len() >= 1 && c.of_node.len() >= 1
+}

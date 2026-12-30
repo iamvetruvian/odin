@@ -1,0 +1,68 @@
+/// Lifecycle memory and JS-object reclamation tests (stays strictly `caps: []`).
+namespace page
+
+priv fn live_js_objects(p: Page) -> u64 { p.vm.objs.len() - p.vm.free_objs.len() }
+
+test "repeated DOM and JS allocations reclaim cleanly under GC" {
+    let l = lab("<!doctype html><html><body><div id='root'></div></body></html>")
+    let baseline_objs: u64 = 0
+    let baseline_nodes: u64 = 0
+    for round in 0..30u64 {
+        let _ = l.eval("(() => { const r = document.getElementById('root'); for (let i = 0; i < 200; i++) { const d = document.createElement('div'); d.textContent = 'row ' + i; d.addEventListener('click', () => i); r.appendChild(d); } r.innerHTML = ''; return r.children.length; })()")
+        js.collect(mut l.p)
+        if round == 5 {
+            baseline_objs = live_js_objects(l.p)
+            baseline_nodes = l.p.dom.nodes.len()
+        }
+    }
+    let after_objs = live_js_objects(l.p)
+    let after_nodes = l.p.dom.nodes.len()
+    assert after_objs <= baseline_objs + 50
+    assert after_nodes <= baseline_nodes + 50
+}
+
+test "repeated full-page navigations do not leak JS objects or unbounded heap" {
+    let pages: Vec<(str, str)> = []
+    for i in 0..20u64 {
+        let html = "<!doctype html><html><head><style>.box{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:12px;background:linear-gradient(90deg,#111,#333);color:#eee}</style></head><body><div class='box'><h1>Page $i</h1><svg width='60' height='60'><circle cx='30' cy='30' r='20' fill='crimson'/></svg><canvas id='c' width='80' height='40'></canvas></div><script>const ctx = c.getContext('2d'); ctx.fillStyle = '#09f'; ctx.fillRect(0, 0, 80, 40); window.__arr = Array.from({length: 500}, (_, k) => ({k, s: 'v' + k}));</script></body></html>"
+        pages.push(("https://a.example/p$i", html))
+    }
+    let l = lab_with(pages)
+    let mid_objs: u64 = 0
+    let mid_heap: u64 = 0
+    for i in 0..20u64 {
+        l.p.hear(.Open(Opening { url: "https://a.example/p$i", local_shelf: "local", session_shelf: "session", ..Opening.blank() }), l.now)
+        l.run(5000.0)
+        js.collect(mut l.p)
+        if i == 9 {
+            mid_objs = live_js_objects(l.p)
+            mid_heap = std.perf.heap_bytes()
+        }
+    }
+    let end_objs = live_js_objects(l.p)
+    let heap_delta = std.perf.heap_bytes() - mid_heap
+    assert end_objs <= mid_objs + 150
+    // Monotonic allocator counter across 10 full navigations should stay comfortably bounded (< 40 MB).
+    assert heap_delta < 40_000_000
+}
+
+test "creating and removing same-origin iframes reclaims realms" {
+    let l = lab_with([
+        ("https://a.example/", "<!doctype html><body><div id='host'></div></body>"),
+        ("https://a.example/child", "<!doctype html><body><p>Child</p><script>window.x = Array(200).fill('z')</script></body>"),
+    ])
+    l.is_near = true
+    let base_objs: u64 = 0
+    for i in 0..12u64 {
+        let _ = l.eval("(() => { const f = document.createElement('iframe'); f.src = '/child'; document.getElementById('host').appendChild(f); return 1; })()")
+        l.run(1000.0)
+        let _ = l.eval("document.getElementById('host').innerHTML = ''")
+        l.run(1000.0)
+        js.collect(mut l.p)
+        if i == 3 {
+            base_objs = live_js_objects(l.p)
+        }
+    }
+    let end_objs = live_js_objects(l.p)
+    assert end_objs <= base_objs + 100
+}

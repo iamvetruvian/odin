@@ -1,0 +1,82 @@
+namespace odin
+
+test "proxy config round-trips all modes without writing passwords to JSON" {
+    let c = ProxyConfig {
+        mode: .Patterns,
+        fallback: .System,
+        last_profile: 2,
+        profiles: [
+            ProxyProfile {
+                id: 1, name: "Work HTTPS", colour: "plum", kind: "https", host: "proxy.corp.example", port: 8443,
+                username: "alice", has_password: true, bypass: "*.local, 10.0.0.0/8", patterns: "https://app.corp.example/api/*, !public.corp.example",
+                proxy_local: true, on: true,
+            },
+            ProxyProfile {
+                id: 2, name: "SOCKS", colour: "moss", kind: "socks5", host: "::1", port: 1080,
+                has_password: false, proxy_local: false, on: false,
+            },
+        ],
+    }
+    let text = proxies_json(c)
+    assert !text.contains("\"password\"")
+    let back = parse_proxy_config(text)
+    assert back.mode == .Patterns && back.fallback == .System && back.last_profile == 2 && back.profiles.len() == 2
+    assert back.profiles[0].id == 1 && back.profiles[0].name == "Work HTTPS" && back.profiles[0].colour == "plum"
+    assert back.profiles[0].kind == "https" && back.profiles[0].host == "proxy.corp.example" && back.profiles[0].port == 8443
+    assert back.profiles[0].username == "alice" && back.profiles[0].has_password && back.profiles[0].proxy_local && back.profiles[0].on
+    assert back.profiles[0].bypass == "*.local, 10.0.0.0/8" && back.profiles[0].patterns == "https://app.corp.example/api/*, !public.corp.example"
+    assert back.profiles[1].id == 2 && back.profiles[1].kind == "socks5" && back.profiles[1].host == "::1" && !back.profiles[1].on
+
+    // Direct, System, and Profile modes.
+    for (mode, want) in [(ProxyMode.System, ProxyMode.System), (.Direct, .Direct), (.Profile(2), .Profile(2)), (.Profile(99), .System)] {
+        let round = parse_proxy_config(proxies_json(ProxyConfig { mode, profiles: c.profiles.clone(), ..ProxyConfig {} }))
+        assert round.mode == want
+    }
+    // Cap at MAX_PROXIES.
+    let many: Vec<ProxyProfile> = [ProxyProfile { id: (i + 1).to_u32(), name: "P$i", host: "p$i.example", port: 8080 } for i in 0..MAX_PROXIES + 10]
+    assert parse_proxy_config(proxies_json(ProxyConfig { profiles: many })).profiles.len() == MAX_PROXIES
+}
+
+test "malformed proxy config JSON degrades safely without trapping" {
+    for bad in ["", "not json", "{", "[]", "null", "{\"version\":1,\"profiles\":\"oops\"}"] {
+        let c = parse_proxy_config(bad)
+        assert c.mode == .System && c.fallback == .Direct && c.profiles.is_empty()
+    }
+    let hostile = "{\"version\":1,\"mode\":\"profile\",\"active\":9,\"last_profile\":9,\"fallback\":\"weird\",\"profiles\":[{\"id\":0,\"kind\":\"http\",\"host\":\"a.example\",\"port\":80},{\"id\":1,\"kind\":\"ftp\",\"host\":\"a.example\",\"port\":80},{\"id\":2,\"kind\":\"http\",\"host\":\"bad host\",\"port\":80},{\"id\":3,\"kind\":\"http\",\"host\":\"a/b\",\"port\":80},{\"id\":4,\"kind\":\"http\",\"host\":\"u@a.example\",\"port\":80},{\"id\":5,\"kind\":\"http\",\"host\":\"a.example\",\"port\":0},{\"id\":6,\"kind\":\"http\",\"host\":\"a.example\",\"port\":99999},{\"id\":7,\"kind\":\"socks5h\",\"host\":\"[2001:db8::1]\",\"port\":1080,\"colour\":\"neon\",\"name\":\"  \"},{\"id\":7,\"kind\":\"http\",\"host\":\"dup.example\",\"port\":8080}]}"
+    let c = parse_proxy_config(hostile)
+    assert c.mode == .System && c.fallback == .Direct && c.last_profile == 0 && c.profiles.len() == 1
+    assert c.profiles[0].id == 7 && c.profiles[0].kind == "socks5" && c.profiles[0].host == "2001:db8::1"
+    assert c.profiles[0].colour == "sea" && c.profiles[0].name == "2001:db8::1:1080"
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/prof")?
+        assert proxies_in("/prof").profiles.is_empty()
+        std.sys.write_text("/prof/$PROXIES_FILE", proxies_json(ProxyConfig { mode: .Direct, profiles: c.profiles }))?
+        let loaded = proxies_in("/prof")
+        assert loaded.mode == .Direct && loaded.profiles.len() == 1 && loaded.profiles[0].id == 7
+    }
+}
+
+test "proxy secrets seal, open, drop empty entries, and reject wrong keys or tampering" {
+    provide { std.sys.Host } {
+        let key: [u8; 32] = [7; 32]
+        let wrong: [u8; 32] = [8; 32]
+        let pws: Map<u32, str> = Map.new()
+        pws.insert(1, "s3cr3t\"\\pw")
+        pws.insert(2, "")
+        pws.insert(3, "hunter2")
+        let .Some(sealed_bytes) = seal_proxy_passwords(pws, key, IN_KEYRING) else { assert false; return }
+        let raw = sealed_bytes.view_of()
+        assert raw[0] == IN_KEYRING && !std.text.from_utf8_lossy(raw).contains("s3cr3t")
+        let .Some(opened_map) = open_proxy_passwords(raw, key) else { assert false; return }
+        assert opened_map.get_cloned(1) == .Some("s3cr3t\"\\pw")
+        assert opened_map.get_cloned(2).is_none()
+        assert opened_map.get_cloned(3) == .Some("hunter2")
+        assert open_proxy_passwords(raw, wrong).is_none()
+        let tampered = raw.to_vec()
+        let last = tampered.len() - 1
+        tampered[last] = tampered[last] ^ 0xFF
+        assert open_proxy_passwords(tampered, key).is_none()
+        assert open_proxy_passwords([IN_KEYRING], key).is_none()
+    }
+}

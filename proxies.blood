@@ -1,0 +1,491 @@
+/// Built-in proxy profiles, routing modes, and encrypted credentials.
+/// Config lives as versioned JSON in `${profile.own}/proxies` (never stores passwords).
+/// Passwords live in `${profile.own}/proxies.secrets`, sealed with ChaCha20-Poly1305 using the keyring key from `logins.blood`.
+namespace odin
+
+const MAX_PROXIES: u64 = 50
+const PROXIES_FILE: str = "proxies"
+const PROXY_SECRETS: str = "proxies.secrets"
+const PROXY_COLOURS: [str; 6] = ["sand", "moss", "sea", "sky", "plum", "honey"]
+
+@derive(Copy, Eq)
+pub enum ProxyMode { System, Direct, Profile(u32), Patterns }
+
+@derive(Copy, Eq)
+pub enum ProxyFallback { Direct, System }
+
+pub struct ProxyProfile {
+    pub id: u32
+    pub name: str
+    pub colour: str = "sea"
+    /// `http`, `https`, or `socks5`.
+    pub kind: str = "http"
+    pub host: str
+    pub port: u16
+    pub username: str = ""
+    pub has_password: bool = false
+    pub bypass: str = ""
+    pub patterns: str = ""
+    pub proxy_local: bool = false
+    pub on: bool = true
+}
+
+pub struct ProxyConfig {
+    pub mode: ProxyMode = .System
+    pub fallback: ProxyFallback = .Direct
+    pub last_profile: u32 = 0
+    pub profiles: Vec<ProxyProfile> = []
+}
+
+struct ProxySecrets {
+    passwords: Map<u32, str> = Map.new()
+    is_open: bool = false
+    is_waiting: bool = false
+    dirty: bool = false
+}
+
+pub fn default_proxy_port(kind: str) -> u16 {
+    match kind { "socks5" => 1080u16, "https" => 443, _ => 8080 }
+}
+
+pub fn proxy_mode_word(mode: ProxyMode) -> str {
+    match mode { .System => "system", .Direct => "direct", .Profile(_) => "profile", .Patterns => "patterns" }
+}
+
+pub fn proxy_fallback_word(fb: ProxyFallback) -> str {
+    match fb { .System => "system", .Direct => "direct" }
+}
+
+priv fn clean_proxy_kind(kind: str) -> Option<str> {
+    match std.text.lower(kind.trim()) {
+        "http" => .Some("http")
+        "https" => .Some("https")
+        "socks5" | "socks5h" | "socks" => .Some("socks5")
+        _ => .None
+    }
+}
+
+priv fn clean_proxy_host(raw: str) -> Option<str> {
+    let h = std.text.lower(raw.trim())
+    if h.starts_with("[") && h.ends_with("]") && h.len() > 2 { h = h[1..h.len() - 1].clone() }
+    if h == "" || h.len() > 253 { return .None }
+    for i in 0..h.len() {
+        let b = h.byte(i)
+        if b <= ' ' || b == '/' || b == '\\' || b == '?' || b == '#' || b == '@' { return .None }
+    }
+    .Some(h)
+}
+
+priv fn clean_proxy_name(raw: str, host: str, port: u16) -> str {
+    let s = cut(std.text.join(one_line(raw).split_whitespace(), " "), 60)
+    if s == "" { "$host:$port" } else { s }
+}
+
+priv fn clean_proxy_colour(raw: str) -> str {
+    let c = std.text.lower(raw.trim())
+    if PROXY_COLOURS[..].any({ x => x == c }) { c } else { "sea" }
+}
+
+priv fn jstr(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+priv fn jbool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    if v.get_view(key) is .Some(x) { x.as_bool() ?? fallback } else { fallback }
+}
+
+priv fn ju64(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    if v.get_view(key) is .Some(x) { x.as_u64() ?? fallback } else { fallback }
+}
+
+priv fn jquote(text: str) -> str { std.json.Value.Str(text.clone()).encode() }
+
+/// Reads `ProxyConfig` from `${folder}/proxies`. Missing or malformed data falls back safely without trapping.
+fn proxies_in(folder: str) -> ProxyConfig needs { std.sys.Fs } {
+    if folder == "" { return ProxyConfig {} }
+    let text = std.sys.Fs.read_text("$folder/$PROXIES_FILE") ?? return ProxyConfig {}
+    parse_proxy_config(text)
+}
+
+fn parse_proxy_config(text: str) -> ProxyConfig {
+    let out = ProxyConfig {}
+    let root = std.json.Value.parse(text) ?? return out
+    if root.get_view("profiles") is .Some(list) {
+        let count = std.num.min(list.len(), MAX_PROXIES)
+        for i in 0..count {
+            let .Some(item) = list.at_view(i) else { continue }
+            let id = ju64(item, "id", 0)
+            if id == 0 || id > std.u32.MAX.to_u64() { continue }
+            let Some(kind) = clean_proxy_kind(jstr(item, "kind")) else { continue }
+            let Some(host) = clean_proxy_host(jstr(item, "host")) else { continue }
+            let port = ju64(item, "port", 0)
+            if port == 0 || port > 65535 { continue }
+            let pid = id.to_u32()
+            if out.profiles.any({ p => p.id == pid }) { continue }
+            let p16 = port.to_u16()
+            out.profiles.push(ProxyProfile {
+                id: pid,
+                name: clean_proxy_name(jstr(item, "name"), host, p16),
+                colour: clean_proxy_colour(jstr(item, "colour")),
+                kind,
+                host,
+                port: p16,
+                username: cut(one_line(jstr(item, "username")), 255),
+                has_password: jbool(item, "has_password", false),
+                bypass: cut(jstr(item, "bypass"), 4000),
+                patterns: cut(jstr(item, "patterns"), 8000),
+                proxy_local: jbool(item, "proxy_local", false),
+                on: jbool(item, "on", true),
+            })
+        }
+    }
+    let last = ju64(root, "last_profile", 0).to_u32()
+    if out.profiles.any({ p => p.id == last }) { out.last_profile = last }
+    out.fallback = if jstr(root, "fallback") == "system" { .System } else { .Direct }
+    let active = ju64(root, "active", 0).to_u32()
+    out.mode = match jstr(root, "mode") {
+        "direct" => .Direct
+        "patterns" => .Patterns
+        "profile" => if out.profiles.any({ p => p.id == active }) { .Profile(active) } else { .System }
+        _ => .System
+    }
+    out
+}
+
+/// Serializes `ProxyConfig` as versioned JSON without any password field.
+fn proxies_json(c: ProxyConfig) -> str {
+    let active = if c.mode is .Profile(id) { id } else { 0u32 }
+    let rows: Vec<str> = []
+    for p in c.profiles {
+        rows.push("{\"id\":${p.id},\"name\":${jquote(p.name)},\"colour\":${jquote(p.colour)},\"kind\":${jquote(p.kind)},\"host\":${jquote(p.host)},\"port\":${p.port},\"username\":${jquote(p.username)},\"has_password\":${p.has_password},\"bypass\":${jquote(p.bypass)},\"patterns\":${jquote(p.patterns)},\"proxy_local\":${p.proxy_local},\"on\":${p.on}}")
+    }
+    "{\"version\":1,\"mode\":\"${proxy_mode_word(c.mode)}\",\"active\":$active,\"fallback\":\"${proxy_fallback_word(c.fallback)}\",\"last_profile\":${c.last_profile},\"profiles\":[${std.text.join(rows, ",")}]}\n"
+}
+
+/// Serializes and encrypts a profile-id -> password map using ChaCha20-Poly1305.
+fn seal_proxy_passwords(passwords: Map<u32, str>, key: [u8; 32], kind: u8) -> Option<std.bytes.Bytes> needs { std.sys.Random } {
+    let pairs: Vec<str> = []
+    for (id, pw) in passwords.entries() {
+        if pw != "" { pairs.push("[$id,${jquote(pw)}]") }
+    }
+    let plain = "[${std.text.join(pairs, ",")}]"
+    sealed(kind, std.bytes.of_str(plain), key)
+}
+
+/// Decrypts and parses a sealed proxy passwords file.
+fn open_proxy_passwords(file: [u8], key: [u8; 32]) -> Option<Map<u32, str>> {
+    let raw = opened(file, key)?
+    let text = std.text.from_utf8_slice(raw.view_of()) ?? return .None
+    let root = std.json.Value.parse(text) ?? return .None
+    let out: Map<u32, str> = Map.new()
+    for i in 0..root.len() {
+        let .Some(item) = root.at_view(i) else { continue }
+        let id = (item.at_view(0)?.as_u64() ?? continue).to_u32()
+        let pw = item.at_view(1)?.as_str() ?? continue
+        if id != 0 && pw != "" { out.insert(id, pw) }
+    }
+    .Some(out)
+}
+
+fn Browser.needs_proxy_secrets(b: Browser) -> bool {
+    let c = b.profile.proxies
+    match c.mode {
+        .Profile(id) => c.profiles.any({ p => p.id == id && p.has_password })
+        .Patterns => c.profiles.any({ p => p.on && p.patterns.trim() != "" && p.has_password })
+        _ => false
+    }
+}
+
+priv fn Browser.has_any_proxy_password(b: Browser) -> bool {
+    b.profile.proxies.profiles.any({ p => p.has_password })
+}
+
+fn Browser.load_proxy_secrets(mut b: Browser) needs { Machine } {
+    if b.proxy_secrets.is_open || b.proxy_secrets.is_waiting || b.profile.own == "" { return }
+    let file = std.sys.Fs.read("${b.profile.own}/$PROXY_SECRETS") ?? []
+    if file.is_empty() {
+        b.proxy_secrets.is_open = true
+        return
+    }
+    if file[0] == IN_KEYRING {
+        let have_key: Option<[u8; 32]> = if b.purse.key is .Some(k) { .Some(k) } else { b.vault.key }
+        if have_key is .Some(key) {
+            b.merge_proxy_secrets(file, key)
+        } else {
+            b.proxy_secrets.is_waiting = true
+            if b.needs_proxy_secrets() { b.net.set_proxy_waiting(true) }
+            b.ask_keyring()
+        }
+    } else {
+        if vault_key(std.sys.Fs.read("${b.profile.own}/logins.key") ?? []) is .Some(key) {
+            b.merge_proxy_secrets(file, key)
+        } else {
+            b.proxy_secrets.is_open = true
+        }
+    }
+}
+
+priv fn Browser.merge_proxy_secrets(mut b: Browser, file: [u8], key: [u8; 32]) {
+    if open_proxy_passwords(file, key) is .Some(loaded) {
+        for (id, pw) in loaded.entries() {
+            if !b.proxy_secrets.passwords.contains(id) && b.profile.proxies.profiles.any({ p => p.id == id && p.has_password }) {
+                b.proxy_secrets.passwords.insert(id, pw.clone())
+            }
+        }
+    }
+    b.proxy_secrets.is_open = true
+}
+
+fn Browser.give_proxy_key(mut b: Browser, key: Option<[u8; 32]>) needs { Machine } {
+    if !std.mem.replace(mut b.proxy_secrets.is_waiting, false) { return }
+    let file = if b.profile.own == "" { [] } else { std.sys.Fs.read("${b.profile.own}/$PROXY_SECRETS") ?? [] }
+    if key is .Some(k) && !file.is_empty() {
+        b.merge_proxy_secrets(file, k)
+    } else {
+        b.proxy_secrets.is_open = true
+    }
+    if b.proxy_secrets.dirty && b.profile.folder != "" {
+        let use_key: Option<[u8; 32]> = if key is .Some(k) { .Some(k) } else { b.key_beside() }
+        if use_key is .Some(k) {
+            let kind = if key.is_some() { IN_KEYRING } else { BESIDE }
+            if b.write_proxy_secrets(k, kind) { b.proxy_secrets.dirty = false }
+        }
+    }
+    b.apply_proxy()
+}
+
+priv fn Browser.write_proxy_secrets(mut b: Browser, key: [u8; 32], kind: u8) -> bool needs { Machine } {
+    if b.profile.folder == "" { return false }
+    if b.proxy_secrets.passwords.is_empty() {
+        std.sys.Fs.remove("${b.profile.folder}/$PROXY_SECRETS") ?? ()
+        return true
+    }
+    if seal_proxy_passwords(b.proxy_secrets.passwords, key, kind) is .Some(bytes) {
+        if (try std.sys.Fs.write_atomic("${b.profile.folder}/$PROXY_SECRETS", bytes.view_of())).is_ok() { return true }
+    }
+    b.news.push(.Notice("The proxy password could not be saved"))
+    false
+}
+
+priv fn Browser.save_proxy_secrets(mut b: Browser) needs { Machine } {
+    if b.profile.folder == "" { return }
+    if b.proxy_secrets.passwords.is_empty() && !b.has_any_proxy_password() {
+        std.sys.Fs.remove("${b.profile.folder}/$PROXY_SECRETS") ?? ()
+        b.proxy_secrets.dirty = false
+        return
+    }
+    if !b.proxy_secrets.is_open && b.has_any_proxy_password() { b.load_proxy_secrets() }
+    if b.proxy_secrets.is_waiting {
+        b.proxy_secrets.dirty = true
+        return
+    }
+    let have_key: Option<[u8; 32]> = if b.purse.key is .Some(k) { .Some(k) } else { b.vault.key }
+    if have_key is .Some(key) {
+        let kind = if b.purse.key.is_some() || b.vault.from_keyring { IN_KEYRING } else { BESIDE }
+        b.proxy_secrets.dirty = !b.write_proxy_secrets(key, kind)
+        return
+    }
+    if b.purse.is_closed || b.vault.is_locked {
+        if b.key_beside() is .Some(key) { b.proxy_secrets.dirty = !b.write_proxy_secrets(key, BESIDE) }
+        return
+    }
+    b.proxy_secrets.dirty = true
+    b.proxy_secrets.is_waiting = true
+    b.ask_keyring()
+}
+
+priv fn Browser.save_proxy_config(mut b: Browser) needs { Machine } {
+    if b.profile.folder == "" { return }
+    if (try std.sys.Fs.write_atomic("${b.profile.folder}/$PROXIES_FILE", std.bytes.of_str(proxies_json(b.profile.proxies)))) is .Err(e) {
+        b.news.push(.Notice("Proxy settings could not be saved: ${e.kind.message()}"))
+    }
+}
+
+priv fn ProxyProfile.to_net(p: ProxyProfile, secrets: ProxySecrets) -> net.Proxy {
+    net.Proxy {
+        kind: p.kind.clone(),
+        host: p.host.clone(),
+        port: p.port,
+        name: p.username.clone(),
+        password: secrets.passwords.get_cloned(p.id) ?? "",
+    }
+}
+
+/// Applies `b.profile.proxies` to `b.net` and manages the OS PAC helper process.
+fn Browser.apply_proxy(mut b: Browser) needs { Machine } {
+    let c = b.profile.proxies.clone()
+    let ways = b.system_ways.clone()
+    let older = std.mem.replace(mut b.guide, .None)
+    let effective = match c.mode {
+        .System => {
+            let p = net.Proxies.here(ways)
+            if std.os.target() is .MacOs && p.by_script() { b.start_guide() }
+            p
+        }
+        .Direct => net.Proxies.direct()
+        .Profile(id) => {
+            if c.profiles.find_index({ x => x.id == id }) is .Some(i) {
+                let prof = c.profiles[i]
+                net.Proxies.of_manual(prof.to_net(b.proxy_secrets), prof.bypass, prof.proxy_local)
+            } else {
+                net.Proxies.direct()
+            }
+        }
+        .Patterns => {
+            let rules: Vec<net.ProxyRule> = []
+            for prof in c.profiles {
+                if !prof.on || prof.patterns.trim() == "" { continue }
+                let patterns = net.split_entries(prof.patterns)
+                if patterns.is_empty() { continue }
+                rules.push(net.ProxyRule {
+                    proxy: prof.to_net(b.proxy_secrets),
+                    patterns,
+                    near: net.split_entries(prof.bypass),
+                    proxy_local: prof.proxy_local,
+                })
+            }
+            let fallback = if c.fallback is .System {
+                let sys = net.Proxies.here(ways)
+                if std.os.target() is .MacOs && sys.by_script() { b.start_guide() }
+                sys
+            } else {
+                net.Proxies.direct()
+            }
+            net.Proxies.of_rules(move rules, move fallback)
+        }
+    }
+    b.net.use_proxies(effective)
+    if b.proxy_secrets.is_waiting && b.needs_proxy_secrets() { b.net.set_proxy_waiting(true) }
+    if move older is .Some(x) { x.stop() }
+}
+
+pub fn Browser.proxy_has_active(b: Browser) -> bool { b.net.has_proxy() }
+
+pub fn Browser.set_proxy_mode(mut b: Browser, mode: str, id: u32, fallback: str) needs { Machine } {
+    if fallback is "direct" | "system" { b.profile.proxies.fallback = if fallback == "system" { .System } else { .Direct } }
+    match mode {
+        "system" => b.profile.proxies.mode = .System
+        "direct" => b.profile.proxies.mode = .Direct
+        "patterns" => b.profile.proxies.mode = .Patterns
+        "profile" => {
+            let pick = if id != 0 { id } else { b.profile.proxies.last_profile }
+            if b.profile.proxies.profiles.any({ p => p.id == pick }) {
+                b.profile.proxies.mode = .Profile(pick)
+                b.profile.proxies.last_profile = pick
+            } else {
+                b.profile.proxies.mode = .Direct
+            }
+        }
+        _ => {}
+    }
+    if b.needs_proxy_secrets() && !b.proxy_secrets.is_open { b.load_proxy_secrets() }
+    b.save_proxy_config()
+    b.proxy_at += 1
+    b.apply_proxy()
+    b.news.push(.Tabs)
+}
+
+pub fn Browser.save_proxy_profile(mut b: Browser, id: u32, name: str, colour: str, kind: str, host: str, port: u64, username: str, password: str, pass_action: str, bypass: str, patterns: str, proxy_local: bool, on: bool) -> Result<u32, str> needs { Machine } {
+    if b.is_private() { return .Err("Proxy profiles can't be edited in a private window") }
+    let Some(clean_kind) = clean_proxy_kind(kind) else { return .Err("Choose HTTP, HTTPS, or SOCKS5") }
+    let Some(clean_host) = clean_proxy_host(host) else { return .Err("Enter a valid proxy host") }
+    if port == 0 || port > 65535 { return .Err("Port must be between 1 and 65535") }
+    let p16 = port.to_u16()
+    let existing: Option<u64> = if id != 0 { b.profile.proxies.profiles.find_index({ p => p.id == id }) } else { .None }
+    if existing.is_none() && b.profile.proxies.profiles.len() >= MAX_PROXIES { return .Err("You can save at most $MAX_PROXIES proxy profiles") }
+    let saved_id = if existing is .Some(i) { b.profile.proxies.profiles[i].id } else {
+        let next: u32 = 1
+        for p in b.profile.proxies.profiles { next = std.num.max(next, p.id + 1) }
+        next
+    }
+    let old_has = if existing is .Some(i) { b.profile.proxies.profiles[i].has_password } else { false }
+    let has_password = match pass_action {
+        "clear" => {
+            let _ = b.proxy_secrets.passwords.remove(saved_id)
+            false
+        }
+        "set" => {
+            if password == "" {
+                let _ = b.proxy_secrets.passwords.remove(saved_id)
+                false
+            } else {
+                b.proxy_secrets.passwords.insert(saved_id, password.clone())
+                true
+            }
+        }
+        _ => old_has
+    }
+    let prof = ProxyProfile {
+        id: saved_id,
+        name: clean_proxy_name(name, clean_host, p16),
+        colour: clean_proxy_colour(colour),
+        kind: clean_kind,
+        host: clean_host,
+        port: p16,
+        username: cut(one_line(username), 255),
+        has_password,
+        bypass: cut(bypass, 4000),
+        patterns: cut(patterns, 8000),
+        proxy_local,
+        on,
+    }
+    if existing is .Some(i) { b.profile.proxies.profiles[i] = prof } else {
+        b.profile.proxies.profiles.push(prof)
+        b.profile.proxies.last_profile = saved_id
+    }
+    b.save_proxy_config()
+    if pass_action is "set" | "clear" { b.save_proxy_secrets() }
+    b.proxy_at += 1
+    b.apply_proxy()
+    b.news.push(.Tabs)
+    .Ok(saved_id)
+}
+
+pub fn Browser.delete_proxy_profile(mut b: Browser, id: u32) needs { Machine } {
+    if b.is_private() { return }
+    let had_pw = b.profile.proxies.profiles.any({ p => p.id == id && p.has_password })
+    b.profile.proxies.profiles.retain({ p => p.id != id })
+    let _ = b.proxy_secrets.passwords.remove(id)
+    if b.profile.proxies.mode == .Profile(id) { b.profile.proxies.mode = .Direct }
+    if b.profile.proxies.last_profile == id { b.profile.proxies.last_profile = 0 }
+    b.save_proxy_config()
+    if had_pw { b.save_proxy_secrets() }
+    b.proxy_at += 1
+    b.apply_proxy()
+    b.news.push(.Tabs)
+}
+
+pub fn Browser.move_proxy_profile(mut b: Browser, id: u32, up: bool) needs { Machine } {
+    if b.is_private() { return }
+    let i = b.profile.proxies.profiles.find_index({ p => p.id == id }) ?? return
+    if up && i == 0 || !up && i + 1 >= b.profile.proxies.profiles.len() { return }
+    let j = if up { i - 1 } else { i + 1 }
+    b.profile.proxies.profiles.swap(i, j)
+    b.save_proxy_config()
+    b.proxy_at += 1
+    b.apply_proxy()
+    b.news.push(.Tabs)
+}
+
+pub fn Browser.probe_proxy(mut b: Browser, id: u32, kind: str, host: str, port: u64, username: str, password: str, pass_action: str) -> Result<u32, str> needs { Machine } {
+    let Some(clean_kind) = clean_proxy_kind(kind) else { return .Err("Choose HTTP, HTTPS, or SOCKS5") }
+    let Some(clean_host) = clean_proxy_host(host) else { return .Err("Enter a valid proxy host") }
+    if port == 0 || port > 65535 { return .Err("Port must be between 1 and 65535") }
+    if pass_action != "set" && pass_action != "clear" && id != 0 && !b.proxy_secrets.is_open && b.profile.proxies.profiles.any({ p => p.id == id && p.has_password }) {
+        b.load_proxy_secrets()
+    }
+    let pw = match pass_action {
+        "clear" => ""
+        "set" => password.clone()
+        _ => if id != 0 { b.proxy_secrets.passwords.get_cloned(id) ?? "" } else { "" }
+    }
+    let probe_id = b.take_number()
+    b.net.test_proxy(probe_id, net.Proxy {
+        kind: clean_kind,
+        host: clean_host,
+        port: port.to_u16(),
+        name: cut(one_line(username), 255),
+        password: pw,
+    })
+    .Ok(probe_id)
+}

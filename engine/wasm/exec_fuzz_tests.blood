@@ -1,0 +1,63 @@
+/// Structure-aware native PRNG fuzzer for WebAssembly decoder + fuel-invariance (`caps: []`, no `page.Page`).
+namespace wasm
+
+@overflow(wrap)
+priv fn fz_step(x: u64) -> u64 {
+    let v = if x == 0 { 0x9e3779b97f4a7c15 } else { x }
+    let a = v ^ (v << 13)
+    let b = a ^ (a >> 7)
+    b ^ (b << 17)
+}
+
+priv const FZ_SMALL_B64: str = "AGFzbQEAAAABIQZgAn9/AX9gAX8Bf2ADf39/AX9gAX4BfmABfAJ/fGAAAAIMAQRwYWdlA2FzawABAwoJAAACAwABBAEFBAQBcAAEBQQBAQECBgYBfwFBAAsHSwoFYnl0ZXMCAAVjb3VudAMABXRhYmxlAQAEcGljawADA2ZhYwAEA3N1bQAFBXR3aWNlAAYFcGFydHMABwRncm93AAgFbmV2ZXIACQkJAQBBAAsDAQIACocBCQcAIAAgAWoLBwAgACABawsLACABIAIgABEAAAsVACAAUAR+QgEFIAAgAEIBfRAEfgsLKwEBfwJAA0AgAUUNASACIAAtAABqIQIgAEEBaiEAIAFBAWshAQwACwsgAgsQACMAQQFqJAAgABAAQQJsCwsAIACqIAAgAJ2hCwYAIABAAAsDAAALCwoBAEEICwRoZW1v"
+
+priv fn fz_run_fac(fuel_step: u64, n: u64) -> Result<u64, Trap> {
+    let s = Store.new(0)
+    let vm = js.Vm.new()
+    let m = (try s.compile(url.base64(FZ_SMALL_B64) ?? [], Extras {})).ok() ?? return .Err(.Unreachable)
+    let x = s.add_instance(m)
+    let ask = s.add_outside(x, s.number_of([.I32], [.I32]), 0)
+    if (try s.instantiate(mut vm, x, [.Func(ask)])).is_err() { return .Err(.Unreachable) }
+    if (try s.fill(mut vm, x)).is_err() { return .Err(.Unreachable) }
+    let k = s.modules[0].exports.find_index({ e => e.name == "fac" }) ?? return .Err(.NoFunction)
+    let .Func(idx) = s.modules[0].exports[k].what else { return .Err(.NoFunction) }
+    s.fuel = fuel_step
+    let at = (try s.begin(s.instances[0].funcs[idx], [n])).ok() ?? return .Err(.Unreachable)
+    loop {
+        match s.go_on(mut vm) {
+            .Done => return .Ok(s.at(at))
+            .Tired => s.fuel = fuel_step
+            .Outside(_, place) => s.put(place, s.at(place) + 1)
+            .Trapped(tr) => return .Err(tr)
+            .Thrown(_) => return .Err(.Unreachable)
+            .Waits { .. } | .Wakes { .. } => {}
+        }
+    }
+}
+
+test "fuzz Wasm decoder rejects mutated binaries safely and fuel slicing matches" (seed: u64) {
+    let rng = fz_step(seed)
+    for _ in 0..25 {
+        let bytes = url.base64(FZ_SMALL_B64) ?? []
+        if !bytes.is_empty() {
+            rng = fz_step(rng)
+            let flips = (rng % 4) + 1
+            for _ in 0..flips {
+                rng = fz_step(rng)
+                let at = rng % bytes.len()
+                rng = fz_step(rng)
+                bytes[at] = bytes[at] ^ ((rng % 255) + 1).to_u8()
+            }
+        }
+        let s = Store.new(0)
+        match try s.compile(bytes, Extras {}) {
+            .Ok(m) => assert s.modules[m].exports.len() >= 0
+            .Err(e) => assert e.why.len() >= 0
+        }
+        rng = fz_step(rng)
+        let n = rng % 12
+        let a = fz_run_fac(2, n)
+        let b = fz_run_fac(1000, n)
+        assert a == b
+    }
+}

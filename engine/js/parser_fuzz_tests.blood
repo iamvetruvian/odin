@@ -1,0 +1,55 @@
+/// Structure-aware native PRNG fuzzer for JS parser and RegExp compiler (`caps: []`, no `page.Page`).
+namespace js
+
+@overflow(wrap)
+priv fn fz_step(x: u64) -> u64 {
+    let v = if x == 0 { 0x9e3779b97f4a7c15 } else { x }
+    let a = v ^ (v << 13)
+    let b = a ^ (a >> 7)
+    b ^ (b << 17)
+}
+
+priv const FZ_JS_CHARS: str = "abxy0123456789+-*/=(){}[];:,.?!<>\"'` \n_"
+priv const FZ_RE_CHARS: str = "ab01()[]{}*+?^$|\\.-dwsu"
+
+priv fn fz_str(mut rng: u64, alpha: str, max_len: u64) -> str {
+    rng = fz_step(rng)
+    let n = rng % max_len
+    let out = ""
+    for _ in 0..n {
+        rng = fz_step(rng)
+        let idx = rng % alpha.len()
+        out.push(alpha[idx..idx + 1])
+    }
+    out
+}
+
+test "fuzz JS parser and RegExp parser/compiler never trap" (seed: u64) {
+    let rng = fz_step(seed)
+    for _ in 0..25 {
+        let vm = Vm.new()
+        rng = fz_step(rng)
+        let src = if (rng & 1) == 0 {
+            rng = fz_step(rng)
+            let kw = match rng % 4 { 0 => "let", 1 => "const", 2 => "var", _ => "function" }
+            let body = fz_str(mut rng, FZ_JS_CHARS, 40)
+            if kw == "function" { "function f(a){return $body}" } else { "$kw x = $body;" }
+        } else {
+            fz_str(mut rng, FZ_JS_CHARS, 64)
+        }
+        rng = fz_step(rng)
+        let is_mod = (rng & 1) == 0
+        let is_strict = (rng & 2) == 0
+        match try parse(mut vm, src, is_mod, is_strict) {
+            .Ok(ast) => assert ast.nodes.len() >= 0
+            .Err(e) => assert e.message.len() >= 0
+        }
+        let pat = fz_str(mut rng, FZ_RE_CHARS, 32)
+        let p_str = vm.new_str(pat)
+        rng = fz_step(rng)
+        let fl = match rng % 4 { 0 => "", 1 => "u", 2 => "gi", _ => "msy" }
+        let f_str = vm.new_str(fl)
+        let prob = regexp_problem(mut vm, p_str, f_str)
+        assert prob.is_none() || (prob ?? "").len() > 0
+    }
+}

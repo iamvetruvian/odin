@@ -1,0 +1,47 @@
+/// Structure-aware `std.Tape` fuzzer for AES modes, elliptic curves, and RSA primitives (`caps: []`).
+namespace crypto
+
+test "fuzz AES CBC/CTR/GCM/wrap roundtrip and tamper never trap" (seed: u64, mut t: std.Tape) {
+    let key_len: u64 = match t.pick(3) { 0 => 16, 1 => 24, _ => 32 }
+    let key = Vec.filled<u8>(key_len, 0)
+    for i in 0..key_len { key[i] = t.pick(256).to_u8() }
+    let a = Aes.new(key)
+    let msg = t.bytes(80)
+    let iv = Vec.filled<u8>(16, 0)
+    for i in 0..16u64 { iv[i] = t.pick(256).to_u8() }
+    let cbc = a.cbc(iv, msg)
+    assert a.cbc_back(iv, cbc) == .Some(msg.clone())
+    if !cbc.is_empty() {
+        let bad = cbc.clone()
+        let at = t.pick(bad.len())
+        bad[at] = bad[at] ^ 1
+        assert a.cbc_back(iv, bad) != .Some(msg.clone())
+    }
+    let nonce = iv[..12].to_vec()
+    let aad = t.bytes(24)
+    let (ct, tag) = a.gcm(nonce, aad, msg, false)
+    let (pt, tag2) = a.gcm(nonce, aad, ct, true)
+    assert pt == msg && tag == tag2
+    if key_len == 16 {
+        let wrapped = a.wrap(key)
+        assert a.unwrap(wrapped) == .Some(key.clone())
+    }
+}
+
+test "fuzz Curve and RSA reject malformed inputs without trapping" (seed: u64, mut t: std.Tape) {
+    let cname = match t.pick(3) { 0 => "P-256", 1 => "P-384", _ => "P-521" }
+    let .Some(c) = Curve.named(cname) else { assert false; return }
+    let d = t.bytes(70)
+    let pk = t.bytes(140)
+    let sig = t.bytes(140)
+    let digest = std.crypto.sha256(t.bytes(32)).to_vec()
+    let _ = c.public_key(d)
+    let _ = c.long_form(pk)
+    let _ = c.shared(d, pk)
+    let _ = c.verify(pk, digest, sig)
+    let mod_b = t.bytes(32)
+    let exp_b = t.bytes(8)
+    let x_b = t.bytes(32)
+    let r = rsa(mod_b, exp_b, x_b)
+    assert r.is_none() || (r ?? []).len() <= 32
+}

@@ -1,0 +1,75 @@
+{
+  "git_sha": "3f5183456add",
+  "kind": "metrics",
+  "machine": "linux-x86_64",
+  "metrics": {
+    "click_10_diff_bytes": {
+      "direction": "lower_is_better",
+      "tol_pct": 10.0,
+      "unit": "",
+      "value": 862.0
+    },
+    "click_10_diff_tokens": {
+      "direction": "lower_is_better",
+      "tol_pct": 10.0,
+      "unit": "",
+      "value": 223.0
+    },
+    "look_20_pages_bytes": {
+      "direction": "lower_is_better",
+      "tol_pct": 8.0,
+      "unit": "",
+      "value": 63312.0
+    },
+    "look_20_pages_tokens": {
+      "direction": "lower_is_better",
+      "tol_pct": 8.0,
+      "unit": "",
+      "value": 11149.0
+    },
+    "look_uncapped_tokens": {
+      "direction": "lower_is_better",
+      "tol_pct": 8.0,
+      "unit": "",
+      "value": 3242.0
+    },
+    "mcp_tool_schema_bytes": {
+      "direction": "lower_is_better",
+      "tol_pct": 5.0,
+      "unit": "",
+      "value": 4072.0
+    },
+    "mcp_tool_schema_tokens": {
+      "direction": "lower_is_better",
+      "tol_pct": 5.0,
+      "unit": "",
+      "value": 1338.0
+    },
+    "replay_recall_pct": {
+      "direction": "higher_is_better",
+      "tol_pct": 0.0,
+      "unit": "",
+      "value": 100.0
+    },
+    "replay_total_bytes": {
+      "direction": "lower_is_better",
+      "tol_pct": 10.0,
+      "unit": "",
+      "value": 859.0
+    },
+    "replay_total_tokens": {
+      "direction": "lower_is_better",
+      "tol_pct": 10.0,
+      "unit": "",
+      "value": 249.0
+    },
+    "word_recall_pct": {
+      "direction": "higher_is_better",
+      "tol_pct": 2.0,
+      "unit": "",
+      "value": 79.1
+    }
+  },
+  "schema_version": 1,
+  "updated_at": "2026-12-28T18:21:05+00:00"
+}

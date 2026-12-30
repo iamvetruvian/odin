@@ -1,0 +1,434 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WPT Core Conformance</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  #flex-box { display: flex; width: 200px; gap: 10px; }
+  #flex-box > div { flex: 1; height: 20px; }
+  #grid-box { display: grid; grid-template-columns: 40px 1fr 2fr; grid-template-rows: 20px 30px; gap: 6px; width: 202px; }
+  #cq-host { container-type: inline-size; width: 240px; }
+  #cq-child { width: 10px; }
+  @container (min-width: 200px) { #cq-child { width: 120px; } }
+  #custom-var-host { --accent: rgb(18, 52, 86); color: var(--accent); }
+</style>
+<body>
+<div id="dom-root"></div>
+<div id="flex-box"><div>a</div><div>b</div></div>
+<div id="grid-box"><div id="g1"></div><div id="g2"></div><div id="g3"></div><div id="g4"></div></div>
+<div id="cq-host"><div id="cq-child"></div></div>
+<div id="custom-var-host">x</div>
+<canvas id="cv" width="40" height="40"></canvas>
+<script>
+const __wptResults = [];
+function testCase(id, fn) {
+  try {
+    const r = fn();
+    if (r === true) __wptResults.push({ id, status: 'PASS', detail: '' });
+    else __wptResults.push({ id, status: 'FAIL', detail: String(r) });
+  } catch (e) {
+    __wptResults.push({ id, status: 'FAIL', detail: (e && e.message) ? e.message : String(e) });
+  }
+}
+async function asyncTestCase(id, fn) {
+  try {
+    const r = await fn();
+    if (r === true) __wptResults.push({ id, status: 'PASS', detail: '' });
+    else __wptResults.push({ id, status: 'FAIL', detail: String(r) });
+  } catch (e) {
+    __wptResults.push({ id, status: 'FAIL', detail: (e && e.message) ? e.message : String(e) });
+  }
+}
+
+window.__runWptCore = async () => {
+  __wptResults.length = 0;
+
+  // DOM tree & querySelector
+  testCase('dom/query-selector-complex', () => {
+    const r = document.getElementById('dom-root');
+    r.innerHTML = '<section data-k="1"><p class="hi">one</p><p class="hi two">two</p></section>';
+    return r.querySelectorAll('section[data-k="1"] > p.hi').length === 2 &&
+      r.querySelector('p.two').textContent === 'two';
+  });
+  testCase('dom/range-extract-contents', () => {
+    const p = document.createElement('p');
+    p.textContent = 'abcdef';
+    const rg = document.createRange();
+    rg.setStart(p.firstChild, 1);
+    rg.setEnd(p.firstChild, 4);
+    const frag = rg.extractContents();
+    return frag.textContent === 'bcd' && p.textContent === 'aef';
+  });
+  await asyncTestCase('dom/mutation-observer', async () => {
+    const el = document.createElement('div');
+    const seen = [];
+    const mo = new MutationObserver(recs => recs.forEach(r => seen.push(r.attributeName || r.type)));
+    mo.observe(el, { attributes: true, childList: true });
+    el.setAttribute('data-a', '1');
+    el.appendChild(document.createElement('span'));
+    await Promise.resolve();
+    await Promise.resolve();
+    mo.disconnect();
+    return seen.includes('data-a') && seen.includes('childList');
+  });
+  testCase('dom/shadow-dom-slots', () => {
+    const host = document.createElement('div');
+    const sr = host.attachShadow({ mode: 'open' });
+    sr.innerHTML = '<div><slot name="t"></slot></div>';
+    const kid = document.createElement('span');
+    kid.slot = 't';
+    kid.textContent = 'slotted';
+    host.appendChild(kid);
+    const assigned = sr.querySelector('slot').assignedNodes();
+    return assigned.length === 1 && assigned[0] === kid;
+  });
+  testCase('dom/custom-elements-upgrade', () => {
+    let connected = false;
+    class OdinWidget extends HTMLElement {
+      connectedCallback() { connected = true; }
+    }
+    customElements.define('odin-widget', OdinWidget);
+    const el = document.createElement('odin-widget');
+    document.body.appendChild(el);
+    const ok = connected && el instanceof OdinWidget;
+    el.remove();
+    return ok;
+  });
+
+  // Events
+  testCase('events/capture-target-bubble-order', () => {
+    const log = [];
+    const outer = document.createElement('div');
+    const inner = document.createElement('button');
+    outer.appendChild(inner);
+    document.body.appendChild(outer);
+    outer.addEventListener('click', () => log.push('oc'), true);
+    inner.addEventListener('click', () => log.push('it'));
+    outer.addEventListener('click', () => log.push('ob'));
+    inner.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    outer.remove();
+    return log.join(',') === 'oc,it,ob' || `got ${log.join(',')}`;
+  });
+  testCase('events/composed-boundary', () => {
+    const host = document.createElement('div');
+    const sr = host.attachShadow({ mode: 'open' });
+    const btn = document.createElement('button');
+    sr.appendChild(btn);
+    let heardClosed = 0, heardOpen = 0;
+    host.addEventListener('e1', () => heardClosed++);
+    host.addEventListener('e2', () => heardOpen++);
+    btn.dispatchEvent(new CustomEvent('e1', { bubbles: true, composed: false }));
+    btn.dispatchEvent(new CustomEvent('e2', { bubbles: true, composed: true }));
+    return heardClosed === 0 && heardOpen === 1;
+  });
+  testCase('events/abort-controller-signal', () => {
+    const ac = new AbortController();
+    let fired = false;
+    ac.signal.addEventListener('abort', () => { fired = true; });
+    ac.abort('stop');
+    return ac.signal.aborted === true && fired && ac.signal.reason === 'stop';
+  });
+
+  // URL, Headers, Streams
+  testCase('url/parse-and-searchparams', () => {
+    const u = new URL('https://example.com:8443/a/b?x=1&y=2#frag');
+    u.searchParams.set('z', 'hello world');
+    return u.origin === 'https://example.com:8443' &&
+      u.pathname === '/a/b' && u.hash === '#frag' &&
+      u.searchParams.get('z') === 'hello world';
+  });
+  testCase('fetch/headers-case-insensitive', () => {
+    const h = new Headers({ 'Content-Type': 'text/plain' });
+    h.append('X-Test', 'a');
+    h.append('x-test', 'b');
+    return h.get('content-type') === 'text/plain' && h.get('X-TEST') === 'a, b';
+  });
+  await asyncTestCase('streams/readable-stream-read', async () => {
+    const rs = new ReadableStream({
+      start(c) { c.enqueue('he'); c.enqueue('mo'); c.close(); }
+    });
+    const r = rs.getReader();
+    const a = await r.read(), b = await r.read(), c = await r.read();
+    return a.value === 'he' && b.value === 'mo' && c.done === true;
+  });
+  testCase('encoding/text-encoder-decoder', () => {
+    const enc = new TextEncoder().encode('café ✓');
+    const dec = new TextDecoder().decode(enc);
+    return dec === 'café ✓' && enc.length === 9;
+  });
+
+  // CSSOM & Layout Geometry
+  testCase('css/flex-geometry', () => {
+    const kids = document.querySelectorAll('#flex-box > div');
+    const r0 = kids[0].getBoundingClientRect(), r1 = kids[1].getBoundingClientRect();
+    return Math.abs(r0.width - 95) < 1 && Math.abs(r1.left - (r0.right + 10)) < 1;
+  });
+  testCase('css/grid-geometry', () => {
+    const g1 = document.getElementById('g1').getBoundingClientRect();
+    const g2 = document.getElementById('g2').getBoundingClientRect();
+    const g3 = document.getElementById('g3').getBoundingClientRect();
+    return Math.abs(g1.width - 40) < 1 && Math.abs(g2.width - 50) < 1 && Math.abs(g3.width - 100) < 1;
+  });
+  testCase('css/container-query', () => {
+    const w = document.getElementById('cq-child').getBoundingClientRect().width;
+    return Math.abs(w - 120) < 1 || `width=${w}`;
+  });
+  testCase('css/custom-property-computed', () => {
+    const col = getComputedStyle(document.getElementById('custom-var-host')).color;
+    return col === 'rgb(18, 52, 86)' || `color=${col}`;
+  });
+
+  // Canvas 2D
+  testCase('canvas/2d-fill-and-readback', () => {
+    const cv = document.getElementById('cv');
+    const ctx = cv.getContext('2d');
+    ctx.fillStyle = 'rgb(200, 40, 80)';
+    ctx.fillRect(5, 5, 10, 10);
+    const px = ctx.getImageData(8, 8, 1, 1).data;
+    return px[0] === 200 && px[1] === 40 && px[2] === 80 && px[3] === 255;
+  });
+
+  // Storage
+  testCase('storage/localstorage-roundtrip', () => {
+    localStorage.setItem('wpt_k', 'v123');
+    const ok = localStorage.getItem('wpt_k') === 'v123';
+    localStorage.removeItem('wpt_k');
+    return ok && localStorage.getItem('wpt_k') === null;
+  });
+
+  // SubtleCrypto
+  await asyncTestCase('crypto/sha256-vector', async () => {
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('abc')));
+    const hex = [...digest].map(b => b.toString(16).padStart(2, '0')).join('');
+    return hex === 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad' || hex;
+  });
+  await asyncTestCase('crypto/aes-gcm-roundtrip', async () => {
+    const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 128 }, true, ['encrypt', 'decrypt']);
+    const iv = new Uint8Array(12); iv[0] = 7;
+    const pt = new TextEncoder().encode('odin');
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, pt);
+    const back = new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct));
+    return back === 'odin';
+  });
+  await asyncTestCase('crypto/ecdsa-p256-sign-verify', async () => {
+    const kp = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+    const msg = new TextEncoder().encode('verify-me');
+    const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, kp.privateKey, msg);
+    const good = await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, kp.publicKey, sig, msg);
+    const bad = await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, kp.publicKey, sig, new TextEncoder().encode('tampered'));
+    return good === true && bad === false;
+  });
+
+  // Upstream 0.6.2-0.6.4 regression checks
+  testCase('dom/body-outerhtml-replaces-body', () => {
+    const t = document.implementation.createHTMLDocument('');
+    t.head.remove();
+    t.body.outerHTML = '<svg><g></g></svg>';
+    const got = t.documentElement.outerHTML;
+    return got === '<html><head></head><body><svg><g></g></svg></body></html>' || got;
+  });
+  testCase('dom/custom-elements-targeted-upgrade', () => {
+    const host = document.createElement('div');
+    host.innerHTML = '<w-ce-item id="w1"><w-ce-item id="w2"></w-ce-item><w-ce-part id="w3"></w-ce-part></w-ce-item>';
+    document.body.appendChild(host);
+    const heard = [];
+    customElements.define('w-ce-item', class extends HTMLElement {
+      constructor() {
+        super();
+        heard.push('new' + this.id);
+        if (!customElements.get('w-ce-part')) {
+          customElements.define('w-ce-part', class extends HTMLElement {
+            connectedCallback() { heard.push('in' + this.id); }
+          });
+        }
+      }
+      connectedCallback() { heard.push('in' + this.id); }
+    });
+    host.remove();
+    const got = heard.join(' ');
+    return got === 'new' + 'w1 inw3 inw1 neww2 inw2' || got;
+  });
+  testCase('dom/live-class-collection-and-insertrow', () => {
+    const wrap = document.createElement('div');
+    const live = wrap.getElementsByClassName('dyn');
+    for (let i = 0; i < 5; i++) {
+      const s = document.createElement('span');
+      if (i % 2 === 0) s.className = 'dyn';
+      wrap.appendChild(s);
+    }
+    const len1 = live.length;
+    live[0].className = '';
+    const len2 = live.length;
+    const tbl = document.createElement('table');
+    const r0 = tbl.insertRow(-1); r0.id = 'r0';
+    const r1 = tbl.insertRow(-1); r1.id = 'r1';
+    const r2 = tbl.insertRow(-1); r2.id = 'r2';
+    const order = [...tbl.rows].map(r => r.id).join(',');
+    return (len1 === 3 && len2 === 2 && order === 'r0,r1,r2') || `${len1}/${len2}/${order}`;
+  });
+  await asyncTestCase('dom/mutation-observer-multi', async () => {
+    const box = document.createElement('div');
+    const child = document.createElement('span');
+    box.appendChild(child);
+    const hits = [[], [], []];
+    const mos = hits.map(arr => new MutationObserver(recs => recs.forEach(r => arr.push(r.attributeName || r.type))));
+    mos[0].observe(box, { attributes: true, subtree: true, childList: true });
+    mos[1].observe(child, { attributes: true, attributeFilter: ['data-k'] });
+    mos[2].observe(box, { childList: true });
+    child.setAttribute('data-k', '1');
+    child.setAttribute('data-x', '2');
+    child.remove();
+    await Promise.resolve();
+    await Promise.resolve();
+    mos.forEach(m => m.disconnect());
+    return hits[0].includes('data-k') && hits[0].includes('childList') &&
+      hits[1].includes('data-k') && !hits[1].includes('data-x') &&
+      hits[2].includes('childList');
+  });
+  testCase('css/move-style-cascade-order', () => {
+    const s1 = document.createElement('style');
+    const s2 = document.createElement('style');
+    s1.textContent = '#mv-target { width: 10px; }';
+    s2.textContent = '#mv-target { width: 20px; }';
+    const el = document.createElement('div');
+    el.id = 'mv-target';
+    document.body.append(s1, s2, el);
+    const w1 = getComputedStyle(el).width;
+    document.body.append(s1);
+    const w2 = getComputedStyle(el).width;
+    document.body.append(s2);
+    const w3 = getComputedStyle(el).width;
+    s1.remove(); s2.remove(); el.remove();
+    return (w1 === '20px' && w2 === '10px' && w3 === '20px') || `${w1}/${w2}/${w3}`;
+  });
+  testCase('css/adopted-stylesheets-reorder', () => {
+    const a = new CSSStyleSheet();
+    const b = new CSSStyleSheet();
+    a.replaceSync('#ad-target { width: 30px; }');
+    b.replaceSync('#ad-target { width: 40px; }');
+    const el = document.createElement('div');
+    el.id = 'ad-target';
+    document.body.appendChild(el);
+    document.adoptedStyleSheets = [a, b];
+    const w1 = getComputedStyle(el).width;
+    document.adoptedStyleSheets = [b, a];
+    const w2 = getComputedStyle(el).width;
+    document.adoptedStyleSheets = [];
+    el.remove();
+    return (w1 === '40px' && w2 === '30px') || `${w1}/${w2}`;
+  });
+  testCase('css/details-flex-anonymous-block', () => {
+    const d = document.createElement('details');
+    d.open = true;
+    d.style.cssText = 'display:flex;width:200px';
+    d.innerHTML = '<summary style="display:block;flex:none;width:40px;height:20px">S</summary><span id="dt-a" style="display:inline-block;width:30px;height:20px"></span><span id="dt-b" style="display:inline-block;width:30px;height:20px"></span>';
+    document.body.appendChild(d);
+    const a = d.querySelector('#dt-a').getBoundingClientRect();
+    const b = d.querySelector('#dt-b').getBoundingClientRect();
+    d.remove();
+    return (Math.abs(a.width - 30) < 1 && Math.abs(b.width - 30) < 1 && Math.abs(b.top - a.top) < 1 && Math.abs(b.left - a.right) < 1) || `${a.left},${a.top},${a.width} ${b.left},${b.top},${b.width}`;
+  });
+  testCase('css/grid-repeat-subpixel-span', () => {
+    const g = document.createElement('div');
+    g.style.cssText = 'display:grid;grid-template-columns:repeat(3,1fr);width:100px';
+    g.innerHTML = '<div id="gr-a" style="grid-column:1 / span 2;height:10px"></div><div id="gr-b" style="height:10px"></div>';
+    document.body.appendChild(g);
+    const a = g.querySelector('#gr-a').getBoundingClientRect();
+    const b = g.querySelector('#gr-b').getBoundingClientRect();
+    g.remove();
+    return (Math.abs((a.width + b.width) - 100) < 0.5 && Math.abs(a.width - 2 * b.width) < 1.5) || `a=${a.width} b=${b.width}`;
+  });
+  testCase('css/content-visibility-auto-measure', () => {
+    const host = document.createElement('div');
+    host.style.cssText = 'content-visibility:auto;contain-intrinsic-size:100px 50px;width:100px';
+    const inner = document.createElement('div');
+    inner.style.cssText = 'width:80px;height:40px';
+    host.appendChild(inner);
+    document.body.appendChild(host);
+    const r = inner.getBoundingClientRect();
+    host.remove();
+    return (Math.abs(r.width - 80) < 1 && Math.abs(r.height - 40) < 1) || `${r.width}x${r.height}`;
+  });
+  testCase('scroll/hidden-target-no-jump-to-top', () => {
+    document.body.style.minHeight = '4000px';
+    const hiddenEl = document.createElement('p');
+    hiddenEl.hidden = true;
+    document.body.appendChild(hiddenEl);
+    scrollTo(0, 1000);
+    hiddenEl.scrollIntoView();
+    const y1 = scrollY;
+    scrollTo(0, 1000);
+    document.createElement('p').scrollIntoView();
+    const y2 = scrollY;
+    hiddenEl.remove();
+    document.body.style.minHeight = '';
+    scrollTo(0, 0);
+    return (y1 === 1000 && y2 === 1000) || `y1=${y1} y2=${y2}`;
+  });
+  testCase('dom/aria-notify-available', () => {
+    const btn = document.createElement('button');
+    document.body.appendChild(btn);
+    const sigOk = document.ariaNotify?.length === 1 && btn.ariaNotify?.length === 1;
+    const throwsOk = [
+      () => btn.ariaNotify(),
+      () => btn.ariaNotify('X', 1),
+      () => document.ariaNotify('X', { priority: 'low' }),
+    ].every(fn => { try { fn(); return false; } catch (e) { return e instanceof TypeError; } });
+    document.ariaNotify('Saved', null);
+    btn.ariaNotify('Offline', { priority: 'high' });
+    btn.remove();
+    return (sigOk && throwsOk) || `sigOk=${sigOk} throwsOk=${throwsOk}`;
+  });
+  testCase('webgl/unused-uniform-inactive', () => {
+    const c = document.createElement('canvas');
+    c.width = 16; c.height = 16;
+    const gl = c.getContext('webgl2');
+    if (!gl) return 'no webgl2 context';
+    const mk = (type, src) => {
+      const sh = gl.createShader(type);
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      return sh;
+    };
+    const prog = gl.createProgram();
+    gl.attachShader(prog, mk(gl.VERTEX_SHADER, '#version 300 es\nin vec4 at; void main() { gl_Position = at; }'));
+    gl.attachShader(prog, mk(gl.FRAGMENT_SHADER, '#version 300 es\nprecision highp float; uniform float used_u, dead_u, branch_u; out vec4 o; float deadFn() { return dead_u; } void main() { if (false) o = vec4(branch_u); else o = vec4(used_u); }'));
+    gl.linkProgram(prog);
+    const count = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS);
+    const names = [];
+    for (let i = 0; i < count; i++) names.push(gl.getActiveUniform(prog, i).name);
+    return (names.length === 1 && names[0] === 'used_u') || names.join(',');
+  });
+  testCase('webgl/nan-vertex-clipped', () => {
+    const c = document.createElement('canvas');
+    c.width = 16; c.height = 16;
+    const gl = c.getContext('webgl');
+    if (!gl) return 'no webgl context';
+    const mk = (type, src) => {
+      const sh = gl.createShader(type);
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      return sh;
+    };
+    const prog = gl.createProgram();
+    gl.attachShader(prog, mk(gl.VERTEX_SHADER, 'attribute vec2 p; void main() { gl_Position = vec4(p, 0.0, 1.0); }'));
+    gl.attachShader(prog, mk(gl.FRAGMENT_SHADER, 'void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }'));
+    gl.linkProgram(prog);
+    gl.useProgram(prog);
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, NaN, 1, -1, -1, 1, -1, Infinity, 1]), gl.STATIC_DRAW);
+    const loc = gl.getAttribLocation(prog, 'p');
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    gl.clearColor(0.0, 0.5, 1.0, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+    const px = new Uint8Array(4);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    return (px[0] === 0 && Math.abs(px[1] - 128) <= 2 && px[2] === 255) || `px=${[...px].join(',')}`;
+  });
+
+  return JSON.stringify(__wptResults);
+};
+</script>
+</body>

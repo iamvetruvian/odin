@@ -1,0 +1,25 @@
+/// Microbenchmark for WebAssembly interpreter execution (`caps: []`, no `page.Page`).
+namespace wasm
+
+priv const BENCH_WASM_B64: str = "AGFzbQEAAAABIQZgAn9/AX9gAX8Bf2ADf39/AX9gAX4BfmABfAJ/fGAAAAIMAQRwYWdlA2FzawABAwoJAAACAwABBAEFBAQBcAAEBQQBAQECBgYBfwFBAAsHSwoFYnl0ZXMCAAVjb3VudAMABXRhYmxlAQAEcGljawADA2ZhYwAEA3N1bQAFBXR3aWNlAAYFcGFydHMABwRncm93AAgFbmV2ZXIACQkJAQBBAAsDAQIACocBCQcAIAAgAWoLBwAgACABawsLACABIAIgABEAAAsVACAAUAR+QgEFIAAgAEIBfRAEfgsLKwEBfwJAA0AgAUUNASACIAAtAABqIQIgAEEBaiEAIAFBAWshAQwACwsgAgsQACMAQQFqJAAgABAAQQJsCwsAIACqIAAgAJ2hCwYAIABAAAsDAAALCwoBAEEICwRoZW1v"
+
+pub fn bench_wasm_exec(mut b: std.perf.Bencher) -> u64 {
+    let s = Store.new(0)
+    let vm = js.Vm.new()
+    let m = (try s.compile(url.base64(BENCH_WASM_B64) ?? [], Extras {})).ok() ?? return 0
+    let x = s.add_instance(m)
+    let ask = s.add_outside(x, s.number_of([.I32], [.I32]), 0)
+    if (try s.instantiate(mut vm, x, [.Func(ask)])).is_err() { return 0 }
+    if (try s.fill(mut vm, x)).is_err() { return 0 }
+    let k = s.modules[0].exports.find_index({ e => e.name == "fac" }) ?? return 0
+    let .Func(fn_idx) = s.modules[0].exports[k].what else { return 0 }
+    let func = s.instances[0].funcs[fn_idx]
+    let n: u64 = 0
+    while b.step() {
+        s.fuel = 10000
+        let at = (try s.begin(func, [20])).ok() ?? return n
+        while s.go_on(mut vm) is .Tired { s.fuel = 10000 }
+        n = n.wrapping_add(s.at(at))
+    }
+    n
+}

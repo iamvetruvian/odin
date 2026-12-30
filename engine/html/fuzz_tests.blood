@@ -1,0 +1,56 @@
+/// Structure-aware native PRNG fuzzer for streaming HTML5 parsing invariance (`caps: []`).
+namespace htm
+
+@overflow(wrap)
+priv fn fz_step(x: u64) -> u64 {
+    let v = if x == 0 { 0x9e3779b97f4a7c15 } else { x }
+    let a = v ^ (v << 13)
+    let b = a ^ (a >> 7)
+    b ^ (b << 17)
+}
+
+priv const FZ_ASCII: str = "abcxyz012<>/=\"'&;!- \t\n"
+
+priv fn fz_parse_chunked(text: str, step: u64) -> str {
+    let d = dom.Dom.new()
+    let p = Parser.new()
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min(at + step, text.len())
+        while end < text.len() && !text.is_char_boundary(end) { end += 1 }
+        p.feed(text[at..end])
+        while p.run(mut d, true) is .Script(_) {}
+        at = end
+    }
+    p.end()
+    while p.run(mut d, true) is .Script(_) {}
+    serialize(d, dom.DOCUMENT, false)
+}
+
+test "fuzz HTML parser preserves chunk-boundary invariance and never traps" (seed: u64) {
+    let parts = ["<!doctype html>", "<div>", "</div>", "<b>", "<i>", "</b>", "</i>", "<table>", "<tr>", "<td>", "</table>", "<svg>", "<rect/>", "</svg>", "<script>", "</script>", "<!--", "-->", "&amp;", "<p>", "x"]
+    let rng = fz_step(seed)
+    for _ in 0..25 {
+        let html = ""
+        rng = fz_step(rng)
+        let count = (rng % 12) + 1
+        for _ in 0..count {
+            rng = fz_step(rng)
+            if (rng & 1) == 0 {
+                rng = fz_step(rng)
+                html.push(parts[rng % parts.len()])
+            } else {
+                rng = fz_step(rng)
+                let slen = (rng % 8) + 1
+                for _ in 0..slen {
+                    rng = fz_step(rng)
+                    let idx = rng % FZ_ASCII.len()
+                    html.push(FZ_ASCII[idx..idx + 1])
+                }
+            }
+        }
+        let whole = fz_parse_chunked(html, html.len() + 1)
+        let by_three = fz_parse_chunked(html, 3)
+        assert whole == by_three
+    }
+}

@@ -1,0 +1,7 @@
+.blood/
+/odin
+*.o
+.harness-cache/
+harness/out/
+__pycache__/
+*.pyc

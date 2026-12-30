@@ -1,0 +1,341 @@
+#data
+<!doctype html><p>Hello</p>
+#errors
+#document
+| <!DOCTYPE html>
+| <html>
+|   <head>
+|   <body>
+|     <p>
+|       "Hello"
+
+#data
+<b><i></b></i>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <b>
+|       <i>
+
+#data
+<p>1<b>2<i>3</b>4</i>5</p>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <p>
+|       "1"
+|       <b>
+|         "2"
+|         <i>
+|           "3"
+|       <i>
+|         "4"
+|       "5"
+
+#data
+<table>foo<tr><td>bar</table>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     "foo"
+|     <table>
+|       <tbody>
+|         <tr>
+|           <td>
+|             "bar"
+
+#data
+<table><tr><td>1<td>2<tr><td>3</table>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <table>
+|       <tbody>
+|         <tr>
+|           <td>
+|             "1"
+|           <td>
+|             "2"
+|         <tr>
+|           <td>
+|             "3"
+
+#data
+<div class=a id=x><br><hr><img src=i.png alt=ok></div>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <div>
+|       class="a"
+|       id="x"
+|       <br>
+|       <hr>
+|       <img>
+|         alt="ok"
+|         src="i.png"
+
+#data
+<p>&amp;&lt;&gt;&quot;&#39;&#x41;&#66;</p>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <p>
+|       "&<>"'AB"
+
+#data
+<textarea><b>raw</b></textarea>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <textarea>
+|       "<b>raw</b>"
+
+#data
+<title><i>text</i></title>
+#errors
+#document
+| <html>
+|   <head>
+|     <title>
+|       "<i>text</i>"
+|   <body>
+
+#data
+<style>p > b { color: red }</style>
+#errors
+#document
+| <html>
+|   <head>
+|     <style>
+|       "p > b { color: red }"
+|   <body>
+
+#data
+<svg><rect width=10 height=20 viewBox="0 0 10 20"/></svg>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <svg svg>
+|       <svg rect>
+|         height="20"
+|         viewBox="0 0 10 20"
+|         width="10"
+
+#data
+<math><mi>x</mi><mo>+</mo><mn>1</mn></math>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <math math>
+|       <math mi>
+|         "x"
+|       <math mo>
+|         "+"
+|       <math mn>
+|         "1"
+
+#data
+<template><div>inside</div></template>
+#errors
+#document
+| <html>
+|   <head>
+|     <template>
+|       content
+|         <div>
+|           "inside"
+|   <body>
+
+#data
+<ul><li>one<li>two<ul><li>sub</ul></ul>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <ul>
+|       <li>
+|         "one"
+|       <li>
+|         "two"
+|         <ul>
+|           <li>
+|             "sub"
+
+#data
+<p>one<p>two<div>three</div>four
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <p>
+|       "one"
+|     <p>
+|       "two"
+|     <div>
+|       "three"
+|     "four"
+
+#data
+<!doctype html><!--><div>ok</div>
+#errors
+#document
+| <!DOCTYPE html>
+| <!--  -->
+| <html>
+|   <head>
+|   <body>
+|     <div>
+|       "ok"
+
+#data
+<select><option>a<option>b<optgroup label=g><option>c</optgroup></select>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <select>
+|       <option>
+|         "a"
+|       <option>
+|         "b"
+|       <optgroup>
+|         label="g"
+|         <option>
+|           "c"
+
+#data
+<p title="a&amp;b" data-z=1 data-a=2>x</p>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <p>
+|       data-a="2"
+|       data-z="1"
+|       title="a&b"
+|       "x"
+
+#data
+<a href="1">one<a href="2">two</a></a>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <a>
+|       href="1"
+|       "one"
+|     <a>
+|       href="2"
+|       "two"
+
+#data
+<table><colgroup><col><col></colgroup><tbody><tr><td>a</td></tr></tbody></table>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <table>
+|       <colgroup>
+|         <col>
+|         <col>
+|       <tbody>
+|         <tr>
+|           <td>
+|             "a"
+
+#data
+<form><p>a</p><form><p>b</p></form></form>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <form>
+|       <p>
+|         "a"
+|       <p>
+|         "b"
+
+#data
+<noscript><meta charset="utf-8"></noscript>
+#errors
+#document
+| <html>
+|   <head>
+|     <noscript>
+|       "<meta charset="utf-8">"
+|   <body>
+
+#data
+<dl><dt>k<dd>v<dt>k2<dd>v2</dl>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <dl>
+|       <dt>
+|         "k"
+|       <dd>
+|         "v"
+|       <dt>
+|         "k2"
+|       <dd>
+|         "v2"
+
+#data
+<pre>
+hello</pre>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <pre>
+|       "hello"
+
+#data
+<script><!--<script></script>--></script>
+#errors
+#document
+| <html>
+|   <head>
+|     <script>
+|       "<!--<script></script>-->"
+|   <body>
+
+#data
+<x-custom a="1"><span>hi</span></x-custom>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <x-custom>
+|       a="1"
+|       <span>
+|         "hi"

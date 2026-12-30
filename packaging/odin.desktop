@@ -1,0 +1,22 @@
+[Desktop Entry]
+Type=Application
+Name=Odin
+GenericName=Web Browser
+Comment=Soaring through the internet!
+Exec=odin %U
+Icon=odin
+Terminal=false
+Categories=Network;WebBrowser;
+Keywords=web;internet;browser;html;pdf;
+MimeType=text/html;application/xhtml+xml;application/pdf;x-scheme-handler/http;x-scheme-handler/https;
+StartupNotify=true
+StartupWMClass=Odin
+Actions=new-window;private;
+
+[Desktop Action new-window]
+Name=New Window
+Exec=odin --new-window
+
+[Desktop Action private]
+Name=New Private Window
+Exec=odin --private

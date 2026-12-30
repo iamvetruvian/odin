@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "size": "320x240",
+  "hashes": {
+    "golden_ahem_typography": "2cbda94b62c07a4da64f2c086c2a8862772e662732d7086e21f82591902faa9a",
+    "golden_canvas2d": "4fa1d8a5c6c68cff7240aee7a8cd5a00025f5bd93c97d2c65336cc0b7457254b",
+    "golden_clip_blend": "3152c2ac665ff4bf2e413e18b9859e9e2c302f5a443116e063470e10ba224a80",
+    "golden_dark_scheme": "022e2623c7c8bc88c324f1c7a00dbb6a506ca04f58503f253ef462424c2e91d8",
+    "golden_gradients_shadow": "7de3b71dbee9d450d63023cb82e8dd76f9a97d397ffb386c5b08245b022084f6",
+    "golden_svg_paths": "a5297007023b761781abf398de552aab484ae0178d97e2f2a8e0b0e6d3ae6389"
+  }
+}

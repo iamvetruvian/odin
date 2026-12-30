@@ -1,0 +1,26 @@
+/// Microbenchmark for 2D rasterization: rects, rounded rects, paths, clips, gradients (`caps: []`).
+namespace paint
+
+pub fn bench_paint_raster(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 0
+    while b.step() {
+        let c = Canvas.new(320, 240)
+        c.clear(css.Color { rgba: 0x0F17_2AFF })
+        let grad = Brush.Linear {
+            x0: 0.0, y0: 0.0, x1: 320.0, y1: 240.0,
+            ramp: Ramp {
+                stops: [(0.0, [236.0, 72.0, 153.0, 255.0]), (1.0, [6.0, 182.0, 212.0, 255.0])],
+                spread: .Pad,
+            },
+        }
+        c.fill_rounded(Rect { x: 20.0, y: 20.0, w: 140.0, h: 120.0 }, Radii { x: [16.0; 4], y: [16.0; 4] }, grad)
+        c.save()
+        c.clip_rect(Rect { x: 100.0, y: 60.0, w: 180.0, h: 150.0 })
+        let p = Path.new()
+        p.add_ellipse(190.0, 130.0, 70.0, 50.0)
+        c.fill_path(p, .NonZero, .Color(css.Color { rgba: 0xF59E_0BCC }))
+        c.restore()
+        n += c.bitmap.pixels[130 * 320 + 190].to_u64()
+    }
+    n
+}

@@ -1,0 +1,43 @@
+/// Structure-aware `std.Tape` fuzzer for GLSL preprocessor, parser, compiler, and VM (`caps: []`).
+namespace gl
+
+priv const FUZZ_LIMITS: Limits = Limits { attributes: 16, vertex_uniforms: 256, fragment_uniforms: 256, varyings: 15, units: 16, colors: 4 }
+
+test "fuzz GLSL preprocessor, parser and shader VM never trap" (seed: u64, mut t: std.Tape) {
+    let is_frag = t.bool()
+    let ver: u32 = if t.bool() { 300 } else { 100 }
+    let src = if t.bool() {
+        let a = t.int_span(-100, 100)
+        let b = t.int_span(-100, 100)
+        let header = if ver == 300 { "#version 300 es\nprecision mediump float; out vec4 color;\n" } else { "precision mediump float;\n" }
+        let out_name = if ver == 300 { "color" } else { "gl_FragColor" }
+        let op = match t.pick(4) { 0 => "+", 1 => "-", 2 => "*", _ => "/" }
+        "${header}void main() { float x = float($a); float y = float($b); $out_name = vec4(x $op (y == 0.0 ? 1.0 : y), 0.5, 1.0, 1.0); }"
+    } else {
+        t.ascii(96)
+    }
+    match try read_shader(src, is_frag, ver, ["GL_OES_standard_derivatives"], FUZZ_LIMITS) {
+        .Ok(s) => {
+            if is_frag {
+                let homes = Vec.filled<Home>(s.symbols.len(), .Nowhere)
+                for i in 0..s.symbols.len() {
+                    if s.symbols[i].role == .Color { homes[i] = .At(own_spot(0, NONE)) }
+                }
+                match try make_stage(s, homes, 4) {
+                    .Ok(stage) => {
+                        let regs = Vec.filled<Reg>(stage.regs.to_u64(), EMPTY)
+                        for f in stage.fills { regs[f.r] = filled(f.value) }
+                        let course = Course { killed: EMPTY, covered: filled(0xFFFF_FFFF), fuel: 2000 }
+                        let _ = run(stage.setup, mut regs, [], Seen.default(), [], mut course)
+                        let _ = run(stage.code, mut regs, [], Seen.default(), [], mut course)
+                        assert regs.len() == stage.regs.to_u64()
+                    }
+                    .Err(w) => assert w.text.len() > 0 || w.line >= 0
+                }
+            } else {
+                assert s.symbols.len() >= 0
+            }
+        }
+        .Err(w) => assert w.text.len() > 0 || w.line >= 0
+    }
+}

@@ -1,0 +1,47 @@
+/// Structure-aware `std.Tape` fuzzer for Web Audio graph, param schedules, and FFT (`caps: []`).
+namespace audio
+
+priv fn fz_param(value: f32) -> Param { Param.new(value, -1.0e9, 1.0e9, true) }
+
+test "fuzz audio graph routing, params and run never trap" (seed: u64, mut t: std.Tape) {
+    let channels: u32 = (t.pick(2) + 1).to_u32()
+    let g = Graph.new(48000.0, channels)
+    let added: Vec<u32> = [0]
+    let n_nodes = t.pick(5) + 1
+    for _ in 0..n_nodes {
+        let kind: Kind = match t.pick(4) {
+            0 => .Tone
+            1 => .Gain
+            2 => .Delay
+            _ => .Constant
+        }
+        let params: Vec<Param> = match kind {
+            .Tone => {
+                let p = fz_param((t.uint_span(20, 4000)).to_f32())
+                let _ = p.schedule(Event { how: .Line, time: 0.005, value: 440.0 }, 0.0)
+                [p, fz_param(0.0)]
+            }
+            .Gain => [fz_param((t.uint_span(0, 100)).to_f32() / 100.0)]
+            .Delay => [fz_param(0.01)]
+            _ => [fz_param(0.25)]
+        }
+        let numbers: Vec<f64> = match kind {
+            .Delay => [1.0]
+            _ => []
+        }
+        let id = g.add(Node { kind, params, numbers, start: 0.0, stop: 0.02, inputs: [[]] })
+        added.push(id)
+    }
+    let edges = t.pick(6)
+    for _ in 0..edges {
+        let from = added[t.pick(added.len())]
+        let to = added[t.pick(added.len())]
+        if from != 0 { g.connect(Link { node: from, output: 0 }, to, 0, false) }
+    }
+    let _ = g.run(256, [])
+    let f = Fourier.new(64)
+    let re = Vec.filled(64, 0.25f32)
+    let im = Vec.filled(64, 0.0f32)
+    f.run(mut re, mut im, t.bool())
+    assert g.frame >= 256 && re.len() == 64
+}

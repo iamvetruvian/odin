@@ -1,0 +1,28 @@
+# Checks and tests what is on main, and what somebody who may push wants to try, as a branch try/NAME. Not `blood lint`, whose advice is for a person to weigh, and nothing for pull requests: a person reads them first.
+name: ci
+on:
+  push:
+    branches: [main, "try/**"]
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.ref == 'refs/heads/main' && '["ubuntu-24.04", "ubuntu-24.04-arm"]' || '["ubuntu-24.04"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The compiler and the tests take more than the 16 GB of these machines at one moment.
+      - run: (sudo fallocate -l 20G /mnt/room || sudo fallocate -l 12G /mnt/room) && sudo chmod 600 /mnt/room && sudo mkswap -q /mnt/room && sudo swapon /mnt/room
+      - run: sh .github/blood.sh
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood test --timeout 90

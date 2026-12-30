@@ -1,0 +1,48 @@
+/// Microbenchmark for flexbox and CSS grid layout (`caps: []`, no `page.Page`).
+namespace layout
+
+priv const BENCH_LAYOUT_CSS: str = r#"
+body { margin: 0; font-size: 16px; }
+.grid { display: grid; grid-template-columns: 120px 1fr 1fr; gap: 10px; width: 640px; }
+.flex { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px; }
+.item { flex: 1; height: 24px; }
+"#
+
+pub fn bench_layout_flex_grid(mut b: std.perf.Bencher) -> u64 {
+    let d = dom.Dom.new()
+    let html = d.new_element("html")
+    let head = d.new_element("head")
+    let st = d.new_element("style")
+    let body = d.new_element("body")
+    let grid = d.new_element("div")
+    d.set_attr(grid, "class", "grid")
+    d.append(dom.DOCUMENT, html)
+    d.append(html, head)
+    d.append(head, st)
+    d.append(html, body)
+    d.append(body, grid)
+    for _ in 0..18u64 {
+        let flex = d.new_element("div")
+        d.set_attr(flex, "class", "flex")
+        for _ in 0..3u64 {
+            let item = d.new_element("div")
+            d.set_attr(item, "class", "item")
+            let tx = d.new_text("cell")
+            d.append(item, tx)
+            d.append(flex, item)
+        }
+        d.append(grid, flex)
+    }
+    let view = css.Viewport { width: 800.0, height: 600.0, scale: 1.0, dark: false, reduced_motion: false, touch: false, print: false }
+    let fonts = font.Fonts.new()
+    let c = css.Css.new()
+    c.add_sheet(mut d, st, BENCH_LAYOUT_CSS, "https://bench.example/")
+    let _ = c.update(mut d, mut fonts, view)
+    let images = Images.new()
+    let n: u64 = 0
+    while b.step() {
+        let tree = layout(d, c, mut fonts, images, view)
+        n += tree.boxes.len()
+    }
+    n
+}

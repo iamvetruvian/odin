@@ -1,0 +1,61 @@
+/// The settings are a tab that the window draws, like an empty one. No address leads there, so neither a website nor an agent gets to them.
+/// Whoever has somebody beside them, or shares their screen, may not want a new tab to list their bookmarks and where they often go: then the profile has `off` in
+/// the text file `places`.
+namespace odin
+
+/// Shows them in the tab of this window that has them, or in the place of an empty one, or in a new one.
+pub fn Browser.show_settings(mut b: Browser, window: u32) needs { Machine } {
+    let i = b.tabs.find_index({ t => t.window == window && t.is_settings() }) ?? b.tabs.find_index({ t => t.id == b.active_in(window) && t.is_fresh() }) ?? b.tabs.len()
+    let id = if i < b.tabs.len() { b.tabs[i].id } else { b.open_tab("about:blank", true, 0, 0, window) }
+    b.select(id)
+    if b.tab(id) is .Some(t) { b.tabs[t].has_settings = true }
+    b.news.push(.Tabs)
+}
+
+fn lists_places_in(folder: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.read_text("$folder/places") ?? "").trim() != "off" }
+
+pub fn Browser.list_places(mut b: Browser, on: bool) needs { Machine } {
+    b.profile.lists_places = on
+    if b.profile.own != "" { b.keep("${b.profile.own}/places", std.bytes.of_str(if on { "on\n" } else { "off\n" })) }
+}
+
+fn trimmed_in(folder: str, name: str) -> str needs { std.sys.Fs } { (std.sys.Fs.read_text("$folder/$name") ?? "").trim().clone() }
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)) is .Ok(s) && s.kind is .Dir }
+
+/// Active default download folder (custom if set, otherwise OS Downloads).
+pub fn Browser.download_dir(b: Browser) -> str needs { std.sys.Env, std.sys.Fs, Win32 } {
+    if b.profile.download_dir != "" { b.profile.download_dir.clone() } else { user_downloads() }
+}
+
+pub fn Browser.set_download_dir(mut b: Browser, path: str) needs { Machine } {
+    if b.is_private() { return }
+    let clean = path.trim().clone()
+    if clean == "" { return }
+    b.profile.download_dir = clean.clone()
+    if b.profile.own != "" { b.keep("${b.profile.own}/download-dir", std.bytes.of_str("$clean\n")) }
+}
+
+pub fn Browser.ask_download(b: Browser) -> bool { b.profile.ask_download }
+
+pub fn Browser.set_ask_download(mut b: Browser, on: bool) needs { Machine } {
+    if b.is_private() { return }
+    b.profile.ask_download = on
+    if b.profile.own != "" { b.keep("${b.profile.own}/ask-download", std.bytes.of_str(if on { "on\n" } else { "off\n" })) }
+}
+
+/// Initial folder for Save-As dialogs: last chosen save folder if it still exists, otherwise `download_dir()`.
+pub fn Browser.save_as_folder(b: Browser) -> str needs { std.sys.Env, std.sys.Fs, Win32 } {
+    if b.profile.save_dir != "" && is_dir(b.profile.save_dir) { return b.profile.save_dir.clone() }
+    let def = b.download_dir()
+    if is_dir(def) { def } else { user_downloads() }
+}
+
+/// Remembers the parent folder of a confirmed Save-As path (never persisted in Private windows).
+pub fn Browser.note_save_dir(mut b: Browser, file_path: str) needs { Machine } {
+    if b.is_private() || b.profile.own == "" { return }
+    let parent = (std.path.parent(file_path) ?? "").trim().clone()
+    if parent == "" { return }
+    b.profile.save_dir = parent.clone()
+    b.keep("${b.profile.own}/save-dir", std.bytes.of_str("$parent\n"))
+}

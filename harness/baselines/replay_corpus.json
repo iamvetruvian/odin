@@ -1,0 +1,40 @@
+{
+  "git_sha": "743c53d5c407",
+  "kind": "metrics",
+  "machine": "linux-x86_64",
+  "mem_metric": "rss",
+  "metrics": {
+    "adblock_marker_pct": {
+      "direction": "higher_is_better",
+      "tol_pct": 0.0,
+      "unit": "",
+      "value": 100.0
+    },
+    "load_median_ms": {
+      "direction": "lower_is_better",
+      "tol_pct": 25.0,
+      "unit": "",
+      "value": 10.15
+    },
+    "load_p95_ms": {
+      "direction": "lower_is_better",
+      "tol_pct": 30.0,
+      "unit": "",
+      "value": 10.78
+    },
+    "twelve_tab_cpu_s": {
+      "direction": "lower_is_better",
+      "tol_pct": 25.0,
+      "unit": "",
+      "value": 0.13
+    },
+    "twelve_tab_mem_mb": {
+      "direction": "lower_is_better",
+      "tol_pct": 15.0,
+      "unit": "",
+      "value": 462.89
+    }
+  },
+  "schema_version": 1,
+  "updated_at": "2026-12-28T23:14:54+00:00"
+}

@@ -1,0 +1,583 @@
+namespace odin.net
+
+/// The proxy for an address, as `kind host:port name:password`.
+priv fn way(p: Proxies, address: str) -> str {
+    let x = p.find(at(address)) ?? return "direct"
+    "${x.kind} ${x.host}:${x.port}${if x.name == "" { "" } else { " ${x.name}:${x.password}" }}"
+}
+
+test "the environment says which proxy is for what" {
+    let p = Proxies.of("http://me:p%40ss@Proxy.example:3128/", "other.example:8080", "socks5h://[::1]", "corp.example, .inner.example *.star.example,10.0.0.0/8 192.0.2.7 shop.example:8443 2001:db8::/33")
+    for (address, want) in [
+        ("https://a.example/", "http proxy.example:3128 me:p@ss"), ("http://a.example/", "http other.example:8080"),
+        ("https://corp.example/", "direct"), ("https://a.corp.example/", "direct"), ("https://notcorp.example/", "http proxy.example:3128 me:p@ss"),
+        ("http://a.inner.example/", "direct"), ("http://a.star.example/", "direct"),
+        ("http://10.250.1.2/", "direct"), ("http://11.0.0.1/", "http other.example:8080"), ("http://192.0.2.7/", "direct"), ("http://192.0.2.70/", "http other.example:8080"),
+        ("http://[2001:db8:7fff::1]/", "direct"), ("http://[2001:db8:8000::1]/", "http other.example:8080"),
+        ("https://shop.example:8443/", "direct"), ("https://shop.example/", "http proxy.example:3128 me:p@ss"),
+        // This computer is near, whatever the environment says.
+        ("http://localhost:3000/", "direct"), ("http://127.0.0.1/", "direct"), ("http://[::1]/", "direct"),
+    ] { assert "$address ${way(p, address)}" == "$address $want" }
+    let all = Proxies.of("", "", "socks://proxy.example", "")
+    assert way(all, "https://a.example/") == "socks5 proxy.example:1080" && way(all, "http://a.example/") == "socks5 proxy.example:1080"
+    assert way(Proxies.of("a:1", "", "", "*"), "https://a.example/") == "direct" && way(Proxies.of("a:1", " ", "", ""), "http://a.example/") == "direct"
+    let mac = Proxies.of("", "http://a.example:8080", "", "*.local,169.254/16,<local>")
+    for (address, want) in [("http://b.example/", "http a.example:8080"), ("http://printer.local/", "direct"), ("http://169.254.7.1/", "direct"), ("http://169.255.7.1/", "http a.example:8080"), ("http://intranet/", "direct")] { assert way(mac, address) == want }
+    for odd in ["/", "x/y/z", "10.0.0.0/", "10.0.0.0/999", ":", ":80", ".", "*.", "[", "[]:1", "::/0"] { assert way(Proxies.of("a:1", "", "", odd), "https://a.example/") == "http a:1" }
+}
+
+test "Windows says which proxy is for what" {
+    // What Chrome and Edge make of the same list there.
+    let near = "corp.example;*.star.example;.dot.example;10.*;192.168.*;port.example:8080;*mid*;https://scheme.example;UPPER.example;<local> space.example"
+    let p = Proxies.of_windows("a.example:3128", near, "")
+    for (address, is_direct) in [
+        ("http://corp.example/", true), ("http://a.corp.example/", false), ("http://star.example/", false), ("http://x.star.example/", true), ("http://dot.example/", false), ("http://x.dot.example/", true),
+        ("http://10.1.2.3/", true), ("http://10.1.2.3:81/", true), ("http://11.1.2.3/", false), ("http://192.168.7.9/", true), ("http://printer/", true), ("http://[fd00::1]/", false), ("http://localhost:9/", true), ("http://169.254.7.7/", true), ("http://[fe80::1]/", true),
+        ("http://port.example/", false), ("http://port.example:8080/", true), ("http://xmidx.example/", true), ("http://scheme.example/", false), ("https://scheme.example/", true), ("http://upper.example/", true), ("https://space.example/", true),
+    ] { assert "$address ${way(p, address)}" == "$address ${if is_direct { "direct" } else { "http a.example:3128" }}" }
+    for (servers, secure, plain) in [
+        ("http=a.example:80;https=b.example:81;ftp=c.example:82;socks=d.example:83", "http b.example:81", "http a.example:80"), ("HTTP=a.example", "direct", "http a.example:80"), ("https=http://b.example:81 socks=d.example", "http b.example:81", "socks5 d.example:1080"),
+        ("a.example:80;b.example:81", "http a.example:80", "http a.example:80"), ("socks=socks5://d.example:83", "socks5 d.example:83", "socks5 d.example:83"), ("", "direct", "direct"), (";=;http=;x=y", "direct", "direct"),
+    ] { assert way(Proxies.of_windows(servers, "", ""), "https://x.example/") == secure && way(Proxies.of_windows(servers, "", ""), "http://x.example/") == plain }
+    for (name, pattern, want) in [("abcabc", "a*c", true), ("abc", "abc*abc", false), ("a.b.c.d", "a*c*d", true), ("a.b.c.d", "a*c*b*d", false), ("", "*", true), ("x", "**", true), ("x", "", false)] { assert is_like(name, pattern) == want }
+}
+
+test "a proxy that wants to know who asks says how" {
+    for (asks, want) in [("Basic realm=\"x\"", "https_proxy=http://name:password@"), ("Negotiate\r\nProxy-Authenticate: Basic", "name and a password"), ("Negotiate\r\nProxy-Authenticate: NTLM", "signed in to this computer (Negotiate, NTLM)")] {
+        let (heard, seen, asked) = (std.bytes.Bytes.new(), 0u64, "")
+        heard.push_str("HTTP/1.1 407 No\r\nProxy-Authenticate: $asks\r\nContent-Length: 0\r\n\r\n")
+        // On Windows it can be told that, too.
+        let want = if std.os.windows() { "name and a password" } else { want }
+        assert (try is_through(mut heard, mut seen, mut asked)) is .Err(.Failed(why)) && why.contains(want)
+        assert takes_names(asked) == asks.contains("Basic")
+    }
+}
+
+test "the login of a proxy is for this proxy and user only, never for a website" {
+    provide { std.sys.Host, std.os.Libc, odin.Win32, Names } {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        let net = Net.new(poller.waker(CALL)?, "Tester/1.0", [])
+        defer net.close()
+        let key = net.add_page(1, Who { user: 7 })
+        let other = net.add_page(2, Who { user: 8 })
+        let p = Proxy { kind: "http", host: "proxy.example", port: 3128 }
+        assert !net.sign_in_at_proxy(1, p.gate(), "me", "pw")
+        net.ask_login(key, p.gate())
+        assert net.proxy_asking(1) == "proxy.example:3128" && net.proxy_asking(2) == ""
+        assert net.sign_in_at_proxy(1, p.gate(), "me", "pw")
+        assert net.proxy_asking(1) == "" && !net.sign_in_at_proxy(1, p.gate(), "other", "pw")
+        assert net.proxy_credentials(key, p) == "Basic bWU6cHc=" && net.proxy_credentials(other, p) == ""
+        assert net.proxy_credentials(key, Proxy { port: 80, ..p.clone() }) == ""
+        assert net.proxy_credentials(key, Proxy { host: "other.example", ..p.clone() }) == ""
+        let u = at("http://site.example/")
+        assert std.text.from_utf8_lossy(net.head_of(key, .Some(p.clone()), "GET", u, []).view_of()).contains("Proxy-Authorization: Basic bWU6cHc=\r\n")
+        assert !std.text.from_utf8_lossy(net.head_of(key, .None, "GET", u, []).view_of()).contains("Proxy-Authorization")
+        assert !std.text.from_utf8_lossy(net.head_of(key, .Some(p.clone()), "GET", at("https://site.example/"), []).view_of()).contains("Proxy-Authorization")
+        net.forget_logins("", 7)
+        assert net.proxy_credentials(key, p) == ""
+    }
+}
+
+/// What we say to a SOCKS proxy that says these things one after the other, and how it ends.
+priv fn chat(p: Proxy, host: str, said: Vec<Vec<u8>>) -> str {
+    let (s, out) = (Socks {}, "")
+    let road = Road { address: std.sys.SocketAddr.localhost(1), host: host.clone(), port: 443, proxy: .None }
+    for bytes in said {
+        let tx = std.bytes.Bytes.new()
+        match try s.hear(p, road, bytes, mut tx) {
+            .Ok(true) => return "${out}open"
+            .Ok(false) => for b in tx.view_of() { out.push("$b ") }
+            .Err(.Failed(why)) => return "$out$why"
+            .Err(.Aborted) => return "aborted"
+        }
+    }
+    out
+}
+
+test "a SOCKS proxy leads on to a name, an address, or nowhere" {
+    let open = Proxy { kind: "socks5", host: "x", port: 1 }
+    let known = Proxy { name: "me", password: "pw", ..open.clone() }
+    let good: Vec<u8> = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+    assert chat(open, "a.b", [[5, 0], good.clone()]) == "5 1 0 3 3 97 46 98 1 187 open"
+    assert chat(open, "192.0.2.7", [[5], [0], good[..4].to_vec(), good[4..].to_vec()]) == "5 1 0 1 192 0 2 7 1 187 open"
+    assert chat(open, "2001:db8::1", [[5, 0], [5, 0, 0, 3, 1, 97, 0, 0]]) == "5 1 0 4 32 1 13 184 0 0 0 0 0 0 0 0 0 0 0 1 1 187 open"
+    assert chat(known, "a.b", [[5, 2], [1, 0], good]) == "1 2 109 101 2 112 119 5 1 0 3 3 97 46 98 1 187 open"
+    let bad: Vec<(Proxy, Vec<Vec<u8>>, str)> = [
+        (open.clone(), [b"HTTP/1.1"], "it doesn't speak SOCKS 5"), (open.clone(), [[5, 2]], "it wants another name and password"), (known, [[5, 2], [1, 1]], "it wants another name and password"),
+        (open.clone(), [[5, 0], [5, 5, 0, 1]], "connection refused"), (open, [[5, 0], [5, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7]], "it says more than it should"),
+    ]
+    for (p, said, want) in bad { assert chat(p, "a.b", said).ends_with(want) }
+    // A page chooses the name.
+    assert chat(Proxy { kind: "socks5", host: "x", port: 1 }, "a".repeat(300), [[5, 0]]) == "this name is too long for it"
+}
+
+test "a script chooses the proxy, for each server alone" {
+    let p = Proxies.of_windows("f.example:80", "near.example", "http://b.example/a.pac")
+    for (place, ways, is_known) in [("https://a.example", "socks4://c.example:3130;d.example:8080;e.example:80", true), ("http://a.example:81", "", true), ("https://near.example", "d.example:8080", true), ("http://b.example", "", false)] {
+        p.chosen.insert(place.clone(), Choice { ways: ways_of(ways), is_known, until: 0 })
+    }
+    // What isn't known goes by the one that is named, but for what is near.
+    for (address, host) in [
+        ("https://a.example/x?y", "d.example"), ("wss://a.example/", "d.example"), ("https://near.example/", "d.example"), ("http://a.example:81/", ""), ("https://localhost/", ""), ("http://near.example/", ""),
+        ("http://a.example/", "f.example"), ("https://a.example:444/", "f.example"), ("http://b.example/", "f.example"),
+    ] { assert (if p.find(at(address)) is .Some(x) { x.host.clone() } else { "" }) == host }
+    // Windows says who somebody is by itself only where not just the network named the proxy.
+    let q = Proxies { script: BY_NETWORK.clone(), ..p.clone() }
+    let env = Proxies { by_windows: false, ..p.clone() }
+    for (all, is_known, is_not) in [(p, true, true), (q, false, true), (env, false, false)] {
+        assert (if all.find(at("https://a.example/")) is .Some(x) { x.by is .Windows } else { false }) == is_known
+        assert (if all.find(at("http://b.example/")) is .Some(x) { x.by is .Windows } else { false }) == is_not
+    }
+    // Nobody gets to the first one, nor to the second one: they stand behind what is left, and if there is nothing left the first one is asked again.
+    let r = Proxies.of_windows("", "", "http://b.example/a.pac")
+    for (place, ways) in [("https://a.example", "c.example;d.example;direct://"), ("https://b.example", "c.example;d.example")] { r.chosen.insert(place.clone(), Choice { ways: ways_of(ways), is_known: true, until: 0 }) }
+    for (down, a, b) in [("", "c.example, or more", "c.example, or more"), ("c.example:80", "d.example, or more", "d.example"), ("d.example:80", "direct", "c.example")] {
+        if down != "" { r.down.insert(down.clone(), 0) }
+        for (address, want) in [("https://a.example/", a.clone()), ("https://b.example/", b.clone())] { assert (if r.find(at(address)) is .Some(x) { "${x.host}${if x.has_more { ", or more" } else { "" }}" } else { "direct" }) == want }
+    }
+    // `https://` proxies are supported in PAC lists; if there is none that we can speak to, somebody has to hear of it, also where the script would go there directly then.
+    for (said, want) in [("https://c.example:3130", "https"), ("https://c.example;direct://", "https direct"), ("socks4://c.example:3130", "socks4"), ("socks4://c.example;direct://", "socks4"), ("socks4://c.example;d.example;socks://e.example;direct://", "http socks5 direct"), ("https://c.example;d.example;socks://e.example;direct://", "https http socks5 direct"), ("direct://;d.example", "direct"), ("", "")] {
+        assert std.text.join([if w is .Some(x) { x.kind.clone() } else { "direct" } for w in ways_of(said)], " ") == want
+    }
+}
+
+test "where nobody gets to a proxy, the next way that the script names leads there" {
+    provide { std.sys.Host, std.os.Libc, odin.Win32, Names, std.tasks.PoolTasks } {
+        assert online { net, mut l, site, seen =>
+            let (port, dead, silent) = (at("$site/").port ?? 0, "127.0.0.1:${free_port()}", "nobody.invalid:80")
+            // What is named besides only keeps Windows from being asked.
+            let p = Proxies.of("127.0.0.1:1", "127.0.0.1:1", "", "")
+            for (place, ways) in [("http://far.example", "$dead;127.0.0.1:$port"), ("http://other.example", "$silent;127.0.0.1:$port"), ("http://lost.example", "127.0.0.1:${free_port()};$silent")] {
+                p.chosen.insert(place.clone(), Choice { ways: ways_of(ways), is_known: true, until: std.u64.MAX })
+            }
+            net.use_proxies(p)
+            // Nothing leads there, so the first one isn't to blame alone and is asked first again.
+            assert !open(net, mut l, 1, "http://lost.example/").failed.is_empty()
+            assert std.sync.Shared.with_mutex(net.state, { mut s => s.proxies.down.is_empty() })
+            for host in ["far.example", "other.example"] { assert open(net, mut l, 1, "http://$host/say?body=hi").body == "hi" && last(seen).starts_with("GET http://$host/say?body=hi ") }
+            let down = std.sync.Shared.with_mutex(net.state, { mut s => s.proxies.down.keys() })
+            assert down.len() == 2 && down.contains(dead) && down.contains(silent)
+        }
+    }
+}
+
+test "a process of ours has macOS run the script, and after it the next one" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc, odin.Sockets, std.tasks.PoolTasks } {
+        let lines = [(odin.new_line()?, "c.example:3130;socks5://[fd00::1]:1080"), (odin.new_line()?, "")]
+        assert online { net, mut _l, _site, _seen =>
+            let (script, place) = ("http://b.example/a.pac", "https://a.example/")
+            assert net.ask_guide(script, place) is .None
+            for ((ours, theirs), want) in lines {
+                // It answers before it is asked, as this is one thread.
+                let (said, heard) = (std.buf.new<u8>(), std.bytes.Bytes.new())
+                odin.add_letter(mut said, Option<str>.Some(want.clone()))
+                let end = std.os.from_raw(theirs)
+                assert (try std.os.send_all(end, said.view_of())).is_ok()
+                net.use_guide(ours)
+                assert net.ask_guide(script, place) == .Some(want.clone())
+                assert (try odin.read_more(theirs, mut heard)).is_ok() && (try odin.next_letter<(str, str)>(mut heard)) is .Ok(.Some(asked)) && asked == (script.clone(), place.clone())
+                std.os.close_quiet(move end)
+            }
+            // The last one is gone by now.
+            assert net.ask_guide(script, place) is .None
+        }
+    }
+}
+
+test "once the desktop names a script, the loop starts who asks for it" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, std.os.Libc, odin.Sockets, std.tasks.PoolTasks } {
+        let (ours, theirs) = odin.new_line()?
+        assert online { net, mut _l, _site, _seen =>
+            let u = at("https://a.example/")
+            net.use_proxies(Proxies { script: "http://b.example/a.pac", desktop: .Some(LinuxDesktop { file: "", kde: true, bus: "unix:path=/nowhere", near: "" }) })
+            scope {
+                let asks: std.tasks.Task<(), std.tasks.NoError> = fork { net.ask_script(u) }
+                while !net.wants_guide() { std.sys.Clock.sleep(std.time.millis(1)) }
+                let said = std.buf.new<u8>()
+                odin.add_letter(mut said, Option<str>.Some("http://c.example:3130"))
+                let end = std.os.from_raw(theirs)
+                assert (try std.os.send_all(end, said.view_of())).is_ok()
+                net.use_guide(ours)
+                std.tasks.Task.join_ok(move asks)
+                std.os.close_quiet(move end)
+            }
+            assert (try net.proxy_for(u)) is .Ok(.Some(p)) && p.host == "c.example"
+        }
+    }
+}
+
+test "requests and sockets go through an HTTP proxy" {
+    provide { std.sys.Host, std.os.Libc, odin.Win32, Names, std.tasks.PoolTasks } {
+        assert online { net, mut l, site, seen =>
+            let port = at("$site/").port ?? 0
+            net.use_proxies(Proxies.of("127.0.0.1:$port", "http://me:pw@127.0.0.1:$port", "", ""))
+            assert open(net, mut l, 1, "http://far.example/say?body=hi").body == "hi"
+            let heard = last(seen)
+            assert heard.starts_with("GET http://far.example/say?body=hi HTTP/1.1\r\nHost: far.example\r\n") && field(heard, "proxy-authorization") == "Basic bWU6cHc="
+            // What is on this computer goes there directly, and pages from elsewhere don't get there through a proxy either.
+            assert open(net, mut l, 2, "$site/say?body=near").body == "near" && last(seen).starts_with("GET /say") && field(last(seen), "proxy-authorization") == ""
+            assert ask(net, mut l, request(5, "http://10.1.2.3/")).failed.contains("in a private network")
+
+            net.open_socket(1, 3, "ws://far.example/socket", [])
+            while !l.inbox.any({ x => x.1 is .SocketText { text: "welcome", .. } }) { wait_more(net, mut l) }
+            assert std.sync.Shared.with_mutex(seen, { mut s => s.requests.any({ x => x.starts_with("CONNECT far.example:80 HTTP/1.1\r\nHost: far.example:80\r\n") && field(x, "proxy-authorization") == "Basic bWU6cHc=" }) })
+
+            // The connection of before is still open, but once the settings name another proxy nothing goes by the first one any more.
+            net.use_proxies(Proxies.of("127.0.0.1:$port", "127.0.0.1:${free_port()}", "", ""))
+            assert ask(net, mut l, request(9, "http://far.example/say?body=hi")).failed.contains("Could not connect to the proxy 127.0.0.1:")
+
+            let no = ask(net, mut l, request(6, "https://closed.example/")).failed
+            assert no == "Could not connect to closed.example through the proxy 127.0.0.1:$port: it answers 403 Not there"
+            net.use_proxies(Proxies.of("127.0.0.1:${free_port()}", "ftp://proxy.example", "", ""))
+            assert ask(net, mut l, request(7, "https://a.example/")).failed.contains("Could not connect to the proxy 127.0.0.1:")
+            // Nobody goes there directly who counts on a proxy.
+            assert ask(net, mut l, request(8, "http://a.example/")).failed.contains("a proxy that this browser can't use")
+            assert net.script_for("http://a.example/") == ""
+            net.use_proxies(Proxies.of_windows("", "", "http://b.example/a.pac"))
+            for (address, want) in [("http://a.example/", "http://b.example/a.pac"), ("https://a.example/x", "http://b.example/a.pac"), ("http://localhost:3000/", ""), ("file:///a", ""), ("", "")] { assert net.script_for(address) == want }
+        }
+    }
+}
+
+test "pattern rules, bypass, localhost toggle, self-loop guard, and circuit isolation" {
+    let p1 = Proxy { kind: "http", host: "one.example", port: 8080, name: "alice" }
+    let p2 = Proxy { kind: "socks5", host: "127.0.0.1", port: 1080 }
+    let rules = Proxies.of_rules([
+        ProxyRule { proxy: p1.clone(), patterns: split_entries("https://app.example/api/*, *.corp.example, !public.corp.example"), near: split_entries("skip.corp.example"), proxy_local: false },
+        ProxyRule { proxy: p2.clone(), patterns: split_entries("*.example, 127.0.0.1, localhost"), proxy_local: true },
+    ], Proxies.direct())
+    for (address, want) in [
+        ("https://app.example/api/v1", "http one.example:8080 alice:"),
+        ("https://app.example/web", "socks5 127.0.0.1:1080"),
+        ("http://app.example/api/v1", "socks5 127.0.0.1:1080"),
+        ("https://mail.corp.example/", "http one.example:8080 alice:"),
+        ("https://public.corp.example/", "socks5 127.0.0.1:1080"),
+        ("https://skip.corp.example/", "socks5 127.0.0.1:1080"),
+        ("http://localhost:3000/", "socks5 127.0.0.1:1080"),
+        // Never loops back to the proxy itself.
+        ("http://127.0.0.1:1080/", "direct"),
+        ("http://localhost:1080/", "direct"),
+        ("https://other.org/", "direct"),
+    ] { assert "$address ${way(rules, address)}" == "$address $want" }
+    // System fallback when no rule matches.
+    let with_sys = Proxies.of_rules([ProxyRule { proxy: p1.clone(), patterns: ["corp.example"] }], Proxies.of("sys.example:3128", "", "", ""))
+    assert way(with_sys, "https://corp.example/") == "http one.example:8080 alice:"
+    assert way(with_sys, "https://other.org/") == "http sys.example:3128"
+    // Manual localhost toggle + self-loop guard.
+    let man_local = Proxies.of_manual(p2.clone(), "", true)
+    assert way(man_local, "http://127.0.0.1:3000/") == "socks5 127.0.0.1:1080"
+    assert way(man_local, "http://127.0.0.1:1080/") == "direct"
+    assert way(Proxies.of_manual(p2.clone(), "", false), "http://127.0.0.1:3000/") == "direct"
+
+    provide { std.sys.Host, std.os.Libc, odin.Win32, Names } {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        let net = Net.new(poller.waker(CALL)?, "Tester/1.0", [])
+        defer net.close()
+        net.use_proxies(Proxies.direct())
+        assert !net.has_proxy()
+        net.use_proxies(rules)
+        assert net.has_proxy()
+        let u = at("https://mail.corp.example/")
+        let d1 = net.destination(u)
+        assert d1.contains("alice@one.example:8080")
+        net.use_proxies(Proxies.of_manual(Proxy { name: "bob", ..p1.clone() }, "", false))
+        let d2 = net.destination(u)
+        assert d2.contains("bob@one.example:8080") && d2 != d1
+        net.use_proxies(Proxies.of_manual(Proxy { name: "bob", ..p1 }, "", false))
+        assert net.destination(u) != d2
+        // OS polling does not overwrite manual settings.
+        let asked = Asked {}
+        if std.os.target() is .Windows { net.ask_windows(mut asked) }
+        if std.os.target() is .Linux { net.ask_linux(mut asked) }
+        assert net.has_proxy() && net.destination(u).contains("bob@one.example:8080")
+    }
+}
+
+priv fn wait_probe(net: Net, mut l: Loop, id: u32) -> (bool, u32, str) needs { std.sys.Poll } {
+    loop {
+        for (pid, ok, ms, err) in move net.take_probes() {
+            if pid == id { return (ok, ms, err) }
+        }
+        let _ = std.sys.Poll.wait(mut l.poller, mut l.events, .Some(5 * SECOND)) ?? 0
+        assert l.events.len() > 0
+    }
+}
+
+priv fn tls_accept_stream(server: tls.TlsServer, move fd: std.os.Fd) -> Option<tls.io.Stream> needs { std.sys.Net, std.sys.Clock } {
+    let hs = tls.io.Handshake.server_manual(server, move fd, [1; 32])
+    let tries: u32 = 0
+    loop (cur = hs) {
+        if tries > 500 {
+            cur.close()
+            return .None
+        }
+        tries += 1
+        match try cur.advance() {
+            .Ok(.Open { stream }) => return .Some(stream)
+            .Ok(.Waiting { hs: next }) => {
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue(next)
+            }
+            .Err(_) => return .None
+        }
+    }
+}
+
+priv fn tls_read_into(move s: tls.io.Stream, mut out: std.bytes.Bytes) -> (tls.io.Stream, bool) needs { std.sys.Net, std.sys.Clock } {
+    let cur = move s
+    for _ in 0..500u32 {
+        let (next, flow) = cur.read(mut out)
+        cur = next
+        match flow {
+            .Moved { .. } => return (cur, true)
+            .Blocked => std.sys.Clock.sleep(std.time.millis(2))
+            .Ended | .Failed { .. } => return (cur, false)
+        }
+    }
+    (cur, false)
+}
+
+priv fn tls_write_all(move s: tls.io.Stream, bytes: [u8]) -> (tls.io.Stream, bool) needs { std.sys.Net, std.sys.Clock } {
+    let (cur, at): (tls.io.Stream, u64) = (move s, 0)
+    for _ in 0..500u32 {
+        if at >= bytes.len() {
+            if cur.flush() is .Failed { .. } { return (cur, false) }
+            return (cur, true)
+        }
+        let (next, flow) = cur.write(bytes[at..])
+        cur = next
+        match flow {
+            .Moved { n } => at += n
+            .Blocked => std.sys.Clock.sleep(std.time.millis(2))
+            .Ended | .Failed { .. } => return (cur, false)
+        }
+    }
+    (cur, false)
+}
+
+priv fn handle_https_proxy_conn(move fd: std.os.Fd, proxy_server: tls.TlsServer, target_server: tls.TlsServer) needs { Outside } {
+    let .Some(stream) = tls_accept_stream(proxy_server, move fd) else { return }
+    let buf = std.bytes.Bytes.new()
+    let end: u64 = 0
+    loop {
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        if (try text.find("\r\n\r\n")).ok() is .Some(i) { end = i; break }
+        let (next, ok) = tls_read_into(move stream, mut buf)
+        stream = next
+        if !ok { stream.close(); return }
+    }
+    let head = std.text.from_utf8_lossy(buf.view_of()[..end]).clone()
+    buf.consume(end + 4)
+    let authed = field(head, "proxy-authorization") == "Basic bWU6cHc="
+    if head.starts_with("OPTIONS ") {
+        let resp = if authed { "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" } else { "HTTP/1.1 407 Auth Required\r\nProxy-Authenticate: Basic realm=\"p\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" }
+        let (next, _) = tls_write_all(move stream, std.bytes.of_str(resp))
+        next.close()
+        return
+    }
+    if head.starts_with("GET http://far.example/") {
+        let resp = if authed { "HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\nvia-https-proxy" } else { "HTTP/1.1 407 Auth Required\r\nProxy-Authenticate: Basic realm=\"p\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" }
+        let (next, _) = tls_write_all(move stream, std.bytes.of_str(resp))
+        next.close()
+        return
+    }
+    if head.starts_with("CONNECT far.example:443") {
+        if !authed {
+            let (next, _) = tls_write_all(move stream, std.bytes.of_str("HTTP/1.1 407 Auth Required\r\nProxy-Authenticate: Basic realm=\"p\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+            next.close()
+            return
+        }
+        let (next, ok) = tls_write_all(move stream, std.bytes.of_str("HTTP/1.1 200 Connection Established\r\n\r\n"))
+        stream = next
+        if !ok { stream.close(); return }
+        // Inner TLS handshake running directly over the outer TLS stream.
+        serve_inner_tls(move stream, mut buf, target_server)
+        return
+    }
+    stream.close()
+}
+
+priv fn serve_inner_tls(move stream: tls.io.Stream, mut buf: std.bytes.Bytes, target_server: tls.TlsServer) needs { Outside } {
+    let inner_tx = std.bytes.Bytes.new()
+    loop (cur_hs = target_server.handshake([2; 32])) {
+        let r = try cur_hs.step(mut buf, mut inner_tx)
+        let wok = true
+        if !inner_tx.is_empty() {
+            let (ns, ok_w) = tls_write_all(move stream, inner_tx.view_of())
+            stream = ns
+            inner_tx.clear()
+            wok = ok_w
+        }
+        match move r {
+            .Ok(.NeedMore { hs: nh }) => {
+                if !wok { let _ = nh.abort(); stream.close(); return }
+                let (ns, rok) = tls_read_into(move stream, mut buf)
+                stream = ns
+                if !rok { let _ = nh.abort(); stream.close(); return }
+                continue(nh)
+            }
+            .Ok(.Established { session: sess, .. }) => {
+                if !wok { sess.abort(); stream.close(); return }
+                let plain = std.bytes.Bytes.new()
+                while !std.text.from_utf8_lossy(plain.view_of()).contains("\r\n\r\n") {
+                    match try sess.open(mut buf, mut plain, mut inner_tx) {
+                        .Ok(.NeedMore) => {
+                            let (ns, rok) = tls_read_into(move stream, mut buf)
+                            stream = ns
+                            if !rok { sess.abort(); stream.close(); return }
+                        }
+                        .Ok(.Data) | .Ok(.Handled) => {}
+                        .Ok(.PeerClosed) | .Err(_) => { sess.abort(); stream.close(); return }
+                    }
+                }
+                let reply = "HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\ntls-inside-tls"
+                let _ = sess.seal(std.bytes.of_str(reply), mut inner_tx)
+                let (ns, _) = tls_write_all(move stream, inner_tx.view_of())
+                stream = ns
+                inner_tx.clear()
+                sess.close_notify(mut inner_tx)
+                let (ns2, _) = tls_write_all(move stream, inner_tx.view_of())
+                ns2.close()
+                return
+            }
+            .Err(_) => { stream.close(); return }
+        }
+    }
+}
+
+priv fn serve_https_proxy(listener: std.os.Fd, proxy_leaf: Vec<u8>, proxy_key: [u8; 32], target_leaf: Vec<u8>, target_key: [u8; 32]) needs { Outside } {
+    let .Ok(pk) = try tls.ServerKey.p256(proxy_key) else { return }
+    let .Ok(proxy_server) = try tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [proxy_leaf.clone()], key: pk, names: [] }],
+        fallback: .Some(0),
+    }) else { return }
+    let .Ok(tk) = try tls.ServerKey.p256(target_key) else { proxy_server.close(); return }
+    let .Ok(target_server) = try tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [target_leaf.clone()], key: tk, names: ["far.example"] }],
+        fallback: .Some(0),
+    }) else { proxy_server.close(); return }
+    let poll = std.sys.Poll.open() catch { _ => { proxy_server.close(); target_server.close(); return } }
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) ?? ()
+    let events: Vec<std.sys.PollEvent> = []
+    while !std.tasks.scope_cancelled() {
+        let count = std.sys.Poll.wait(mut poll, mut events, .Some(50_000_000)) ?? 0
+        if count == 0 { continue }
+        if (try std.sys.Net.accept(listener)) is .Ok(fd) {
+            handle_https_proxy_conn(move fd, proxy_server, target_server)
+        }
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    proxy_server.close()
+    target_server.close()
+}
+
+priv fn recv_at_least(fd: std.os.Fd, mut buf: std.bytes.Bytes, want: u64) needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0..200u32 {
+        if buf.len() >= want { return }
+        let n = std.sys.Net.recv_upto(fd, mut buf, 64) ?? 0
+        if n == 0 { std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+}
+
+priv fn serve_socks_probe(listener: std.os.Fd) needs { Outside } {
+    let poll = std.sys.Poll.open() catch { _ => return }
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) ?? ()
+    let events: Vec<std.sys.PollEvent> = []
+    while !std.tasks.scope_cancelled() {
+        let count = std.sys.Poll.wait(mut poll, mut events, .Some(50_000_000)) ?? 0
+        if count == 0 { continue }
+        let .Ok(fd) = try std.sys.Net.accept(listener) else { continue }
+        let buf = std.bytes.Bytes.new()
+        recv_at_least(fd, mut buf, 3)
+        if buf.len() >= 3 && buf.view_of()[1] == 1 {
+            write(fd, [5, 0])
+        } else if buf.len() >= 4 && buf.view_of()[1] == 2 {
+            write(fd, [5, 2])
+            buf.clear()
+            recv_at_least(fd, mut buf, 4)
+            write(fd, [1, 1])
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+test "requests, tunnels, auth, and probes go through an HTTPS proxy" {
+    provide { std.sys.Host, std.os.Libc, odin.Win32, Names, std.tasks.PoolTasks } {
+        let now = std.sys.Clock.wall()
+        let validity = tls.CertValidity {
+            not_before: std.time.Timestamp { ns: now.ns - 3600i64 * 1_000_000_000 },
+            not_after: std.time.Timestamp { ns: now.ns + 3600i64 * 1_000_000_000 },
+        }
+        let ca_key: [u8; 32] = [11; 32]
+        let proxy_key: [u8; 32] = [22; 32]
+        let target_key: [u8; 32] = [33; 32]
+        let ca_der = tls.cert_ca_p256(tls.CertAuthority { common_name: "odin test proxy ca", key: ca_key, serial: [0x80, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], validity })?
+        let proxy_leaf = tls.cert_leaf_p256("127.0.0.1", validity, ca_der.view_of(), ca_key, proxy_key, [0x81, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])?
+        let target_leaf = tls.cert_leaf_p256("far.example", validity, ca_der.view_of(), ca_key, target_key, [0x82, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])?
+        let .Ok(listener) = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) else { assert false; return }
+        let port = std.sys.Net.local_port(listener) ?? 0
+        let .Ok(socks_listener) = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) else {
+            std.sys.Net.close_quiet(move listener)
+            assert false
+            return
+        }
+        let socks_port = std.sys.Net.local_port(socks_listener) ?? 0
+        let .Ok(poller) = try std.sys.Poll.open() else {
+            std.sys.Net.close_quiet(move listener)
+            std.sys.Net.close_quiet(move socks_listener)
+            assert false
+            return
+        }
+        let l = Loop { poller }
+        let .Ok(waker) = try l.poller.waker(CALL) else {
+            std.sys.Poll.close(mut l.poller) ?? ()
+            std.sys.Net.close_quiet(move listener)
+            std.sys.Net.close_quiet(move socks_listener)
+            assert false
+            return
+        }
+        let net = Net.new(move waker, TESTER, [])
+        let key = net.add_page(1, Who {})
+        net.set_document(key, Document.of(at("https://far.example/"), .Public))
+        scope {
+            let run_net: std.tasks.Task<(), std.tasks.NoError> = fork { net.run() }
+            let run_px: std.tasks.Task<(), std.tasks.NoError> = fork { serve_https_proxy(listener, proxy_leaf, proxy_key, target_leaf, target_key) }
+            let run_sk: std.tasks.Task<(), std.tasks.NoError> = fork { serve_socks_probe(socks_listener) }
+            let good = Proxy { kind: "https", host: "127.0.0.1", port, name: "me", password: "pw" }
+            let bad = Proxy { kind: "https", host: "127.0.0.1", port, name: "me", password: "wrong" }
+            net.use_proxies(Proxies.of_manual(good.clone(), "", false))
+            // Strict cert verification rejects an untrusted HTTPS proxy CA.
+            let r1 = open(net, mut l, 1, "http://far.example/hi")
+            assert r1.failed != "" && r1.failed.contains("127.0.0.1")
+            net.trust([ca_der])
+            let r2 = open(net, mut l, 1, "http://far.example/hi")
+            assert "${r2.body}|${r2.failed}" == "via-https-proxy|"
+            let r3 = open(net, mut l, 1, "https://far.example/secret")
+            assert "${r3.body}|${r3.failed}" == "tls-inside-tls|"
+            net.test_proxy(10, good)
+            let (ok1, _, err1) = wait_probe(net, mut l, 10)
+            assert ok1 && err1 == ""
+            net.test_proxy(11, bad)
+            let (ok2, _, err2) = wait_probe(net, mut l, 11)
+            assert !ok2 && err2.contains("407")
+            net.test_proxy(12, Proxy { kind: "socks5", host: "127.0.0.1", port: socks_port })
+            assert wait_probe(net, mut l, 12).0
+            net.test_proxy(13, Proxy { kind: "socks5", host: "127.0.0.1", port: socks_port, name: "me", password: "bad" })
+            assert !wait_probe(net, mut l, 13).0
+            net.stop()
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move run_net)
+            std.tasks.Task.join_ok(move run_px)
+            std.tasks.Task.join_ok(move run_sk)
+        }
+        net.close()
+        std.sys.Poll.close(mut l.poller) ?? ()
+        std.sys.Net.close_quiet(move listener)
+        std.sys.Net.close_quiet(move socks_listener)
+    }
+}

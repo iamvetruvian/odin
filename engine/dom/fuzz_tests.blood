@@ -1,0 +1,52 @@
+/// Structure-aware `std.Tape` fuzzer for DOM tree mutations and invariants (`caps: []`).
+namespace dom
+
+test "fuzz DOM tree mutations preserve connectivity and id lookup invariants" (seed: u64, mut t: std.Tape) {
+    let d = Dom.new()
+    let root = d.new_element("div")
+    d.append(DOCUMENT, root)
+    let pool: Vec<NodeId> = [root]
+    let steps = t.pick(20) + 1
+    for i in 0..steps {
+        let op = t.pick(5)
+        match op {
+            0 => {
+                let tag = match t.pick(4) { 0 => "div", 1 => "span", 2 => "p", _ => "x-box" }
+                let n = d.new_element(tag)
+                let parent = pool[t.pick(pool.len())]
+                if !d.is_inside(parent, n) { d.append(parent, n) }
+                pool.push(n)
+            }
+            1 => {
+                let tx = d.new_text(t.ascii(16))
+                let parent = pool[t.pick(pool.len())]
+                d.append(parent, tx)
+            }
+            2 => {
+                let target = pool[t.pick(pool.len())]
+                let id_val = "id-${i % 5}"
+                d.set_attr(target, "id", id_val)
+                d.set_attr(target, "class", "c1 c2")
+            }
+            3 => {
+                let target = pool[t.pick(pool.len())]
+                d.remove_attr(target, "id")
+                d.remove_attr(target, "class")
+            }
+            _ => {
+                if pool.len() > 1 {
+                    let target = pool[t.pick(pool.len() - 1) + 1]
+                    d.remove(target)
+                }
+            }
+        }
+    }
+    // Check structural invariants across every tracked element node.
+    for n in pool {
+        let p = d.nodes[n.i].parent
+        if p.is_some() {
+            assert d.children(p).contains(n)
+        }
+    }
+    assert d.is_connected(root)
+}

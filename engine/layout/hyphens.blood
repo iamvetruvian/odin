@@ -1,0 +1,90 @@
+/// `hyphens: auto`: words that don't fit are divided at the end of a line. Only then does anyone ask where that is allowed.
+namespace layout
+
+/// Where a word can be divided: the first glyph after it, how wide the text before is with the hyphen, and whether there is room for that.
+@derive(Copy)
+struct Division {
+    glyph: u32
+    width: f32
+    fits: bool
+}
+
+/// The last place in glyphs `from` up to `to`, a piece of item `i`, that leaves no more than `room` before it, or else the first one.
+// shortcut: not inside of a ligature, shape both sides anew once pages show lines that are too short for that
+fn Work.divide(mut w: Work, p: Passage, i: u32, from: u32, to: u32, room: f32) -> Option<Division> {
+    let style = p.items[i].style
+    let out: Option<Division> = .None
+    let (x, hyphen) = (0.0f32, -1.0f32)
+    let (places, known): (Vec<u32>, u64) = ([], 0)
+    for g in from..to {
+        let at = w.t.glyphs[g].at
+        if at.to_u64() >= known {
+            let (next, end) = w.divisions(p, i, at)
+            places = move next
+            known = end
+        }
+        if g > from && w.t.glyphs[g - 1].at != at && places.contains(at) {
+            if hyphen < 0.0 { hyphen = w.hyphen_width(style) }
+            let whole = x + w.let_go(p, p.items[i], g - 1) + hyphen
+            let fits = whole <= room + SLACK
+            if fits || out.is_none() { out = .Some(Division { glyph: g, width: whole, fits }) }
+            if !fits { return out }
+        }
+        x += w.t.glyphs[g].advance
+    }
+    out
+}
+
+/// Where the word around `at` in item `i` may be divided, in the text of `p`, and where it ends there.
+fn Work.divisions(w: Work, p: Passage, i: u32, at: u32) -> (Vec<u32>, u64) {
+    let text: view str = p.text
+    if !is_in_word(text, at.to_u64()) { return ([], std.text.next_grapheme(text, at.to_u64())) }
+    let (from, to) = (p.word_end(i, at, true), p.word_end(i, at, false))
+    let end = (to ?? p.items[i].to).to_u64()
+    // What has soft hyphens is only divided there, and numbers with letters or names in programs are no words.
+    let (.Some(a), .Some(b)) = (from, to) else { return ([], end) }
+    if a > 0 && is_name(text, std.text.prev_grapheme(text, a.to_u64())) || end < text.len() && is_name(text, end) { return ([], end) }
+    let s: view css.Style = w.c.styles[p.items[i].style]
+    ([a + x for x in font.hyphens(text[a.to_u64()..b.to_u64()], s.language, w.c.hyphen_limits(s))], end)
+}
+
+/// How far the word around `at` in item `i` goes, back or on: other elements may have parts of it. `None` if a soft hyphen comes there.
+priv fn Passage.word_end(p: Passage, i: u32, at: u32, back: bool) -> Option<u32> {
+    let (k, end) = (i.to_u64(), at.to_u64())
+    loop {
+        let item = p.items[k]
+        if back { while end > item.from.to_u64() && is_in_word(p.text, std.text.prev_grapheme(p.text, end)) { end = std.text.prev_grapheme(p.text, end) } }
+        else { while end < item.to.to_u64() && is_in_word(p.text, end) { end = std.text.next_grapheme(p.text, end) } }
+        if end != (if back { item.from } else { item.to }).to_u64() { return .Some(end.to_u32()) }
+        // The next text, if nothing comes between that is seen.
+        loop {
+            if k == if back { 0 } else { p.items.len() - 1 } { return .Some(end.to_u32()) }
+            k = if back { k - 1 } else { k + 1 }
+            match p.items[k].kind {
+                .Text => break
+                .Open | .Close | .Float | .Absolute => {}
+                .Hyphen => return .None
+                _ => return .Some(end.to_u32())
+            }
+        }
+    }
+}
+
+/// Whether text follows text item `i` that can't begin a line: the rest of a word, or a sign after it.
+fn Passage.goes_on(p: Passage, i: u32) -> bool {
+    for k in i + 1..p.items.len().to_u32() {
+        let x = p.items[k]
+        if x.kind is .Open | .Close | .Float | .Absolute || x.kind == .Text && x.words.len == 0 { continue }
+        return x.kind == .Text && !p.words[x.words.from].before && p.words[x.words.from].space > x.glyphs
+    }
+    false
+}
+
+/// Whether a letter is at `at`.
+priv fn is_in_word(text: str, at: u64) -> bool { std.text.is_alphabetic(std.text.Char(text.scalar_at(at))) }
+
+/// What makes a name of letters beside it.
+priv fn is_name(text: str, at: u64) -> bool {
+    let c = text.scalar_at(at)
+    c == '_' || std.text.is_alphanumeric(std.text.Char(c))
+}

@@ -1,0 +1,50 @@
+/// Microbenchmark for CSS parsing, selector matching, and cascade (`caps: []`, no `page.Page`).
+namespace css
+
+priv const BENCH_CSS: str = r#"
+:root { --accent: #2563eb; --gap: 12px; }
+body { margin: 0; font-size: 16px; color: #111827; background: #f8fafc; }
+.wrap { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: var(--gap); padding: 16px; }
+.card { background: #fff; border: 1px solid #cbd5e1; border-radius: 8px; padding: 12px; }
+.card > h2 { margin: 0 0 8px; font-size: 18px; color: var(--accent); }
+.card p { line-height: 1.5; margin: 0; }
+.card.featured { border-color: var(--accent); }
+.card:nth-child(2n) { background: #f1f5f9; }
+nav a { color: #334155; text-decoration: none; margin-right: 8px; }
+nav a:hover { color: var(--accent); }
+@media (min-width: 600px) { .wrap { padding: 24px; } }
+"#
+
+pub fn bench_css_cascade(mut b: std.perf.Bencher) -> u64 {
+    let view = Viewport { width: 800.0, height: 600.0, scale: 1.0, dark: false, reduced_motion: false, touch: false, print: false }
+    let fonts = font.Fonts.new()
+    let n: u64 = 0
+    while b.step() {
+        let d = dom.Dom.new()
+        let html = d.new_element("html")
+        let head = d.new_element("head")
+        let style_el = d.new_element("style")
+        let body = d.new_element("body")
+        let wrap = d.new_element("div")
+        d.set_attr(wrap, "class", "wrap")
+        d.append(dom.DOCUMENT, html)
+        d.append(html, head)
+        d.append(head, style_el)
+        d.append(html, body)
+        d.append(body, wrap)
+        for i in 0..24u64 {
+            let card = d.new_element("div")
+            d.set_attr(card, "class", if i % 4 == 0 { "card featured" } else { "card" })
+            let h2 = d.new_element("h2")
+            let p = d.new_element("p")
+            d.append(card, h2)
+            d.append(card, p)
+            d.append(wrap, card)
+        }
+        let c = Css.new()
+        c.add_sheet(mut d, style_el, BENCH_CSS, "https://bench.example/")
+        let _ = c.update(mut d, mut fonts, view)
+        n += c.styles.len()
+    }
+    n
+}
