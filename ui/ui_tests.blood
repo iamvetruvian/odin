@@ -1869,8 +1869,11 @@ test "downloads and proxies dropdowns anchor directly below their buttons when t
 test "bookmarks bar modes and renamed settings labels work across browser and web pages" {
     let web = odin.Tab { id: 1, page: 1, live: 1, url: "https://a.example/", title: "A", session: Map.new(), told: Set.new() }
     let settings_t = odin.Tab { id: 2, page: 2, live: 2, url: "about:blank", title: "", has_settings: true, session: Map.new(), told: Set.new() }
+    settings_t.arrive(.Push, "about:blank", .None, 2)
     let dl_t = odin.Tab { id: 3, page: 3, live: 3, url: "about:blank", title: "", has_downloads: true, session: Map.new(), told: Set.new() }
+    dl_t.arrive(.Push, "about:blank", .None, 3)
     let fresh_t = odin.Tab { id: 4, page: 4, live: 4, url: "about:blank", title: "", session: Map.new(), told: Set.new() }
+    fresh_t.arrive(.Push, "about:blank", .None, 4)
     let probe = "run('ui.ready'); setTimeout(async () => { await draw_settings(); const h2 = $('of-look').textContent, theme = $('shades-of').textContent, bsec = $('bar-of').textContent, places = settings.querySelector('[name=places]').nextElementSibling.firstChild.textContent; const rl = $('recent-limit'); const rl_val = rl.value, rl_max = rl.max; const on_settings = !$('shelf').hidden; run('ui.says', { h2, theme, bsec, places, rl_val, rl_max, on_settings }) }, 2800)"
     let html = INTERFACE.replace("run('ui.ready')", probe).replace("const is = await run('ui.settings')", "const is = { search: 'https://duckduckgo.com/?q=%s', grants: [], dark: 'light', night: false, places: true, recent_limit: 5, small: false, newer: false }")
     let st_settings = "{\"name\":\"state\",\"data\":${describe(0, [web.clone(), settings_t, dl_t.clone(), fresh_t.clone()], [], 2, false, false, false, [])}}"

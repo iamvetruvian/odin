@@ -40,7 +40,7 @@ fn Profile.add_stars(mut p: Profile, all: [(str, str, str)]) -> u64 needs { std.
         let line = "$address ${one_line(cut(title, MAX_TITLE))}".trim()
         if !known.insert(address.clone()) {
             // It keeps its name.
-            let i = if folder == "" { continue } else { shelf.find_index({ x => x.folder == OTHERS && x.line.starts_with(address) && address_in(x.line) == address }) ?? continue }
+            let i = if folder == "" || folder == OTHERS { continue } else { shelf.find_index({ x => x.folder == OTHERS && x.line.starts_with(address) && address_in(x.line) == address }) ?? continue }
             line = (shelf.try_remove(i) ?? continue).line
         }
         if folder != "" { make_folders(mut shelf, folder) }
@@ -185,9 +185,9 @@ test "bookmarks are lines of a text file, whoever wrote them" {
         p.stars = ["https://b.example/ Mine", "https://a.example/"]
         assert (try p.write_stars()).is_ok()
         let bar = [("", "https://n.example/", "N"), ("$BAR/Work/Deep", "https://c.example/", "C"), (BAR, "https://b.example/", "B"), (BAR, "https://d.example/", "D"), ("", "https://b.example/", "B")]
-        assert (try p.add_stars(bar)) == .Ok(4) && (try p.add_stars(bar)) == .Ok(0)
-        assert [x.title.clone() for x in p.starred([], 0, 0, 9, false)] == ["", "Mine", "D", "N", "C"]
-        assert p.stars == ["https://a.example/", "[Bookmarks/Work]", "[Bookmarks/Work/Deep]", "https://c.example/ C", "[Bookmarks]", "https://b.example/ Mine", "https://d.example/ D", "https://n.example/ N"]
+        assert (try p.add_stars(bar)) == .Ok(3) && (try p.add_stars(bar)) == .Ok(0)
+        assert [x.title.clone() for x in p.starred([], 0, 0, 9, false)] == ["Mine", "", "N", "D", "C"]
+        assert p.stars == ["https://b.example/ Mine", "https://a.example/", "https://n.example/ N", "[Bookmarks/Work]", "[Bookmarks/Work/Deep]", "https://c.example/ C", "[Bookmarks]", "https://d.example/ D"]
         dir.close()?
     }
 }
