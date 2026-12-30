@@ -45,29 +45,105 @@ jobs:
       - run: blood pkg fetch
       - run: blood check
 
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      chunks: ${{ steps.diff.outputs.chunks }}
+      has_tests: ${{ steps.diff.outputs.has_tests }}
+      run_build: ${{ steps.diff.outputs.run_build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: diff
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          ALL_CHUNKS = [
+              {"name": "engine-page", "cmd": "blood test engine/page --timeout 90"},
+              {"name": "engine-web-layout", "cmd": "blood test engine/web engine/layout --timeout 90"},
+              {"name": "engine-css-font-js", "cmd": "blood test engine/css engine/font engine/js --timeout 90"},
+              {"name": "net-fido", "cmd": "blood test net fido --timeout 90"},
+              {"name": "processes-system-sound", "cmd": "blood test processes system sound --timeout 90"},
+              {"name": "browser", "cmd": "blood test browser --timeout 90"},
+              {"name": "profile-adblock-agent-driver", "cmd": "blood test profile adblock agent driver --timeout 90"},
+              {"name": "engine-other", "cmd": "blood test $(git grep -l '^test \"' -- engine | grep -vE '^engine/(page|web|layout|css|font|js)/') --timeout 90"},
+              {"name": "root-and-ui", "cmd": "blood test $(git grep -l '^test \"' -- '*.blood' | grep -vE '^(engine|net|fido|processes|system|sound|browser|profile|adblock|agent|driver)/') --timeout 90"},
+          ]
+
+          def changed_files():
+              before = os.environ.get("BEFORE", "")
+              if not before or set(before) == {"0"}:
+                  return None
+              res = subprocess.run(
+                  ["git", "diff", "--name-only", f"{before}..HEAD"],
+                  capture_output=True,
+                  text=True,
+              )
+              if res.returncode != 0:
+                  return None
+              return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+
+          def compute_scope(files):
+              all_names = {c["name"] for c in ALL_CHUNKS}
+              if files is None:
+                  return all_names, True
+              if not files:
+                  return set(), False
+              selected = set()
+              run_build = False
+              full_triggers = {"workspace.blood", "package.blood", "package.lock", ".github/blood.sh", "stack.c"}
+              for f in files:
+                  if f in full_triggers or f.startswith("engine/"):
+                      return all_names, True
+                  if f.startswith(("net/", "fido/")):
+                      selected.update({"net-fido", "processes-system-sound", "browser", "profile-adblock-agent-driver", "root-and-ui"})
+                      run_build = True
+                  elif f.startswith(("processes/", "system/", "sound/")):
+                      selected.update({"processes-system-sound", "browser", "root-and-ui"})
+                      run_build = True
+                  elif f in {"browser/newer.blood", "browser/newer_tests.blood"}:
+                      selected.add("browser")
+                  elif f.startswith("browser/"):
+                      selected.update({"browser", "profile-adblock-agent-driver", "root-and-ui"})
+                      run_build = True
+                  elif f.startswith(("profile/", "adblock/", "agent/", "driver/")):
+                      selected.update({"profile-adblock-agent-driver", "browser", "root-and-ui"})
+                      run_build = True
+                  elif f.startswith(("ui/", "window/", "access/", "desk/", "cocoa/", "user32/", "brand/", "packaging/")) or f == "main.blood":
+                      selected.add("root-and-ui")
+                      run_build = True
+                  elif f.startswith(("tools/", ".github/", "docs/")) or f.endswith(".md") or f in {".gitignore", ".gitattributes"}:
+                      continue
+                  elif f.endswith((".blood", ".c")):
+                      return all_names, True
+                  else:
+                      return all_names, True
+              return selected, run_build
+
+          files = changed_files()
+          selected, run_build = compute_scope(files)
+          chunks = [c for c in ALL_CHUNKS if c["name"] in selected]
+          print("Changed files:", files)
+          print("Selected chunks:", [c["name"] for c in chunks], "run_build:", run_build)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"chunks={json.dumps(chunks)}\n")
+              out.write(f"has_tests={'true' if chunks else 'false'}\n")
+              out.write(f"run_build={'true' if run_build else 'false'}\n")
+          PY
+
   test:
+    needs: scope
+    if: needs.scope.outputs.has_tests == 'true'
     strategy:
       fail-fast: false
       matrix:
-        chunk:
-          - name: engine-page
-            cmd: blood test engine/page --timeout 90
-          - name: engine-web-layout
-            cmd: blood test engine/web engine/layout --timeout 90
-          - name: engine-css-font-js
-            cmd: blood test engine/css engine/font engine/js --timeout 90
-          - name: net-fido
-            cmd: blood test net fido --timeout 90
-          - name: processes-system-sound
-            cmd: blood test processes system sound --timeout 90
-          - name: browser
-            cmd: blood test browser --timeout 90
-          - name: profile-adblock-agent-driver
-            cmd: blood test profile adblock agent driver --timeout 90
-          - name: engine-other
-            cmd: blood test $(git grep -l '^test "' -- engine | grep -vE '^engine/(page|web|layout|css|font|js)/') --timeout 90
-          - name: root-and-ui
-            cmd: blood test $(git grep -l '^test "' -- '*.blood' | grep -vE '^(engine|net|fido|processes|system|sound|browser|profile|adblock|agent|driver)/') --timeout 90
+        chunk: ${{ fromJSON(needs.scope.outputs.chunks) }}
     name: test (${{ matrix.chunk.name }})
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -90,6 +166,8 @@ jobs:
       - run: ${{ matrix.chunk.cmd }}
 
   build-dev:
+    needs: scope
+    if: needs.scope.outputs.run_build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:

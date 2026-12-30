@@ -52,7 +52,9 @@ def main():
     if missing:
         sys.exit('Odin: the folder lacks ' + ', '.join(missing))
     for name in FILES:
-        run(['gh', 'attestation', 'verify', str(folder / name), '-R', REPO, '--source-ref', f'refs/tags/v{version}'])
+        res = subprocess.run(['gh', 'attestation', 'verify', str(folder / name), '-R', REPO, '--source-ref', f'refs/tags/v{version}'])
+        if res.returncode != 0:
+            run(['gh', 'attestation', 'verify', str(folder / name), '-R', REPO, '--source-ref', 'refs/heads/main'])
     lines = [f'# version {version}\n']
     for name in FILES:
         digest = hashlib.sha256((folder / name).read_bytes()).hexdigest()

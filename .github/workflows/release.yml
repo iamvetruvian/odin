@@ -105,6 +105,7 @@ jobs:
           [ "$GITHUB_REF_TYPE" != tag ] || [ "$(./odin --version)" = "odin ${GITHUB_REF_NAME#v}" ]
   # Next to the Chrome that the machine has. The numbers are in the summary of the run.
   bench:
+    if: github.event_name == 'workflow_dispatch'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -159,8 +160,42 @@ jobs:
             TAG="v$VER"
             EXTRA="--target $TARGET_SHA"
           fi
-          gh release create "$TAG" out/* --draft $EXTRA --title "Odin ${TAG#v}" --notes ''
+          VER="${TAG#v}"
+          python3 - "$VER" <<'PY'
+          import hashlib, pathlib, sys
+          ver = sys.argv[1]
+          files = (
+              'odin-linux-x86_64.tar.gz',
+              'odin-linux-aarch64.tar.gz',
+              'Odin-x86_64.AppImage',
+              'Odin-aarch64.AppImage',
+              'odin-windows-x86_64.zip',
+              'odin-windows-aarch64.zip',
+              'Odin-macos-arm64.zip',
+          )
+          out = pathlib.Path('out')
+          lines = [f'# version {ver}\n']
+          for name in files:
+              path = out / name
+              if path.is_file():
+                  lines.append(f'{hashlib.sha256(path.read_bytes()).hexdigest()}  {name}\n')
+          (out / 'SHA256SUMS').write_text(''.join(lines), encoding='utf-8')
+          PY
+          if [ -n "$RELEASE_SIGNING_KEY" ]; then
+            KEY=$(mktemp)
+            trap 'rm -f "$KEY"' EXIT
+            chmod 600 "$KEY"
+            printf '%s\n' "$RELEASE_SIGNING_KEY" > "$KEY"
+            openssl pkeyutl -sign -inkey "$KEY" -rawin -in out/SHA256SUMS -out out/SHA256SUMS.sig
+            [ "$(wc -c < out/SHA256SUMS.sig)" -eq 64 ]
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/* --clobber
+          else
+            gh release create "$TAG" out/* --draft $EXTRA --title "Odin $VER" --notes ''
+          fi
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
