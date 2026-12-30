@@ -76,21 +76,32 @@ pub fn Browser.save_shape(mut b: Browser, s: Shape) needs { Machine } { if b.pro
 priv fn Shape.words(s: Shape) -> str { "${s.width} ${s.height}${if s.is_large { " large" } else { "" }}${if s.at is .Some((x, y)) { " at $x $y" } else { "" }}\n" }
 
 /// Where the user has the tabs: above the page, at its side, or there but put away until the mouse is at the edge. And how wide that side is, in CSS pixels.
-/// `is_new`: they never heard that there is a choice. `bar`: with the tabs above it, bookmarks show below the address.
+/// `is_new`: they never heard that there is a choice. `bar`: with the tabs above it, when the bookmarks bar shows below the address.
 @derive(Copy, Eq)
-pub struct Side { pub how: How = .Top, pub width: f32 = 240.0, pub is_new: bool = false, pub bar: bool = false }
+pub struct Side { pub how: How = .Top, pub width: f32 = 240.0, pub is_new: bool = false, pub bar: BarMode = .Never }
+
+@derive(Copy, Eq)
+pub enum BarMode { Never, NewTab, Always }
+
+pub fn BarMode.word(m: BarMode) -> str { match m { .Always => "always", .NewTab => "new", .Never => "never" } }
+
+pub fn BarMode.read(text: str) -> BarMode { match text { "always" | "bar" => .Always, "new" | "bar-new" => .NewTab, _ => .Never } }
 
 @derive(Copy, Eq)
 pub enum How { Top, Side, Away }
 
-/// `side 240`, or `top 240 bar`
+/// `side 240`, `top 240 bar`, or `top 240 bar-new`
 pub fn Side.read(text: str) -> Side {
     let words = text.trim().split(" ")
     let width = if words.len() > 1 { (std.num.parse_f64(words[1]) ?? 0.0).to_f32() } else { 0.0 }
-    Side { how: match words[0] { "side" => .Side, "away" => .Away, _ => .Top }, width: if width >= 100.0 && width <= 1000.0 { width } else { 240.0 }, is_new: words[0] == "" || words[0] == "new", bar: words.contains("bar") }
+    let bar = if words.contains("bar") { BarMode.Always } else if words.contains("bar-new") { BarMode.NewTab } else { BarMode.Never }
+    Side { how: match words[0] { "side" => .Side, "away" => .Away, _ => .Top }, width: if width >= 100.0 && width <= 1000.0 { width } else { 240.0 }, is_new: words[0] == "" || words[0] == "new", bar }
 }
 
-pub fn Side.text(s: Side) -> str { "${match s.how { .Top => if s.is_new { "new" } else { "top" }, .Side => "side", .Away => "away" }} ${s.width.to_u32()}${if s.bar { " bar" } else { "" }}" }
+pub fn Side.text(s: Side) -> str {
+    let tail = match s.bar { .Always => " bar", .NewTab => " bar-new", .Never => "" }
+    "${match s.how { .Top => if s.is_new { "new" } else { "top" }, .Side => "side", .Away => "away" }} ${s.width.to_u32()}$tail"
+}
 
 /// How the last window with this profile had them.
 pub fn last_side(options: Options) -> Side needs { std.sys.Fs, std.sys.Env } { Side.read(last_word(options, "side")) }

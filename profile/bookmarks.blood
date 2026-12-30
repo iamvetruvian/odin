@@ -107,7 +107,7 @@ pub fn Browser.star(mut b: Browser, id: u32) -> Option<(Suggestion, Vec<str>, bo
     let added = b.set_star(address, title, true)
     let all = shelve(b.profile.stars)
     // The same page can be pinned in more than one space.
-    let i = all.find_index({ x => address_in(x.line) == address && if b.has_side { b.space_with(x.folder) == space } else { root_in(x.folder) == BAR } })
+    let i = all.find_index({ x => address_in(x.line) == address && if b.has_side { b.space_with(x.folder) == space } else { root_in(x.folder) == OTHERS } })
         ?? all.find_index({ x => address_in(x.line) == address }) ?? return .None
     let folders = star_folders(all, b.profile.spaces, address, all[i].folder)
     .Some((Suggestion { title: all[i].line[address.len()..].clone().trim(), url: address, tab: 0, starred: true, folder: all[i].folder.clone() }, folders, added))
@@ -115,7 +115,7 @@ pub fn Browser.star(mut b: Browser, id: u32) -> Option<(Suggestion, Vec<str>, bo
 
 /// Don't offer a move that would replace another bookmark.
 priv fn star_folders(all: [Shelved], spaces: [Space], address: str, from: str) -> Vec<str> {
-    let (folders, taken): (Vec<str>, Set<str>) = ([OTHERS, BAR, FAVOURITES], Set.new())
+    let (folders, taken): (Vec<str>, Set<str>) = ([OTHERS, FAVOURITES], Set.new())
     folders.append_move([s.root() for s in spaces])
     for x in all {
         let root = root_in(x.folder)
@@ -166,28 +166,28 @@ test "bookmarks are lines of a text file, whoever wrote them" {
         make_private(two.own)
         std.sys.Fs.write("${two.own}/bookmarks", std.bytes.of_str("[Pinned]\nhttps://m.example/ Mail\n[Work]\nhttps://m.example/ Mail at work\n")) ?? ()
         assert (try two.star("https://m.example/", "", false, "Work")).is_ok() && two.stars == ["[Pinned]", "https://m.example/ Mail", "[Bookmarks]"]
-        // They come first, and the history shows no other page of those sites until something is typed.
+        // New tab suggestions show only recently visited pages, never unvisited bookmarks.
         for address in ["https://a.example/2", "https://a.example/12", "https://c.example/", "https://c.example/"] { p.visited(address, "") }
-        assert [(x.url.clone(), x.starred) for x in p.suggest("", 9)] == [("https://a.example/12", true), ("https://c.example/", false)]
+        assert [(x.url.clone(), x.starred) for x in p.suggest("", 9)] == [("https://c.example/", false), ("https://a.example/12", false)]
         assert [(x.url.clone(), x.starred) for x in p.suggest("a.ex", 9)] == [("https://a.example/12", true), ("https://a.example/2", false)]
-        // Clearing the history leaves them.
+        // Clearing the history leaves bookmarks intact, and removes them from new tab suggestions.
         let _ = p.forget_since(0)
-        assert [x.title.clone() for x in p.suggest("", 9)] == ["Twelve é"]
-        // Of a lot from another browser an empty tab shows those that are in use.
+        assert p.suggest("", 9).is_empty() && [x.title.clone() for x in p.suggest("twelve", 9)] == ["Twelve é"]
+        // What is searched shows bookmarks first, and recently visited pages respect the limit.
         let many = [("", "https://m.example/$i", "M$i") for i in 0..20u64]
         many.append_move([("", "https://a.example/12", ""), ("", "place:x", ""), ("", "https://m.example/3", "again")])
         assert (try p.add_stars(many)) == .Ok(20) && (try p.add_stars(many)) == .Ok(0)
         p.visited("https://m.example/17", "")
-        let shown = p.suggest("", 0)
-        assert shown.len() == MOST_STARS && shown[0].url == "https://m.example/17" && shown[1].title == "Twelve é"
+        let shown = p.suggest("", 5)
+        assert shown.len() == 1 && shown[0].url == "https://m.example/17" && !shown[0].starred
         assert [x.title.clone() for x in p.starred(["m1"], 0, 1, 2, false)] == ["M10", "M11"]
-        // What stood in the bar there comes into ours, also if it is here already, and in the same order.
+        // Imported bookmark-bar items merge directly into Bookmarks, preserving subfolders and order.
         p.stars = ["https://b.example/ Mine", "https://a.example/"]
         assert (try p.write_stars()).is_ok()
         let bar = [("", "https://n.example/", "N"), ("$BAR/Work/Deep", "https://c.example/", "C"), (BAR, "https://b.example/", "B"), (BAR, "https://d.example/", "D"), ("", "https://b.example/", "B")]
         assert (try p.add_stars(bar)) == .Ok(4) && (try p.add_stars(bar)) == .Ok(0)
-        assert [x.title.clone() for x in p.starred([], 0, 0, 9, false)] == ["Mine", "D", "C", "", "N"]
-        assert p.stars == ["[$BAR/Work]", "[$BAR/Work/Deep]", "https://c.example/ C", "[$BAR]", "https://b.example/ Mine", "https://d.example/ D", "[Bookmarks]", "https://a.example/", "https://n.example/ N"]
+        assert [x.title.clone() for x in p.starred([], 0, 0, 9, false)] == ["", "Mine", "D", "N", "C"]
+        assert p.stars == ["https://a.example/", "[Bookmarks/Work]", "[Bookmarks/Work/Deep]", "https://c.example/ C", "[Bookmarks]", "https://b.example/ Mine", "https://d.example/ D", "https://n.example/ N"]
         dir.close()?
     }
 }

@@ -1,7 +1,10 @@
 /// The settings are a tab that the window draws, like an empty one. No address leads there, so neither a website nor an agent gets to them.
-/// Whoever has somebody beside them, or shares their screen, may not want a new tab to list their bookmarks and where they often go: then the profile has `off` in
+/// Whoever has somebody beside them, or shares their screen, may not want a new tab to list their recently visited pages: then the profile has `off` in
 /// the text file `places`.
 namespace odin
+
+pub const DEFAULT_RECENT_LIMIT: u64 = 5
+pub const MAX_RECENT_LIMIT: u64 = 8
 
 /// Shows them in the tab of this window that has them, or in the place of an empty one, or in a new one.
 pub fn Browser.show_settings(mut b: Browser, window: u32) needs { Machine } {
@@ -17,6 +20,22 @@ fn lists_places_in(folder: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.read_
 pub fn Browser.list_places(mut b: Browser, on: bool) needs { Machine } {
     b.profile.lists_places = on
     if b.profile.own != "" { b.keep("${b.profile.own}/places", std.bytes.of_str(if on { "on\n" } else { "off\n" })) }
+}
+
+fn recent_limit_value(text: str) -> Option<u64> {
+    let n = std.num.parse_u64(text.trim()) ?? return .None
+    if n >= 1 && n <= MAX_RECENT_LIMIT { .Some(n) } else { .None }
+}
+
+fn recent_limit_in(folder: str) -> u64 needs { std.sys.Fs } {
+    recent_limit_value(std.sys.Fs.read_text("$folder/recent-limit") ?? "") ?? DEFAULT_RECENT_LIMIT
+}
+
+pub fn Browser.set_recent_limit(mut b: Browser, text: str) -> bool needs { Machine } {
+    let n = recent_limit_value(text) ?? return false
+    b.profile.recent_limit = n
+    if b.profile.own != "" { b.keep("${b.profile.own}/recent-limit", std.bytes.of_str("$n\n")) }
+    true
 }
 
 fn trimmed_in(folder: str, name: str) -> str needs { std.sys.Fs } { (std.sys.Fs.read_text("$folder/$name") ?? "").trim().clone() }

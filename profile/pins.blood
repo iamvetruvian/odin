@@ -1,13 +1,14 @@
 /// What stays at the side of the window: favourites, and pinned tabs, which can be in folders. They are bookmarks. In the file with those the name of a folder stands
 /// in brackets before what is in it: `[Favourites]`, `[Pinned]`, `[Pinned/Recipes]`, and for the pinned tabs of other spaces than the first their name: `[Work]`,
-/// `[Work/Tickets]`. What is in `[Bookmark bar]` shows below the address while the tabs are above the page. At the end come all others behind `[Bookmarks]`, where versions that know no folders put new ones, too. A file without such names has only
+/// `[Work/Tickets]`. What is in `[Bookmarks]` shows below the address while the tabs are above the page, and legacy `[Bookmark bar]` headers are read as `[Bookmarks]`. A file without such names has only
 /// those. Whoever has one of the side open has a tab with that address as its `home`, one in each space of a window at most. Until then it is a line in a file and
 /// costs nothing.
 namespace odin
 
 pub const FAVOURITES: str = "Favourites"
 pub const PINNED: str = "Pinned"
-pub const BAR: str = "Bookmark bar"
+pub const BAR: str = "Bookmarks"
+priv const LEGACY_BAR: str = "Bookmark bar"
 priv const OTHERS: str = "Bookmarks"
 
 /// Names are no longer than this, and folders no deeper in each other.
@@ -38,6 +39,7 @@ fn shelve(lines: [str]) -> Vec<Shelved> {
         let text = x.trim()
         if !(text.starts_with("[") && text.ends_with("]") && text.len() > 2) { all.push(Shelved { folder: folder.clone(), line: x.clone() }); continue }
         let parts = [p.trim() for p in text[1..text.len() - 1].clone().split("/")]
+        if !parts.is_empty() && parts[0] == LEGACY_BAR { parts[0] = OTHERS.clone() }
         folder = std.text.join(parts.slice(0, std.num.min(parts.len(), MOST_DEPTH)), "/")
         make_folders(mut all, folder)
     }
@@ -152,7 +154,7 @@ priv fn Browser.may_keep(b: Browser) -> bool { b.options.window && !b.is_driven 
 fn Browser.keeps(b: Browser) -> bool { b.has_side && b.may_keep() }
 
 /// Whether the window has a place for what is in this folder.
-priv fn Browser.shows_in(b: Browser, folder: str) -> bool { b.may_keep() && if b.has_side { b.stays_in(folder) } else { root_in(folder) == BAR } }
+priv fn Browser.shows_in(b: Browser, folder: str) -> bool { b.may_keep() && if b.has_side { b.stays_in(folder) } else { root_in(folder) == OTHERS } }
 
 /// The windows have their tabs at the side now, or above the page.
 pub fn Browser.show_side(mut b: Browser, on: bool) needs { Machine } {

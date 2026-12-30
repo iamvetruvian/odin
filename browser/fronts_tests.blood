@@ -325,8 +325,10 @@ test "the next window is as the last one was" {
 
 test "where the tabs are is kept with the profile, whatever stands in that file" {
     for (text, how, width) in [("side 300\n", How.Side, 300.0f32), ("away 180", .Away, 180.0), ("top 240", .Top, 240.0), ("", .Top, 240.0), ("side", .Side, 240.0), ("side NaN", .Side, 240.0), ("side -5", .Side, 240.0), ("x 9e99", .Top, 240.0)] { assert Side.read(text) == Side { how, width, is_new: text == "" } }
-    for s in [Side { how: .Away, width: 251.0 }, Side { bar: true }, Side { bar: true, is_new: true }] { assert Side.read(s.text()) == s }
-    assert Side.read("").text() == "new 240" && Side.read("top 240 bar").bar
+    for s in [Side { how: .Away, width: 251.0 }, Side { bar: .Always }, Side { bar: .NewTab }, Side { bar: .Always, is_new: true }, Side { bar: .NewTab, is_new: true }] { assert Side.read(s.text()) == s }
+    assert Side.read("").text() == "new 240" && Side.read("top 240 bar").bar == .Always && Side.read("top 240 bar-new").bar == .NewTab && Side.read("top 240").bar == .Never
+    assert BarMode.read("always") == .Always && BarMode.read("new") == .NewTab && BarMode.read("never") == .Never
+    assert BarMode.Always.word() == "always" && BarMode.NewTab.word() == "new" && BarMode.Never.word() == "never"
 }
 
 test "each window goes by its own screen" {

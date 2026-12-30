@@ -48,6 +48,7 @@ pub struct Profile {
     caret: Option<bool> = .None
     /// `settings.blood`
     lists_places: bool = true
+    recent_limit: u64 = DEFAULT_RECENT_LIMIT
     /// Custom download location ("" = OS default), ask-before-save flag, and last Save-As directory.
     download_dir: str = ""
     ask_download: bool = false
@@ -119,6 +120,7 @@ fn Profile.open(name: str, private_of: str) -> Profile needs { std.sys.Fs, std.s
     p.nights = nights_in(p.own)
     p.small_links = small_links_in(p.own)
     p.lists_places = lists_places_in(p.own)
+    p.recent_limit = recent_limit_in(p.own)
     p.download_dir = trimmed_in(p.own, "download-dir")
     p.ask_download = trimmed_in(p.own, "ask-download") == "on"
     p.save_dir = trimmed_in(p.own, "save-dir")
@@ -438,26 +440,35 @@ fn Place.score(x: Place, words: [str], now: i64) -> u64 {
     sum + std.num.min(x.visits.to_u64(), 50) * 4 + 100 / (days + 1)
 }
 
-/// What the bookmarks and then the history know for a text, best first. For none that is some bookmarks, and one page of each
-/// other site.
+/// What the bookmarks and then the history know for a text, best first. For empty text (new tab),
+/// only the most recently visited pages, deduplicated by site.
 fn Profile.suggest(p: Profile, text: str, most: u64) -> Vec<Suggestion> needs { std.sys.Clock, std.sys.Fs } {
     let words = std.text.lower(text).split_whitespace()
+    if words.is_empty() {
+        let found: Vec<(i64, u64)> = [(p.places[i].last, i) for i in 0..p.places.len()]
+        js.sort_by(mut found, { a, b => if a.0 == b.0 { b.1.cmp(a.1) } else { b.0.cmp(a.0) } })
+        let (out, sites): (Vec<Suggestion>, Set<str>) = ([], Set.new())
+        for (_, i) in found {
+            if out.len() == most { break }
+            let site = site_of(p.places[i].url)
+            if !sites.insert(site.clone()) { continue }
+            if out.any({ o => o.title == p.places[i].title && bare(o.url, true) == bare(p.places[i].url, true) }) { continue }
+            out.push(Suggestion { url: p.places[i].url.clone(), title: p.places[i].title.clone(), tab: 0, icon: p.icon(site) })
+        }
+        return out
+    }
     let now = wall_seconds()
-    let out = p.starred(words, now, 0, if words.is_empty() { MOST_STARS } else { most / 2 + 1 }, words.is_empty())
-    let most = most + if words.is_empty() { out.len() } else { 0 }
+    let out = p.starred(words, now, 0, most / 2 + 1, false)
     let found: Vec<(u64, u64)> = []
     for i in 0..p.places.len() {
         let score = p.places[i].score(words, now)
         if score > 0 { found.push((score, i)) }
     }
     js.sort_by(mut found, { a, b => b.0.cmp(a.0) })
-    let sites: Set<str> = Set.new()
-    for x in out { let _ = sites.insert(site_of(x.url)) }
     for (_, i) in found {
         if out.len() == most { break }
         if p.is_starred(p.places[i].url) { continue }
         let site = site_of(p.places[i].url)
-        if !sites.insert(site.clone()) && words.is_empty() { continue }
         // One page with something else behind its address, such as a search, comes once.
         if out.any({ o => o.title == p.places[i].title && bare(o.url, true) == bare(p.places[i].url, true) }) { continue }
         out.push(Suggestion { url: p.places[i].url.clone(), title: p.places[i].title.clone(), tab: 0, icon: p.icon(site) })
@@ -518,13 +529,13 @@ test "where the user often goes, and the pictures of those sites" {
         p.keep_icon("https://b.example/", "data:image/svg+xml,<svg/>")
         p.keep_icon("https://b.example/", "data:image/png;base64,${"A".repeat(MAX_SITE_ICON)}")
         let usual = p.suggest("", 9)
-        assert [x.url.clone() for x in usual] == ["https://a.example/1", "https://b.example/"] && usual[0].icon == icon && usual[1].icon == ""
+        assert [x.url.clone() for x in usual] == ["https://b.example/", "https://a.example/2"] && usual[0].icon == "" && usual[1].icon == icon
         assert p.suggest("example", 9).len() == 3 && p.suggest("example", 2).len() == 2
-        assert p.forget("https://a.example/1").is_none()
+        assert p.forget("https://a.example/2").is_none()
         let usual = p.suggest("", 9)
-        assert usual.len() == 2 && usual[1].url == "https://a.example/2" && usual[1].icon == icon
+        assert usual.len() == 2 && usual[1].url == "https://a.example/1" && usual[1].icon == icon
         // What another program left there is read no further than what we write.
-        let file = p.forget("https://a.example/2") ?? ""
+        let file = p.forget("https://a.example/1") ?? ""
         assert p.suggest("", 9).len() == 1 && file == p.icon_file("https://a.example")
         std.sys.Fs.write(file, std.bytes.of_str("data:image/svg+xml,<svg/>")) ?? ()
         assert p.icon("https://a.example") == ""

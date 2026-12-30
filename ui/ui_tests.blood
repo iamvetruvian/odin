@@ -809,9 +809,9 @@ test "what stays at the side opens with a click, and tabs go there and back with
 test "the star gives the keyboard to the name, then the folder, then Remove" {
     let t = odin.Tab { id: 1, page: 1, live: 1, url: "https://a.example/", title: "A", session: Map.new(), told: Set.new() }
     let star = odin.Suggestion { url: t.url.clone(), title: "Amble", tab: 0, starred: true, folder: "Bookmarks" }
-    let news = ["{\"name\":\"state\",\"data\":${describe(0, [t], [1], 1, false, false, false, [])}}", "{\"name\":\"bookmark\",\"data\":{\"star\":${describe_place(star)},\"folders\":[\"Bookmarks\",\"Bookmark bar\"]}}"]
+    let news = ["{\"name\":\"state\",\"data\":${describe(0, [t], [1], 1, false, false, false, [])}}", "{\"name\":\"bookmark\",\"data\":{\"star\":${describe_place(star)},\"folders\":[\"Bookmarks\",\"Favourites\",\"Pinned\"]}}"]
     let (asked, wrong, said) = interface_told(news, [("\"ui.star\"", "\"Bookmark renamed and moved.\"")], [], 1000.0, "Walk\t↓\n")
-    assert wrong == "" && asked.any({ x => x.contains("\"ui.star\"") && x.contains("\"into\":\"Bookmark bar\"") && x.contains("\"name\":\"Walk\"") })
+    assert wrong == "" && asked.any({ x => x.contains("\"ui.star\"") && x.contains("\"into\":\"Favourites\"") && x.contains("\"name\":\"Walk\"") })
     assert said.contains("Bookmark renamed and moved.")
     let (remove, _, heard) = interface_told(news, [("\"ui.forget\"", "true")], [], 1000.0, "\t\t\n")
     assert remove.any({ x => x.contains("\"ui.forget\"") && x.contains("\"folder\":\"Bookmarks\"") })
@@ -829,7 +829,7 @@ test "the keyboard reaches even an empty bookmark bar and opens the menu of a fo
     let t = odin.Tab { id: 1, page: 1, live: 1, url: "https://1.example/", title: "T1", session: Map.new(), told: Set.new() }
     let news: Vec<str> = ["{\"name\":\"bar\",\"data\":true}", "{\"name\":\"state\",\"data\":${describe(0, [t], [], 1, false, false, false, [])}}", "{\"name\":\"address\",\"data\":false}"]
     let reach = "\t\t\t\t\t\t"
-    for (keys, wanted) in [("☰↓\n", "\"ui.add_folder\""), ("☰↓↓\n", "\"ui.pin\",\"params\":{\"tab\":1,\"into\":\"Bookmark bar\"}")] {
+    for (keys, wanted) in [("☰↓\n", "\"ui.add_folder\""), ("☰↓↓\n", "\"ui.pin\",\"params\":{\"tab\":1,\"into\":\"Bookmarks\"}")] {
         let (asked, wrong, _) = interface_told(news, [], [], 1000.0, "$reach$keys")
         assert wrong == "" && asked.any({ x => x.contains(wanted) })
     }
@@ -858,11 +858,11 @@ test "bookmarks below the address open with a click, what doesn't fit is behind 
     let (address, first, folder, third, last) = ((133.0f32, 58.0f32), (30.0f32, 93.0f32), (150.0f32, 93.0f32), (260.0f32, 93.0f32), (885.0f32, 93.0f32))
     let cases: Vec<(Vec<(f32, f32)>, str)> = [
         ([first], "\"ui.open\",\"params\":{\"url\":\"https://a.example/a\""),
-        ([address, first, (12.0f32, 93.0f32)], "\"ui.pin\",\"params\":{\"tab\":1,\"into\":\"Bookmark bar\",\"before\":\"https://a.example/a\"}"),
-        ([address, third, folder], "\"ui.pin\",\"params\":{\"tab\":1,\"into\":\"Bookmark bar/Work\",\"before\":\"\"}"),
-        ([third, folder, first, (12.0f32, 93.0f32)], "\"ui.pin\",\"params\":{\"what\":\"https://long-name-0.example/with-more\",\"into\":\"Bookmark bar\",\"before\":\"https://a.example/a\",\"from\":\"Bookmark bar\"}"),
+        ([address, first, (12.0f32, 93.0f32)], "\"ui.pin\",\"params\":{\"tab\":1,\"into\":\"Bookmarks\",\"before\":\"https://a.example/a\"}"),
+        ([address, third, folder], "\"ui.pin\",\"params\":{\"tab\":1,\"into\":\"Bookmarks/Work\",\"before\":\"\"}"),
+        ([third, folder, first, (12.0f32, 93.0f32)], "\"ui.pin\",\"params\":{\"what\":\"https://long-name-0.example/with-more\",\"into\":\"Bookmarks\",\"before\":\"https://a.example/a\",\"from\":\"Bookmarks\"}"),
         // Behind all that shows, which isn't the last one.
-        ([first, last], "\"ui.pin\",\"params\":{\"what\":\"https://a.example/a\",\"into\":\"Bookmark bar\",\"before\":\"https://long-name-"),
+        ([first, last], "\"ui.pin\",\"params\":{\"what\":\"https://a.example/a\",\"into\":\"Bookmarks\",\"before\":\"https://long-name-"),
         // Out of the window.
         ([address, first, (30.0f32, -3.0f32)], "\"ui.carry\",\"params\":{\"url\":\"https://1.example/\",\"name\":\"T1\",\"html\":\"<a href=\\\"https://1.example/\\\">T1</a>\",\"x\":"),
         ([first, (-3.0f32, 93.0f32), folder], "\"ui.carry\",\"params\":{\"url\":\"https://a.example/a\",\"name\":\"a.example/a\""),
@@ -875,7 +875,7 @@ test "bookmarks below the address open with a click, what doesn't fit is behind 
         if wanted.contains("ui.carry") { assert !asked.any({ x => x.contains("ui.pin") }) }
     }
     // A link of a page, above an item and beside all of that.
-    for (x, wanted) in [(12.0f32, "\"ui.pin\",\"params\":{\"what\":\"https://c.example/\",\"into\":\"Bookmark bar\",\"before\":\"https://a.example/a\",\"name\":\"See\"}"), (-900.0, "\"ui.open\",\"params\":{\"url\":\"https://c.example/\",\"new_tab\":true}")] {
+    for (x, wanted) in [(12.0f32, "\"ui.pin\",\"params\":{\"what\":\"https://c.example/\",\"into\":\"Bookmarks\",\"before\":\"https://a.example/a\",\"name\":\"See\"}"), (-900.0, "\"ui.open\",\"params\":{\"url\":\"https://c.example/\",\"new_tab\":true}")] {
         let told = news.clone()
         told.push("{\"name\":\"dropped\",\"data\":{\"url\":\"https://c.example/\",\"name\":\"See\",\"x\":${x.abs()},\"y\":${if x > 0.0 { 55u32 } else { 20 }}}}")
         let (asked, wrong, _) = interface_told(told, [], [])
@@ -887,11 +887,11 @@ test "bookmarks below the address open with a click, what doesn't fit is behind 
     assert wrong == "" && asked.any({ x => x.contains(cases[0].1) })
     // The right button offers the folder beside it.
     let (asked, wrong, _) = interface_told(news, [], [first], 1000.0, "xx↓↓↓\n", 0, .None, 2)
-    assert wrong == "" && asked.any({ x => x.contains("\"ui.pin\",\"params\":{\"what\":\"https://a.example/a\",\"into\":\"Bookmark bar/Work\",\"from\":\"Bookmark bar\"}") })
+    assert wrong == "" && asked.any({ x => x.contains("\"ui.pin\",\"params\":{\"what\":\"https://a.example/a\",\"into\":\"Bookmarks/Work\",\"from\":\"Bookmarks\"}") })
     // It goes with the keys.
     news.push("{\"name\":\"bar\",\"data\":null}")
     let (asked, wrong, _) = interface_told(news, [], [])
-    assert wrong == "" && asked.any({ x => x.contains("\"ui.side\",\"params\":{\"how\":\"top\",\"wide\":240,\"bar\":false}") })
+    assert wrong == "" && asked.any({ x => x.contains("\"ui.side\",\"params\":{\"how\":\"top\",\"wide\":240,\"bar\":\"never\"}") })
 }
 
 test "whoever holds a tab sees where the first one goes that stays, and nothing moves for that" {
@@ -1379,7 +1379,7 @@ test "a website that wants a folder gets it from the button that says so, and no
 priv fn settings_shown(allowed: str = "", grants: str = "") -> (str, Vec<(str, str)>) {
     let t = odin.Tab { id: 1, page: 1, live: 1, url: "about:blank", title: "", has_settings: true, session: Map.new(), told: Set.new() }
     t.arrive(.Push, "about:blank", .None, 1)
-    let is = "{\"search\":\"https://duckduckgo.com/?q=%s\",\"quiet\":true,\"dark\":\"desktop\",\"night\":false,\"zoom\":100,\"places\":true,\"small\":false,\"newer\":true,\"guess\":false,\"allowed\":[$allowed],\"grants\":[$grants]}"
+    let is = "{\"search\":\"https://duckduckgo.com/?q=%s\",\"quiet\":true,\"dark\":\"desktop\",\"night\":false,\"zoom\":100,\"places\":true,\"recent_limit\":5,\"small\":false,\"newer\":true,\"guess\":false,\"allowed\":[$allowed],\"grants\":[$grants]}"
     ("{\"name\":\"state\",\"data\":${describe(0, [t], [], 1, false, false, false, ["null"], "on")}}", [("\"ui.settings\"", is), ("\"ui.usual\"", "{\"is\":true}")])
 }
 
@@ -1389,7 +1389,7 @@ priv fn tabbed(keys: str) -> str { if keys == "" { "" } else { "${"\t".repeat((k
 test "a rejected search engine address is announced without changing the name of its field" {
     let (state, answers) = settings_shown()
     answers.push(("\"ui.set\"", "{\"error\":\"Bad address\"}"))
-    let (asked, wrong, here) = interface_told([state], answers, [], 1000.0, tabbed("7←\twrong\n"))
+    let (asked, wrong, here) = interface_told([state], answers, [], 1000.0, tabbed("8←\twrong\n"))
     assert wrong == "" && asked.any({ x => x.contains("\"what\":\"search\",\"to\":\"wrong\"") })
     assert here.contains("\"Address of that search engine, with %s where the words go\"")
     assert here.split("Not saved. Use an http:// or https:// address with %s where the words go.").len() == 2
@@ -1411,25 +1411,25 @@ test "the settings have the place and the keyboard of a page, and what somebody 
     let missing = ""
     // From field to field with Tab, and with the arrows within a choice.
     for (keys, wanted) in [
-        ("1→", "{\"what\":\"dark\",\"to\":\"light\"}"), ("2 ", "{\"what\":\"night\",\"to\":true}"), ("3→", "{\"how\":\"side\""), ("4 ", "\"bar\":true"),
-        ("5→", "{\"what\":\"zoom\",\"to\":\"105\"}"), ("6 ", "{\"what\":\"places\",\"to\":false}"),
-        ("7→", "{\"what\":\"search\",\"to\":\"https://www.google.com/search?q=%s\"}"), ("7→→→→→\thttps://a.example/%s\t", "{\"what\":\"search\",\"to\":\"https://a.example/%s\"}"),
-        ("8 ", "{\"what\":\"guess\",\"to\":true}"), ("9 ", "{\"what\":\"quiet\",\"to\":false}"), ("9\t\n\t\t\t\t\n", "\"ui.clear\""),
-        ("9\t\t\t\t\t ", "{\"what\":\"small\",\"to\":true}"), ("9\t\t\t\t\t\t ", "{\"what\":\"newer\",\"to\":false}"),
+        ("1→", "{\"what\":\"dark\",\"to\":\"light\"}"), ("2 ", "{\"what\":\"night\",\"to\":true}"), ("3→", "{\"how\":\"side\""), ("4←", "\"bar\":\"new\""),
+        ("5→", "{\"what\":\"zoom\",\"to\":\"105\"}"), ("6→", "{\"what\":\"recent_limit\",\"to\":\"6\"}"), ("7 ", "{\"what\":\"places\",\"to\":false}"),
+        ("8→", "{\"what\":\"search\",\"to\":\"https://www.google.com/search?q=%s\"}"), ("8→→→→→\thttps://a.example/%s\t", "{\"what\":\"search\",\"to\":\"https://a.example/%s\"}"),
+        ("9 ", "{\"what\":\"guess\",\"to\":true}"), ("9\t ", "{\"what\":\"quiet\",\"to\":false}"), ("9\t\t\n\t\t\t\t\n", "\"ui.clear\""),
+        ("9\t\t\t\t\t\t ", "{\"what\":\"small\",\"to\":true}"), ("9\t\t\t\t\t\t\t ", "{\"what\":\"newer\",\"to\":false}"),
     ] {
         let (asked, wrong, _) = interface_told([state.clone()], answers, [], 1000.0, tabbed(keys))
         if wrong != "" || !asked.any({ x => x.contains(wanted) }) { missing.push("$wrong$wanted\n") }
     }
     assert missing == ""
     // Somebody wants to see a part of it, and what a sheet took from it gets the keyboard back.
-    for (news, keys, there) in [("{\"name\":\"settings\",\"data\":\"about\"}", "", "About"), ("{\"name\":\"set\",\"data\":null}", "9\t\n\u{1b}", "Clear history and data"), ("{\"name\":\"set\",\"data\":null}", "7→→→→→", "Another one")] {
+    for (news, keys, there) in [("{\"name\":\"settings\",\"data\":\"about\"}", "", "About"), ("{\"name\":\"set\",\"data\":null}", "9\t\t\n\u{1b}", "Clear history and data"), ("{\"name\":\"set\",\"data\":null}", "8→→→→→", "Another one")] {
         let (_, wrong, here) = interface_told([state.clone(), news.clone()], answers, [], 1000.0, tabbed(keys))
         assert wrong == "" && here.contains("\"$there\"")
     }
     // Websites that are an exception are in lists, those in a space with sign-ins of its own with that.
     let grants = "[\"https://b.example\",\"b.example\",\"camera\",true],[\"https://b.example\",\"b.example\",\"notifications\",false],[\"4000000001 https://a.example\",\"a.example (Work)\",\"microphone\",true]"
     let (state, answers) = settings_shown("\"z.example\",\"c.example\"", grants)
-    for (keys, wanted, there) in [("9\t\n", "{\"what\":\"allowed\",\"to\":\"c.example\"}", "Block ads and trackers on c.example again"), ("9\t\t\t\n", "{\"what\":\"grants\",\"to\":\"4000000001 https://a.example\"}", "Ask me again about a.example (Work)"), ("9\t\t\t\t\n", "{\"what\":\"grants\",\"to\":\"https://b.example\"}", "Ask me again about b.example"), ("9\t\t\t\t\t", "", "Clear history and data")] {
+    for (keys, wanted, there) in [("9\t\t\n", "{\"what\":\"allowed\",\"to\":\"c.example\"}", "Block ads and trackers on c.example again"), ("9\t\t\t\t\n", "{\"what\":\"grants\",\"to\":\"4000000001 https://a.example\"}", "Ask me again about a.example (Work)"), ("9\t\t\t\t\t\n", "{\"what\":\"grants\",\"to\":\"https://b.example\"}", "Ask me again about b.example"), ("9\t\t\t\t\t\t", "", "Clear history and data")] {
         let (asked, wrong, here) = interface_told([state.clone()], answers, [], 1000.0, tabbed(keys))
         assert wrong == "" && here.contains("\"$there\"") && (wanted == "" || asked.any({ x => x.contains(wanted) }))
     }
@@ -1855,4 +1855,33 @@ test "a link dropped from a page tells the browser which page it came from" {
     let dropped = "{\"name\":\"dropped\",\"data\":{\"url\":\"https://c.example/\",\"name\":\"See\",\"x\":20,\"y\":20,\"page\":7}}"
     let (asked, wrong, _) = interface_told([state, dropped], [], [])
     assert wrong == "" && asked.any({ x => x.contains("\"ui.open\",\"params\":{\"url\":\"https://c.example/\",\"new_tab\":true,\"page\":7}") })
+}
+
+test "downloads and proxies dropdowns anchor directly below their buttons when the bookmarks bar is visible" {
+    let t = odin.Tab { id: 1, page: 1, live: 1, url: "https://a.example/", title: "A", session: Map.new(), told: Set.new() }
+    let state = "{\"name\":\"state\",\"data\":${describe(0, [t], [], 1, false, false, false, [])}}"
+    let probe = "run('ui.ready'); setTimeout(() => { open_downloads(); const lr = $('loads').getBoundingClientRect(), dr = $('downloads').getBoundingClientRect(); open_proxies(); const pr = $('proxy').getBoundingClientRect(), qr = $('proxies').getBoundingClientRect(); const shelf_vis = !$('shelf').hidden; const bar_b = $('bar').getBoundingClientRect().bottom; run('ui.says', { shelf_vis, dl_gap: Math.round(dr.top - lr.bottom), px_gap: Math.round(qr.top - pr.bottom), dl_above_bar_end: dr.top < bar_b, px_above_bar_end: qr.top < bar_b, dl_right: Math.round(Math.abs(dr.right - lr.right)), px_right: Math.round(Math.abs(qr.right - pr.right)) }) }, 2800)"
+    let html = INTERFACE.replace("run('ui.ready')", probe)
+    let (asked, wrong, _) = interface_told([state, "{\"name\":\"files\",\"data\":[]}"], [], [], 4000.0, "", 1, .None, 0, "top 240 bar", 600.0, 1.0, false, html)
+    assert wrong == "" && asked.any({ x => x.contains("\"shelf_vis\":true") && x.contains("\"dl_gap\":4") && x.contains("\"px_gap\":4") && x.contains("\"dl_above_bar_end\":true") && x.contains("\"px_above_bar_end\":true") && x.contains("\"dl_right\":0") && x.contains("\"px_right\":0") })
+}
+
+test "bookmarks bar modes and renamed settings labels work across browser and web pages" {
+    let web = odin.Tab { id: 1, page: 1, live: 1, url: "https://a.example/", title: "A", session: Map.new(), told: Set.new() }
+    let settings_t = odin.Tab { id: 2, page: 2, live: 2, url: "about:blank", title: "", has_settings: true, session: Map.new(), told: Set.new() }
+    let dl_t = odin.Tab { id: 3, page: 3, live: 3, url: "about:blank", title: "", has_downloads: true, session: Map.new(), told: Set.new() }
+    let fresh_t = odin.Tab { id: 4, page: 4, live: 4, url: "about:blank", title: "", session: Map.new(), told: Set.new() }
+    let probe = "run('ui.ready'); setTimeout(async () => { await draw_settings(); const h2 = $('of-look').textContent, theme = $('shades-of').textContent, bsec = $('bar-of').textContent, places = settings.querySelector('[name=places]').nextElementSibling.firstChild.textContent; const rl = $('recent-limit'); const rl_val = rl.value, rl_max = rl.max; const on_settings = !$('shelf').hidden; run('ui.says', { h2, theme, bsec, places, rl_val, rl_max, on_settings }) }, 2800)"
+    let html = INTERFACE.replace("run('ui.ready')", probe).replace("const is = await run('ui.settings')", "const is = { search: 'https://duckduckgo.com/?q=%s', grants: [], dark: 'light', night: false, places: true, recent_limit: 5, small: false, newer: false }")
+    let st_settings = "{\"name\":\"state\",\"data\":${describe(0, [web.clone(), settings_t, dl_t.clone(), fresh_t.clone()], [], 2, false, false, false, [])}}"
+    let (asked_s, wrong_s, _) = interface_told([st_settings], [], [], 4000.0, "", 1, .None, 0, "top 240 bar-new", 600.0, 1.0, false, html)
+    assert wrong_s == "" && asked_s.any({ x => x.contains("\"h2\":\"Appearance\"") && x.contains("\"theme\":\"Theme\"") && x.contains("\"bsec\":\"Bookmarks\"") && x.contains("\"places\":\"Show recently visited pages\"") && x.contains("\"rl_val\":\"5\"") && x.contains("\"rl_max\":\"8\"") && x.contains("\"on_settings\":true") })
+    // In `bar-new` mode: hidden on normal web page, shown on New Tab and Downloads.
+    let vis_probe = "run('ui.ready'); setTimeout(() => { run('ui.says', { shelf_vis: !$('shelf').hidden }) }, 2800)"
+    let vis_html = INTERFACE.replace("run('ui.ready')", vis_probe)
+    for (active, want) in [(1u32, false), (3u32, true), (4u32, true)] {
+        let st = "{\"name\":\"state\",\"data\":${describe(0, [web.clone(), dl_t.clone(), fresh_t.clone()], [], active, false, false, false, [])}}"
+        let (asked, wrong, _) = interface_told([st], [], [], 4000.0, "", 1, .None, 0, "top 240 bar-new", 600.0, 1.0, false, vis_html)
+        assert wrong == "" && asked.any({ x => x.contains("\"shelf_vis\":$want") })
+    }
 }

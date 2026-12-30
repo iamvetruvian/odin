@@ -406,9 +406,9 @@ test "signed sums are checked for their key, version, platform and digest" {
     assert checked_sums(std.bytes.of_str(good), update_sign(good, seed_x), "99.0.0", name, keys) is .Err(why) && why == "its signature is not ours"
     assert checked_sums(std.bytes.of_str(good), sig[..32], "99.0.0", name, keys) is .Err(why) && why == "its signature is not ours"
     // An old version signed, or one that is not newer than ours.
-    let old = update_sums("0.0.1", archive)
-    assert checked_sums(std.bytes.of_str(old), update_sign(old, seed_a), "99.0.0", name, keys) is .Err(why) && why == "it is for version 0.0.1, not 99.0.0"
-    assert checked_sums(std.bytes.of_str(old), update_sign(old, seed_a), "0.0.1", name, keys) is .Err(why) && why.starts_with("version 0.0.1 is not newer than")
+    let old = update_sums("0.0.2", archive)
+    assert checked_sums(std.bytes.of_str(old), update_sign(old, seed_a), "99.0.0", name, keys) is .Err(why) && why == "it is for version 0.0.2, not 99.0.0"
+    assert checked_sums(std.bytes.of_str(old), update_sign(old, seed_a), "0.0.2", name, keys) is .Err(why) && why.starts_with("version 0.0.2 is not newer than")
     // The same version only for whoever changes over to the program for ARM.
     let same = update_sums(VERSION, archive)
     for (file, is) in [(name.clone(), false), ("odin-windows-x86_64.zip", false), ("odin-windows-aarch64.zip", !(std.os.host_cpu() is .Aarch64))] {
@@ -451,10 +451,10 @@ test "an update changes the program only after both signed files and its own sum
             assert update_failed(b, "its signature is missing or cut off") && (std.sys.Fs.read_text(image) ?? "") == "old"
             // Old version signed.
             assert b.start_update(keys)
-            let old = update_sums("0.0.1", archive)
+            let old = update_sums("0.0.2", archive)
             update_send(mut b, "https://example/SHA256SUMS", std.bytes.of_str(old))
             update_send(mut b, "https://example/SHA256SUMS.sig", update_sign(old, seed_a))
-            assert update_failed(b, "it is for version 0.0.1, not 99.0.0") && (std.sys.Fs.read_text(image) ?? "") == "old"
+            assert update_failed(b, "it is for version 0.0.2, not 99.0.0") && (std.sys.Fs.read_text(image) ?? "") == "old"
             // The file of another platform.
             assert b.start_update(keys)
             let name = b.newer.archive.clone()

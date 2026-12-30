@@ -500,9 +500,10 @@ html:not(.away) #verge, .away #pull { display: none; }
         -odin-curtain(28% 78% 2.8 in oklab, var(--glow-halo-0) 0%, var(--glow-halo-1) 25%, var(--glow-halo-2) 54%, var(--glow-halo-3) 80%, transparent 100%);
 }
 .side #start { inset: var(--top) var(--right) var(--below) var(--left); border-radius: 8px; }
-.away :is(#start, #settings) { border-radius: 0; }
+.away :is(#start, #settings, #downloads-page) { border-radius: 0; }
 @media (max-height: 460px) { #start::before, #start::after { display: none; } }
-.fresh { --high: max(84px, 22vh); }
+.fresh { --high: max(calc(var(--top) + 16px), 22vh); }
+.side .fresh { --high: max(84px, 22vh); }
 #start svg { position: absolute; left: calc(50% - 142px); top: var(--high); width: 284px; height: 50px; }
 #promise { position: absolute; left: 20px; right: 20px; top: calc(var(--high) + 166px); max-width: 460px; margin: 0 auto; text-align: center; font-size: 14px; line-height: 21px; color: var(--soft); }
 #promise b { color: var(--ink); }
@@ -526,7 +527,7 @@ body:has(#suggest:not([hidden])) #promise { display: none; }
 /* The settings, which are in a tab as well: a sheet for each part, one below the other. */
 #settings { position: fixed; inset: var(--top) var(--right) var(--below) var(--left); overflow: auto; outline: 0; background: var(--bar); }
 .side #settings { border-radius: 8px; }
-.side #settings label:has([name=bar]), .private #places-of small { display: none; }
+.side #settings #bar-setting, .private #places-of small { display: none; }
 .tick:has(input:disabled) { opacity: 0.55; }
 #settings > div { max-width: 640px; margin: 0 auto; padding: 28px 16px 40px; }
 #settings h1 { margin: 0 0 14px 18px; font-size: 22px; line-height: 28px; font-weight: 600; }
@@ -537,9 +538,11 @@ body:has(#suggest:not([hidden])) #promise { display: none; }
 .pair { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 16px; padding: 4px 0; }
 .pair .choices { flex-wrap: wrap; max-width: 100%; margin: 0; }
 .pair .choices label { flex: auto; padding: 5px 16px; }
-#default-zoom { accent-color: var(--ink); width: min(200px, 40vw); vertical-align: middle; }
-:is(#default-zoom, #keeps, .tick [type=checkbox], .tick [type=radio]):focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; border-radius: 4px; }
-#zoom-value { display: inline-block; min-width: 46px; text-align: right; }
+.sub { padding: 6px 0 4px; }
+.sub > span { display: block; margin-bottom: 2px; font-weight: 500; }
+#default-zoom, #recent-limit { accent-color: var(--ink); width: min(200px, 40vw); vertical-align: middle; }
+:is(#default-zoom, #recent-limit, #keeps, .tick [type=checkbox], .tick [type=radio]):focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; border-radius: 4px; }
+#zoom-value, #recent-limit-value { display: inline-block; min-width: 46px; text-align: right; }
 /* Below the words of its switch. */
 #allowed { margin-left: 26px; }
 /* With room for the ring around a button. */
@@ -839,8 +842,8 @@ body:has(:is(#passkey, #crash):not([hidden])) #dialog.wish, body:has(#dialog:not
 </main>
 <main id="settings" aria-label="Settings" tabindex="-1" hidden><div hidden>
     <h1>Settings</h1>
-    <section aria-labelledby="of-look"><h2 id="of-look">Look</h2>
-        <div class="pair"><span id="shades-of">Colours</span><div class="choices" role="radiogroup" aria-labelledby="shades-of">
+    <section aria-labelledby="of-look"><h2 id="of-look">Appearance</h2>
+        <div class="pair"><span id="shades-of">Theme</span><div class="choices" role="radiogroup" aria-labelledby="shades-of">
             <label><input type="radio" name="dark" value="desktop">As the system</label>
             <label><input type="radio" name="dark" value="light">Light</label>
             <label><input type="radio" name="dark" value="dark">Dark</label>
@@ -850,14 +853,21 @@ body:has(:is(#passkey, #crash):not([hidden])) #dialog.wish, body:has(#dialog:not
             <label><input type="radio" name="side" value="top">Above the page</label>
             <label><input type="radio" name="side" value="side">At the side</label>
         </div></div>
-        <label class="tick"><input type="checkbox" name="bar"><span>Bookmarks in a bar below the address</span></label>
+        <div class="sub" id="bar-setting"><span id="bar-of">Bookmarks</span><div role="radiogroup" aria-labelledby="bar-of">
+            <label class="tick"><input type="radio" name="bar" value="always"><span>Always show bookmarks bar</span></label>
+            <label class="tick"><input type="radio" name="bar" value="new"><span>Only show bookmarks bar on new tab and other browser pages</span></label>
+            <label class="tick"><input type="radio" name="bar" value="never"><span>Never show bookmarks bar</span></label>
+        </div></div>
         <label class="tick"><input type="checkbox" name="title_bar"><span>Show title bar<small id="title-bar-note"></small></span></label>
         <div class="pair"><label for="default-zoom">Default zoom for websites</label><div>
             <input id="default-zoom" type="range" name="zoom" min="50" max="200" step="5"><output id="zoom-value" for="default-zoom" aria-hidden="true"></output>
         </div></div>
+        <div class="pair"><label for="recent-limit">Recently visited pages on new tab</label><div>
+            <input id="recent-limit" type="range" name="recent_limit" min="1" max="8" step="1"><output id="recent-limit-value" for="recent-limit" aria-hidden="true"></output>
+        </div></div>
     </section>
     <section aria-labelledby="of-new"><h2 id="of-new">New tab</h2>
-        <label class="tick"><input type="checkbox" name="places"><span>Show bookmarks and where I often go<small>Turn this off if others see your screen. The address bar still finds them as you type.</small></span></label>
+        <label class="tick"><input type="checkbox" name="places"><span>Show recently visited pages<small>Turn this off if others see your screen. The address bar still finds pages as you type.</small></span></label>
     </section>
     <section id="search" aria-labelledby="of-search" tabindex="-1"><h2 id="of-search">Search</h2>
         <div id="engines" role="radiogroup" aria-labelledby="of-search">
@@ -976,7 +986,7 @@ body:has(:is(#passkey, #crash):not([hidden])) #dialog.wish, body:has(#dialog:not
         <button class="choice" type="button" id="settle">Move to my tabs</button>
         <button class="tool" id="more" aria-label="Menu" aria-haspopup="menu" aria-expanded="false"><svg width="16" height="16"><path d="M3 4.5h10M3 8h10M3 11.5h10"/></svg></button>
     </div>
-    <div id="shelf" role="toolbar" aria-label="Bookmark bar" hidden><button type="button" id="beyond" title="More bookmarks" aria-label="More bookmarks" aria-haspopup="menu" tabindex="-1">»</button></div>
+    <div id="shelf" role="toolbar" aria-label="Bookmarks bar" hidden><button type="button" id="beyond" title="More bookmarks" aria-label="More bookmarks" aria-haspopup="menu" tabindex="-1">»</button></div>
     <div id="busy"></div>
     <div id="slot"></div>
     <div id="faves" role="tablist" aria-label="Favourites"></div>
@@ -1291,6 +1301,7 @@ function draw() {
     // Whoever has many tabs hears once that they can be at the side, and not beside another question.
     if (is_new && fresh && !is_private && state.tabs.length > 8 && $('newer').hidden && $('usual').hidden) is_new = false, show('aside', true), keep_side()
     else if (now !== shown) show('aside', false)
+    draw_shelf()
     cover()
     if (now === shown) return
     const is_other = shown.split(' ')[0] !== now.split(' ')[0], had_settings = shown.split(' ')[2] === 'true' || shown.split(' ')[3] === 'true'
@@ -1519,7 +1530,7 @@ function cover() {
     for (const [name, size] of [['--left', begins], ['--end', end], ['--edge', edge], ['--right', end + right], ['--below', edge + below], ['--first', left]]) root.style.setProperty(name, size + 'px')
     if (text !== covered) covered = text, run('ui.cover', next)
 }
-addEventListener('resize', () => { if (open === 'menu') close_sheet(); arrange(); draw(); draw_offers() })
+addEventListener('resize', () => { if (open === 'menu') close_sheet(); arrange(); draw(); draw_offers(); if (/^(site|downloads|proxies|bookmark|behind)$/.test(open) && return_to) $(open).style.cssText = hang(return_to, open) })
 
 /// A click on a button leaves the keyboard to the page, also on one that is off, which hears of no `mouseup`, and so does a finger that only scrolls.
 for (const type of ['pointerup', 'touchend', 'touchcancel']) addEventListener(type, () => setTimeout(() => {
@@ -1535,7 +1546,8 @@ $('row').addEventListener('mousedown', e => { if (e.target === $('row') && tab()
 /// Where the user wants them: on `top`, at the `side`, or there but put `away`, so that it only comes over the page while the mouse is at the left edge. And how
 /// wide that is. The windows of agents and the small ones that pages open have them on top in any case, and get nothing here.
 const KEPT = '{SIDE}'
-let [how, wide, bar] = /^(new|top|side|away) \d+( bar)?$/.test(KEPT) ? KEPT.split(' ') : ['top', 240]
+let [how, wide, kept_bar] = /^(new|top|side|away) \d+( (bar|bar-new))?$/.test(KEPT) ? KEPT.split(' ') : ['top', 240]
+let bar = kept_bar === 'bar' ? 'always' : kept_bar === 'bar-new' ? 'new' : 'never'
 /// They are on top, and nobody said yet that they can be elsewhere.
 let is_new = how === 'new'
 if (is_new) how = 'top'
@@ -1583,7 +1595,7 @@ function put_side(next) {
     else if (how === 'away') notify('The side comes back when the mouse is at the left edge.', 'Keep it here', () => put_side('side'))
     else notify()
 }
-const keep_side = () => run('ui.side', { how: is_new ? 'new' : how, wide: width(), bar: !!bar })
+const keep_side = () => run('ui.side', { how: is_new ? 'new' : how, wide: width(), bar })
 /// The keys lead to the side, and once the tabs are there they put it away and bring it back. Or another window has them somewhere else now.
 odin.on('side', there => {
     if (!KEPT) return
@@ -2144,8 +2156,8 @@ $('bar').addEventListener('wheel', e => {
 // --- The bar of bookmarks ---
 
 /// The folder of the bookmarks that shows there. With the tabs at the side there is none, since favourites and pinned tabs are that.
-const BAR = 'Bookmark bar'
-const shows_bar = () => !!bar && !side && !is_private
+const BAR = 'Bookmarks'
+const shows_bar = () => !side && !is_private && (bar === 'always' || bar === 'new' && is_drawn(tab()))
 const above = folder => folder.slice(0, folder.lastIndexOf('/')), book_name = k => k.url ? k.title || short(k.url) : last_part(k.folder)
 /// What is right in a folder, in order.
 const books_in = folder => kept.filter(k => (k.url ? k.folder : above(k.folder)) === folder)
@@ -2180,8 +2192,8 @@ function fit_shelf() {
     $('beyond').tabIndex = all[0]?.hidden ? 0 : -1
     all.forEach((e, i) => e.tabIndex = i ? -1 : 0)
 }
-function put_bar(on) {
-    bar = on
+function put_bar(mode) {
+    bar = mode === true || mode === 'always' ? 'always' : mode === 'new' ? 'new' : 'never'
     draw_shelf()
     cover()
     keep_side()
@@ -2189,9 +2201,16 @@ function put_bar(on) {
 /// The keys show it or hide it. Or another window did. Windows of agents and the small ones that pages open have none.
 odin.on('bar', on => {
     if (!KEPT) return
-    if (on !== null) return bar = on, draw_shelf(), cover()
+    if (on !== null) {
+        bar = on === true || on === 'always' ? 'always' : on === 'new' ? 'new' : 'never'
+        draw_shelf()
+        cover()
+        if (tab()?.settings) draw_settings()
+        return
+    }
     if (side || is_private) return notify(side ? 'With your tabs at the side, favourites and pinned tabs are your bookmark bar.' : 'A private window has no bookmark bar.')
-    put_bar(!bar)
+    put_bar(bar === 'never' ? 'always' : 'never')
+    if (tab()?.settings) draw_settings()
 })
 
 const book_apart = e => e.ctrlKey || e.metaKey || e.button === 1
@@ -2245,7 +2264,7 @@ function book_menu(k, x, y, from = $('beyond')) {
             if (k.url) notify(`“${book_name(k)}” is deleted.`, 'Undo', () => run('ui.pin', { what, into: around, before: next?.url || next?.folder || '', name: k.title }))
         }]] : [],
         null,
-        ['Hide the bookmark bar', 'Ctrl+Shift+B', () => put_bar(false)],
+        ['Hide the bookmark bar', 'Ctrl+Shift+B', () => put_bar('never')],
     ], x, y)
 }
 $('beyond').onclick = () => open_books(unseen(), $('beyond'))
@@ -2794,18 +2813,29 @@ function open_sheet(id, from, first) {
     show(id, true)
     return_to = from ?? null
     from?.setAttribute('aria-expanded', true)
-    if (/^(site|downloads|proxies|bookmark)$/.test(id)) $(id).style.cssText = hang(from)
-    else if (id === 'space') $(id).style.cssText = hang($('space-row'))
+    if (/^(site|downloads|proxies|bookmark|behind)$/.test(id)) $(id).style.cssText = hang(from, id)
+    else if (id === 'space') $(id).style.cssText = hang($('space-row'), id)
     cover()
     run('ui.focus', { to: 'interface' })
     $(id).tabIndex = -1
     const to = first ?? $(id)
     to.focus()
 }
-/// At the side a sheet hangs from its button, wherever that is, or stands on it.
-function hang(from) {
-    if (!side || !from) return ''
-    const r = from.getBoundingClientRect(), right_side = r.x > innerWidth / 2
+/// Anchors a toolbar popover to its trigger button in both top-tabs and side-tabs modes.
+function hang(from, id) {
+    if (!from) return ''
+    const r = from.getBoundingClientRect()
+    if (!r.width && !r.height) return ''
+    const sheet_w = id && $(id)?.getBoundingClientRect().width || 320
+    const right_side = r.x > innerWidth / 2
+    if (!side) {
+        const edge = Math.max(8, innerWidth - sheet_w - 8)
+        const across = right_side
+            ? `left: auto; right: ${Math.max(8, Math.min(Math.round(innerWidth - r.right), edge))}px; `
+            : `left: ${Math.max(8, Math.min(Math.round(r.left), edge))}px; right: auto; `
+        const top = Math.round(r.bottom + 4)
+        return across + `top: ${top}px; max-height: ${Math.max(120, Math.round(innerHeight - top - 12))}px`
+    }
     const across = right_side ? `left: auto; right: ${Math.max(8, Math.round(innerWidth - r.right))}px; ` : `left: ${width() < r.right ? r.x : 8}px; right: auto; `
     return across + (r.y > innerHeight / 2 ? `top: auto; bottom: ${innerHeight - r.y + 4}px` : `top: ${r.bottom + 6}px`)
 }
@@ -4324,7 +4354,7 @@ function open_places(stars) {
     $('past').setAttribute('aria-label', stars ? 'Search bookmarks' : 'Search the history')
     $('wipe').textContent = stars ? 'Import' : 'Clear history and data'
     show('barred', stars && !side && !is_private && KEPT)
-    $('barred').textContent = bar ? 'Hide the bar' : 'Show the bar'
+    $('barred').textContent = bar === 'never' ? 'Show the bar' : 'Hide the bar'
     $('past').value = ''
     open_sheet('history', null, $('past'))
     seek()
@@ -4388,7 +4418,7 @@ function seek_more() {
 }
 $('visits').onscroll = seek_more
 $('past').oninput = () => seek()
-$('barred').onclick = () => { put_bar(!bar); close_sheet() }
+$('barred').onclick = () => { put_bar(bar === 'never' ? 'always' : 'never'); close_sheet() }
 $('wipe').onclick = async () => {
     if (!of_stars) return open_clear()
     const all = await run('ui.others'), { left, bottom } = $('wipe').getBoundingClientRect(), pick = () => run('ui.import_stars')
@@ -4479,6 +4509,7 @@ $('clear').onsubmit = async e => {
 const set = (what, to) => run('ui.set', { what, to })
 const settings = $('settings'), engines = [...$('engines').querySelectorAll('input')]
 $('default-zoom').oninput = function () { $('zoom-value').textContent = this.ariaValueText = this.value + '%' }
+$('recent-limit').oninput = function () { $('recent-limit-value').textContent = this.ariaValueText = this.value }
 const TITLE_BAR_NOTE = {
     MacIntel: 'When hidden, use Cmd+W to close, Cmd+M to minimize, or Ctrl+Cmd+F for full screen.',
     Win32: 'When hidden, use Alt+F4 to close or Alt+Space for the window menu (minimize, maximize).',
@@ -4495,13 +4526,16 @@ async function draw_settings() {
     const is = await run('ui.settings')
     // Where the tabs are each window knows itself.
     if (KEPT) is.side = how === 'top' ? how : 'side'
-    if (KEPT && !is_private) is.bar = !!bar
+    if (KEPT && !is_private) is.bar = bar
     if (is.title_bar !== undefined) saved_title_bar = is.title_bar
     for (const e of settings.querySelectorAll('[name]:not(#proxy-section [name])')) {
         if (e.type === 'range') e.value = is[e.name], e.oninput()
         else e.checked = e.type === 'radio' ? e.value === is[e.name] : is[e.name]
-        e.closest('.tick, .pair').hidden = is[e.name] === undefined
+        if (e.name === 'bar') $('bar-setting').hidden = is.bar === undefined
+        else e.closest('.tick, .pair').hidden = is[e.name] === undefined
     }
+    const rl = $('recent-limit')
+    if (rl && !rl.closest('.pair').hidden) rl.disabled = !is.places
     sync_title_bar_setting(is.side !== 'top')
     const other = engines.at(-1)
     other.checked ||= !engines.some(e => e.checked)
@@ -4523,7 +4557,7 @@ async function draw_settings() {
     settings.firstChild.hidden = false
 }
 $('dl-change').onclick = () => run('ui.choose_download_dir')
-odin.on('set', () => { if (tab()?.settings) draw_settings() })
+odin.on('set', () => { if (tab()?.settings) draw_settings(); if (tab()?.fresh) look() })
 /// Fills a list there with the name of each website, more about it, and a button. When one goes, the keyboard that was on it comes to the next, or to that part.
 function list_sites(id, rows) {
     const list = $(id).lastChild, at = [...list.children].findIndex(e => e.contains(document.activeElement))
@@ -4540,6 +4574,7 @@ settings.onchange = ({ target: e }) => {
     const to = e.type === 'checkbox' ? e.checked : e.value.trim()
     if (e.name === 'side') put_side(to), sync_title_bar_setting(to !== 'top')
     else if (e.name === 'bar') put_bar(to)
+    else if (e.name === 'places') { const rl = $('recent-limit'); if (rl) rl.disabled = !to; set('places', to) }
     else if (e.name === 'title_bar') saved_title_bar = to, set('title_bar', to)
     else if (e.name === 'ask_download') $('dl-dir').disabled = $('dl-change').disabled = to, set('ask_download', to)
     // Whoever goes there with the arrows still hears what it is called, and can go on.

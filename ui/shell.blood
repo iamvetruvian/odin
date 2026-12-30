@@ -1047,7 +1047,7 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: odin.Browser, move n: od
             s.move_held(d)
             s.drags = what
             if s.drags.is_none() { s.hold_over(mut b, .None) }
-            if d.side.bar && s.drags.is_none() { s.tell(mut b, "hovers", "null") }
+            if d.side.bar != .Never && s.drags.is_none() { s.tell(mut b, "hovers", "null") }
         }
         .ReadsClipboard(number) => {
             s.paste_to = number
@@ -1465,10 +1465,11 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: odin.Browser, name: str
             else { return "{\"result\":[${quote(TOOLS)},${quote(b.tools_place())}]}" }
         }
         "ui.side" => {
-            let (was, now) = (d.side, odin.Side { bar: is_on(p, "bar"), ..odin.Side.read("${word(p, "how")} ${number(p.get_view("wide"))}") })
+            let bar_mode = if p.get_view("bar") is .Some(v) && v.as_bool() is .Some(on) { if on { odin.BarMode.Always } else { odin.BarMode.Never } } else { odin.BarMode.read(word(p, "bar")) }
+            let (was, now) = (d.side, odin.Side { bar: bar_mode, ..odin.Side.read("${word(p, "how")} ${number(p.get_view("wide"))}") })
             d.side = now
             b.keep_side(now)
-            if was.bar != now.bar { for id in b.front_to_back() { if id != s.id { b.tell(id, "{\"name\":\"bar\",\"data\":${now.bar}}") } } }
+            if was.bar != now.bar { for id in b.front_to_back() { if id != s.id { b.tell(id, "{\"name\":\"bar\",\"data\":${quote(now.bar.word())}}") } } }
             if (was.how == .Top) == (now.how == .Top) { return "{}" }
             d.frames_new = true
             b.show_side(now.how != .Top)
@@ -1627,7 +1628,7 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: odin.Browser, name: str
         }
         "ui.suggest" => {
             let text = word(p, "text")
-            let found = [describe_place(x) for x in b.suggest(text, MOST_OFFERS)]
+            let found = [describe_place(x) for x in b.suggest(text, if text.trim() == "" { b.profile.recent_limit } else { MOST_OFFERS })]
             let go = "null"
             if text.trim() != "" {
                 let (address, search) = lead(text, b.search())
@@ -1809,7 +1810,7 @@ priv fn describe_settings(s: Shell, d: Desktop, b: odin.Browser) -> str needs { 
     }
     if !b.is_private() && b.profile.own != "" {
         out.push("\"zoom\":${(b.profile.default_zoom * 100.0).round().to_u32()}")
-        out.push("\"places\":${b.profile.lists_places},\"small\":${b.has_small_links()},\"newer\":${b.looks_for_newer()},\"download_dir\":${quote(b.download_dir())},\"ask_download\":${b.ask_download()}")
+        out.push("\"places\":${b.profile.lists_places},\"recent_limit\":${b.profile.recent_limit},\"small\":${b.has_small_links()},\"newer\":${b.looks_for_newer()},\"download_dir\":${quote(b.download_dir())},\"ask_download\":${b.ask_download()}")
         if can_guess { out.push("\"guess\":$guesses") }
     }
     "{${std.text.join(out, ",")}}"
@@ -1834,6 +1835,7 @@ priv fn change_setting(mut d: Desktop, mut b: odin.Browser, what: str, on: bool,
             d.frames_new = true
         }
         "places" => b.list_places(on)
+        "recent_limit" => return b.set_recent_limit(to)
         "ask_download" => {
             if b.is_private() { return false }
             b.set_ask_download(on)
@@ -2918,7 +2920,7 @@ priv fn Shell.move_mouse(mut s: Shell, mut d: Desktop, mut b: odin.Browser, m: p
     // The page beside this one gets it as another program does.
     if pulls && (s.is_outside(d, m.x, m.y) || !is_ours && s.page_of(s.tab_at(m.x)) != s.under()) && s.give_away(mut d, mut b) { return }
     // The bar of bookmarks shows where a link would go.
-    if m.kind == .Move && d.side.bar && m.y < s.top + 60.0 && s.drags is .Some(x) && x.url != "" { s.tell(mut b, "hovers", "{\"x\":${m.x},\"y\":${m.y}}") }
+    if m.kind == .Move && d.side.bar != .Never && m.y < s.top + 60.0 && s.drags is .Some(x) && x.url != "" { s.tell(mut b, "hovers", "{\"x\":${m.x},\"y\":${m.y}}") }
     let (x, y) = s.place(b, m.x, m.y)
     b.send(s.under(), .Mouse(page.Mouse { x, y, clicks: if m.kind == .Down { std.num.max(m.clicks, 1) } else { m.clicks }, ..m }))
 }

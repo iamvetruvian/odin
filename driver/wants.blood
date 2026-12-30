@@ -250,7 +250,7 @@ test "what a session can be" {
     ] { assert of("{\"capabilities\":$caps}") == want }
     let parts = odin.VERSION.split(".")
     let short = "${parts[0]}.${parts[1]}"
-    for (version, fits) in [(odin.VERSION, true), (short.clone(), true), (">=0.0.1", true), ("<0.0.1", false), ("<= $short", true), ("159", false), ("x", false)] { assert fits_version(version) == fits }
+    for (version, fits) in [(odin.VERSION, true), (short.clone(), true), (">=0.0.2", true), ("<0.0.2", false), ("<= $short", true), ("159", false), ("x", false)] { assert fits_version(version) == fits }
     let w = Wants { prompts: [("default", "accept"), ("alert", "ignore")] }
     assert w.handler("alert") == ("ignore", true) && w.handler("prompt") == ("accept", false) && (Wants {}).handler("alert") == ("dismiss", true)
 }

@@ -18,27 +18,35 @@ fn side_of(b: Browser, window: u32) -> str needs { std.sys.Fs } {
 
 test "the star saves a page, and a second press keeps its name and folder" {
     let address = "https://a.example/"
-    assert star_folders([], [Space {}], address, OTHERS) == [OTHERS, BAR, FAVOURITES, PINNED]
+    assert star_folders([], [Space {}], address, OTHERS) == [OTHERS, FAVOURITES, PINNED]
+    assert !star_folders([], [Space {}], address, OTHERS).contains("Bookmark bar")
     assert star_folders(shelve(["[Trips/May]", "$address Walk"]), [], address, "Trips/May").contains("Trips")
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
         with_lab(true) { mut b =>
             let (id, _) = b.pretend_tab(address)
             assert b.star(id) is .Some((_, _, true)) && b.profile.is_starred(address)
-            assert b.edit_star(address, "My\nwalk", (OTHERS, BAR)) == "Bookmark renamed and moved."
-            assert b.star(id) is .Some((s, _, false)) && s.title == "My walk" && s.folder == BAR
-            assert b.edit_star(address, "My walk", (BAR, BAR)) == ""
-            assert b.edit_star(address, "My walk", (BAR, OTHERS)) == "Bookmark moved."
-            assert b.edit_star(address, "My walk", (OTHERS, BAR)) == "Bookmark moved."
+            assert b.edit_star(address, "My\nwalk", (OTHERS, OTHERS)) == "Bookmark renamed."
+            assert b.star(id) is .Some((s, _, false)) && s.title == "My walk" && s.folder == OTHERS
+            assert b.edit_star(address, "My walk", (OTHERS, OTHERS)) == ""
             b.show_side(true)
             b.pin(id, "", PINNED, "")
-            assert b.star(id) is .Some((s, folders, false)) && s.folder == PINNED && !folders.contains(BAR)
-            assert b.edit_star(address, "Wrong", (PINNED, BAR)) == ""
+            assert b.star(id) is .Some((s, folders, false)) && s.folder == PINNED && !folders.contains("Bookmark bar") && folders.contains(OTHERS)
             assert b.edit_star(address, "Wrong", (PINNED, "Pinned/Gone")) == ""
             assert b.edit_star(address, "Trip", (PINNED, PINNED)) == "Bookmark renamed."
             assert b.set_star(address, "", false, PINNED) && !b.set_star(address, "", false, PINNED)
-            assert b.profile.stars == ["[$BAR]", "$address My walk", "[$OTHERS]"]
+            assert b.profile.stars == ["$address My walk"]
         }
     } }
+}
+
+test "legacy Bookmark bar headers migrate transparently into Bookmarks" {
+    let lines: Vec<str> = ["[Bookmark bar]", "https://a.example/ A", "[Bookmark bar/Work]", "https://b.example/ B", "[Bookmarks]", "https://c.example/ C"]
+    let all = shelve(lines)
+    assert all.any({ x => x.folder == "Bookmarks" && x.line == "https://a.example/ A" })
+    assert all.any({ x => x.is_folder && x.folder == "Bookmarks/Work" })
+    assert all.any({ x => x.folder == "Bookmarks/Work" && x.line == "https://b.example/ B" })
+    assert all.any({ x => x.folder == "Bookmarks" && x.line == "https://c.example/ C" })
+    assert !all.any({ x => x.folder.starts_with("Bookmark bar") })
 }
 
 test "a pinned tab goes to rest when somebody closes it, and keeps its place" {
