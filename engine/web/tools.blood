@@ -42,7 +42,8 @@ pub fn store_global(mut p: page.Page, n: dom.NodeId) -> (str, str) {
         let key = p.vm.key(name)
         if p.vm.own_slot(p.vm.global, key).is_none() {
             let desc = js.Desc.data(v, js.WRITABLE | js.ENUMERABLE | js.CONFIGURABLE)
-            let _ = try js.define_own(mut p, p.vm.global, key, desc)
+            let global = p.vm.global
+            let _ = try js.define_own(mut p, global, key, desc)
             chosen = name
             break
         }

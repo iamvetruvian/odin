@@ -296,7 +296,7 @@ priv fn Browser.ask_tools_rpc(mut b: Browser, run: u32, window: u32, name: str, 
             let t = b.check_tools_tab(window, tab_id)?
             let mode = p.text("mode") ?? "node"
             let raw_name = p.text("filename") ?? (if mode == "area" { "area-screenshot.png" } else { "node-screenshot.png" })
-            let filename = if raw_name.trim() == "" { "screenshot.png" } else { raw_name.trim().to_owned() }
+            let filename = if raw_name.trim() == "" { "screenshot.png" } else { raw_name.trim() }
             if mode == "area" {
                 let number = b.tabs[t].live
                 let i = b.page(number) ?? fail Wrong { why: "This page is gone" }

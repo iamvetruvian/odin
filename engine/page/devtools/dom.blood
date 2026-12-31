@@ -195,7 +195,7 @@ priv fn in_row(text: str) -> str { in_quotes(cut(std.text.join(cut(text.clone(),
 /// Formats a `Dom.curtain` pseudo-element node back into `::view-transition*`.
 priv fn Page.vt_label(p: Page, n: dom.NodeId) -> str {
     let raw = p.dom.words.text(p.dom.nodes[n.i].name)
-    let trimmed = if raw.starts_with(" ") { raw[1..].to_owned() } else { raw.to_owned() }
+    let trimmed = if raw.starts_with(" ") { raw[1..] } else { raw.to_owned() }
     let base = if trimmed.starts_with("::") { trimmed } else { "::$trimmed" }
     let id_w = p.dom.nodes[n.i].id
     if id_w != dom.NO_WORD {
@@ -1021,8 +1021,9 @@ priv fn Page.step_undo(mut p: Page, is_undo: bool) -> ToolsReply {
     if is_undo {
         p.tools.redo.push(move e)
     } else {
+        let bytes = e.bytes
         p.tools.undo.push(move e)
-        p.tools.undo_bytes += e.bytes
+        p.tools.undo_bytes += bytes
     }
     p.mutate_reply(focus)
 }
