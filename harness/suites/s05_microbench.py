@@ -32,7 +32,16 @@ HEAVY_BENCHES: tuple[tuple[str, str], ...] = (
     ("bench_devtools_manifest", "devtools/devtools_bench.blood"),
     ("bench_devtools_prefs_pack", "devtools/devtools_bench.blood"),
     ("bench_devtools_part_lookup", "devtools/devtools_bench.blood"),
+    ("bench_devtools_xpath_50k", "engine/page/devtools/dom_bench.blood"),
+    ("bench_devtools_overlay_paint", "engine/page/devtools/dom_bench.blood"),
+    ("bench_devtools_selector_gen", "engine/page/devtools/dom_bench.blood"),
 )
+
+# Hard wall-clock SLAs enforced even when no baseline file exists yet.
+HARD_NS_SLAS: dict[str, float] = {
+    "bench_devtools_xpath_50k": 25_000_000.0,
+    "bench_devtools_overlay_paint": 500_000.0,
+}
 
 
 def evaluate_microbench_entries(
@@ -86,6 +95,32 @@ def evaluate_microbench_entries(
         ))
     for c in imps:
         improvements.append(f"{c.name}: {c.baseline} -> {c.actual} {c.unit} ({c.detail})")
+
+    # Enforce hard wall-clock SLAs regardless of baseline presence.
+    sla_failed = False
+    for entry in entries:
+        bname = str(entry["name"])
+        short = bname.rsplit(".", 1)[-1]
+        limit_ns = HARD_NS_SLAS.get(bname) or HARD_NS_SLAS.get(short)
+        if limit_ns is None:
+            continue
+        min_ns = float((entry.get("stats") or {})["min_ns_per_iter"])
+        if min_ns > limit_ns:
+            sla_failed = True
+            details.append(f"FAIL     {bname}.hard_sla={min_ns:.2f} ns/iter (> {limit_ns:.0f} ns/iter)")
+            bugs.append(BugRecord(
+                id=f"BENCH-SLA-{short.upper()}",
+                title=f"Hard SLA exceeded in {bname}",
+                severity="High",
+                subsystem="microbench",
+                file_ref="engine/page/devtools/dom_bench.blood",
+                repro="python3 harness/verify.py --suite s05_microbench",
+                observed=f"{min_ns:.2f} ns/iter",
+                expected=f"<= {limit_ns:.0f} ns/iter",
+            ))
+
+    if sla_failed:
+        return ("FAIL", f"Hard microbench SLA exceeded ({len(bugs)} issue(s))", details, improvements, bugs, metrics_out)
 
     if baseline is None:
         if init_baseline:

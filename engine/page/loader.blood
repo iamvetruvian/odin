@@ -34,6 +34,8 @@ pub struct Loader {
     paced: Vec<(u32, str, Option<Request>)> = []
     /// Events of pictures for when the scripts of an XML file ran.
     told: Vec<(dom.NodeId, str)> = []
+    /// Blocked ad/tracker URLs by node ID (for the Elements `ad` adorner provenance lookup).
+    pub left_out_urls: Map<u32, str> = Map.new()
     /// What `Out.Font` asked for, and for `local()` where to look next.
     pub fonts: Set<u32>
     locals: Map<u32, Vec<str>> = Map.new()
@@ -299,6 +301,7 @@ pub fn Page.forget_gone(mut p: Page) {
     p.images.frames.retain { n, _ => d.kind(dom.NodeId { i: n }) != .Free }
     p.images.awaited.retain { n => d.kind(dom.NodeId { i: n }) != .Free }
     p.images.left_out.retain { n => d.kind(dom.NodeId { i: n }) != .Free }
+    p.loader.left_out_urls.retain { n, _ => d.kind(dom.NodeId { i: n }) != .Free }
     p.scrolled.retain { n => d.kind(n) != .Free }
     p.rolled.retain { n => d.kind(n) != .Free }
     p.design_mode.retain { n => d.kind(dom.NodeId { i: n }) == .Document }

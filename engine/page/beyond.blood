@@ -541,6 +541,7 @@ pub fn Page.shown_end(p: Page, at: f64) -> f32 { ((if at < p.screen.grew { p.scr
 
 /// How the picture that was just painted would go on, if the wheel is with the page and all in it either goes along or stays.
 fn Page.coast(p: Page) -> Option<Coast> {
+    if p.tools.overlay.active { return .None }
     if p.belt.node.is_some() { return p.coast_of_belt() }
     let c = p.coast_from(web.page_scroller(p.dom), p.screen.at.1)?
     let stays: view Vec<(dom.NodeId, css.Pseudo)> = p.screen.stays?

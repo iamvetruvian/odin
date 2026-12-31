@@ -119,6 +119,9 @@ pub struct Browser {
     asks: Vec<(u32, u32, u32)> = []
     tools_asks_binary: Set<u32> = Set.new()
     tools_asked: Vec<ToolsQuestion> = []
+    tools_find_all: Vec<PendingFindAll> = []
+    tools_save_shots: Vec<PendingSaveShot> = []
+    tools_next_sub: u32 = 0x8000_0000
     traced: Vec<TracedRequest> = []
     devtools_prefs_cache: Option<DevToolsPrefs> = .None
     plugins: Vec<Plugin> = []
@@ -232,8 +235,6 @@ pub enum News {
     ToolsGone { window: u32, why: str }
     /// Ensures DevTools is attached to `tab` in browser `window` (used for redocking and Inspect).
     ToolsAttach { window: u32, tab: u32, panel: str }
-    /// Forwards a temporary `#marks` overlay payload (page coordinates) to `tab`'s host window.
-    ToolsMark { window: u32, tab: u32, data: str }
     /// Something in `tabs` changed.
     Tabs
     /// The picture of a page may have moved. Then these parts of it changed: from x and y, up to x and y. `painted` says that all that is on

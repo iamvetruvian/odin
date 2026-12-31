@@ -15,6 +15,10 @@ pub struct Cascade {
     priv known_sheets: Map<u64, u32>
     /// Whose sheets they are.
     pub owned: Vec<Owned>
+    /// Nodes hidden via DevTools `H` using an ephemeral sheet excluded from `owned` and `document.styleSheets`.
+    pub inspector_hidden: Set<u32> = Set.new()
+    pub hide_sheet: u32 = 0
+    priv hide_block: Option<u32> = .None
     priv kept: Vec<Kept> = []
     /// Which set counts of those with a title. See `note_set`.
     priv set: str = ""
@@ -924,6 +928,7 @@ pub fn Cascade.match_node(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: fon
     }
 
     if k.own_rank(mut c, d, n) is .Some(r) { k.found[0].push(r) }
+    if !k.inspector_hidden.is_empty() && k.inspector_hidden.contains(n.i) { k.push_inspector_hide() }
     let cued = if at.host.is_some() && d.is_tag(at.host, .Video) { k.match_cue(d, n, names, at.host) } else { 0 }
     if !k.containers.waiting.is_empty() { k.stop_waiting(mut c, d, mut fonts, n, at.container) }
     let leaves: u16 = if d.is_leaving(n) { LEAVES } else { 0 }
@@ -983,6 +988,72 @@ priv fn Cascade.own_rank(mut k: Cascade, mut c: Css, d: dom.Dom, n: dom.NodeId) 
     if !d.has_attr(n, "style") || d.nodes[n.i].flags & dom.STYLE_OFF != 0 { return .None }
     let i = k.attr_block(mut c, d.attr_or_empty(n, "style"))
     if i < ORDER_MASK { .Some(PAGE << LEVEL | OWN_TREE << TREE | 1 << ATTRIBUTE | i.to_u64()) } else { .None }
+}
+
+/// Adds the ephemeral `inspector-stylesheet` hide rule at top author-important rank (beats inline `!important`).
+@overflow(wrap)
+priv fn Cascade.push_inspector_hide(mut k: Cascade) {
+    if k.hide_sheet == 0 || k.hide_sheet >= k.sheets.len() || k.sheets[k.hide_sheet].rules.is_empty() { return }
+    let idx = match k.hide_block {
+        .Some(b) => if b.to_u64() < k.blocks.len() && k.blocks[b].sheet == k.hide_sheet { b } else { k.hide_block = .None; k.alloc_hide_block() }
+        .None => k.alloc_hide_block()
+    }
+    if idx.to_u64() < ORDER_MASK {
+        // `keep_rank` flips `TREE` 0 -> 7 and sets `LEVEL = PAGE_IMPORTANT`, beating inline `style="visibility: visible !important"` (`TREE = 3`).
+        k.found[0].push(PAGE << LEVEL | 0 << TREE | 0 << LAYER | 0xFF_FFFF << WEIGHT | 7 << NEARNESS | idx.to_u64())
+    }
+}
+
+priv fn Cascade.alloc_hide_block(mut k: Cascade) -> u32 {
+    let r = k.sheets[k.hide_sheet].rules[0]
+    k.blocks.push(Block { sheet: k.hide_sheet, text: r.text, decls: r.decls, flags: IMPORTANT, phases: k.sheets[k.hide_sheet].phases(r.decls) })
+    let b = (k.blocks.len() - 1).to_u32()
+    k.built.layers.push(LAYER_MASK)
+    k.hide_block = .Some(b)
+    b
+}
+
+/// Toggles ephemeral `H` hide state on `n` without touching DOM attributes or `document.styleSheets`.
+pub fn Css.toggle_inspector_hide(mut c: Css, mut d: dom.Dom, n: dom.NodeId) -> bool {
+    if n.is_none() || !d.is_element(n) { return false }
+    let k = c.take_cascade()
+    k.start(mut c, mut d)
+    if k.hide_sheet == 0 || k.hide_sheet >= k.sheets.len() || k.sheets[k.hide_sheet].base != "inspector-stylesheet" {
+        let s = k.read_sheet(mut c, mut d, "* { visibility: hidden !important; }", "inspector-stylesheet")
+        s.users = 1
+        k.hide_sheet = k.put_sheet(move s)
+        k.hide_block = .None
+    }
+    let hidden = if k.inspector_hidden.contains(n.i) {
+        let _ = k.inspector_hidden.remove(n.i)
+        false
+    } else {
+        let _ = k.inspector_hidden.insert(n.i)
+        true
+    }
+    k.changed = true
+    c.cascade = move k
+    d.touch(n, .Own)
+    hidden
+}
+
+/// Clears all ephemeral `H` hide entries and re-touches live elements.
+pub fn Css.clear_inspector_hidden(mut c: Css, mut d: dom.Dom) {
+    if c.cascade.inspector_hidden.is_empty() { return }
+    let ids = c.cascade.inspector_hidden.items()
+    c.cascade.inspector_hidden.clear()
+    c.cascade.hide_block = .None
+    c.cascade.changed = true
+    for i in ids {
+        if i < d.nodes.len() && d.nodes[i].kind != .Free { d.touch(dom.NodeId { i }, .Own) }
+    }
+}
+
+/// Whether `n` has a matched `@starting-style` block (zero extra per-node storage).
+pub fn Css.has_starting_style(c: Css, n: dom.NodeId) -> bool {
+    let k: view Cascade = c.cascade
+    if n.i >= k.rows.len() || k.rows[n.i].from == NOTHING { return false }
+    k.lists[k.rows[n.i].list].flags & STARTS != 0
 }
 
 /// The number of `list` with what the `style` of `n` says by now, where all else that matched still does.

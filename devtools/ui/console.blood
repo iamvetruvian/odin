@@ -193,6 +193,7 @@ function setLevel(lv) {
 return {
   mount,
   setLevel,
+  logLocal: (tabId, name, text) => addItem(tabId, { level: 'info', text: `${name} = ${text}`, count: 1 }),
   focus: () => fieldEl?.focus(),
   onDirty: tab => readSaid(tab),
   onPage: (tab, url) => {

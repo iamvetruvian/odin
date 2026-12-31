@@ -103,6 +103,7 @@ fn Page.hear_own(mut p: Page, move m: In, now: f64) {
         .Resize(view) => { if p.from_around(p.realm).is_none() { p.take_view(view) } }
         .MaySound => { p.opening.may_sound = true }
         .Shown(on) => {
+            if !on && p.tools.overlay.active { p.clear_transient_overlay() }
             if on { web.begin_unseen(mut p) }
             if p.hidden != on { return }
             p.hidden = !on

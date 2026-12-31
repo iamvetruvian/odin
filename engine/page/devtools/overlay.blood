@@ -1,0 +1,357 @@
+/// Native Blood paint-time overlay pass for Elements Pro (and reused by SPEC-03/08/09/10).
+/// Renders transformed 4-box quads, multi-rect inline highlights, persistent container pin
+/// outlines, Area Screenshot marquee, and the Inspect HUD card directly during live paint.
+namespace page
+
+/// Persistent overlay state attached to `Tools`. When `active == false`, compositor guards
+/// take a single predicted-false branch with zero allocations or extra work.
+pub struct Overlay {
+    pub active: bool = false
+    pub hover_node: dom.NodeId = dom.NONE
+    pub hover_turn: u32 = 0
+    pub show_hud: bool = false
+    /// Optional HUD-only card anchored on the top page when hovering an element inside an OOPIF.
+    pub foreign_hud: Option<(paint.Rect, OverlayHudData)> = .None
+    /// Live Area Screenshot drag marquee in view CSS pixels.
+    pub area_marquee: Option<paint.Rect> = .None
+    /// Persistent pinned container outlines: `(node, turn, kind)` (1=grid, 2=subgrid, 3=flex).
+    pub pins: Vec<(dom.NodeId, u32, u8)> = []
+    /// Last painted dirty bounds in page CSS coordinates so moving/clearing only repaints touched regions.
+    pub last_dirty: Option<layout.Area> = .None
+}
+
+/// Recomputes the single predicted-false fast-path flag from all active overlay sources.
+pub fn Overlay.recompute_active(mut o: Overlay) {
+    o.active = o.hover_node.is_some() || o.foreign_hud.is_some() || o.area_marquee.is_some() || !o.pins.is_empty()
+}
+
+/// Clears transient hover/HUD/marquee state while preserving persistent container pins.
+pub fn Page.clear_transient_overlay(mut p: Page) {
+    let was = p.tools.overlay.hover_node.is_some() || p.tools.overlay.foreign_hud.is_some() || p.tools.overlay.area_marquee.is_some()
+    p.tools.overlay.hover_node = dom.NONE
+    p.tools.overlay.hover_turn = 0
+    p.tools.overlay.show_hud = false
+    p.tools.overlay.foreign_hud = .None
+    p.tools.overlay.area_marquee = .None
+    p.tools.overlay.recompute_active()
+    if was {
+        p.note_overlay_dirty(.None)
+        p.screen.changed = true
+    }
+}
+
+/// Clears all overlay state including persistent container pins.
+pub fn Page.clear_all_overlay(mut p: Page) {
+    let was = p.tools.overlay.active
+    p.tools.overlay.hover_node = dom.NONE
+    p.tools.overlay.hover_turn = 0
+    p.tools.overlay.show_hud = false
+    p.tools.overlay.foreign_hud = .None
+    p.tools.overlay.area_marquee = .None
+    p.tools.overlay.pins = []
+    p.tools.overlay.active = false
+    if was {
+        p.note_overlay_dirty(.None)
+        p.screen.changed = true
+    }
+}
+
+/// Invalidates both the previous and next overlay dirty bounds (in page CSS coordinates).
+pub fn Page.note_overlay_dirty(mut p: Page, next: Option<layout.Area>) {
+    if p.tools.overlay.last_dirty is .Some(prev) { p.screen.parts.areas.push(prev) }
+    if next is .Some(cur) { p.screen.parts.areas.push(cur) }
+    p.tools.overlay.last_dirty = next
+    p.screen.changed = true
+}
+
+/// Returns the live hovered node if its generation `turn` still matches and it is connected.
+priv fn Page.live_hover(p: Page) -> dom.NodeId {
+    let n = p.tools.overlay.hover_node
+    if n.is_some() && n.i < p.dom.nodes.len() && p.dom.nodes[n.i].turn == p.tools.overlay.hover_turn && p.dom.is_connected(n) { n } else { dom.NONE }
+}
+
+/// Computes HUD metadata natively in Blood: label, dimensions, rendered font, WCAG contrast, and ARIA role/name.
+pub fn Page.hud_info(mut p: Page, n: dom.NodeId) -> Option<OverlayHudData> {
+    let at = if n.is_some() && p.dom.is_element(n) { n } else if n.is_some() { p.dom.parent_element(n) } else { dom.NONE }
+    if at.is_none() || !p.dom.is_connected(at) { return .None }
+    let q = web.box_quads(mut p, at)?
+    let s: view css.Style = p.css.style(at)
+    let label = web.name_of(p, at)
+    let font_desc = p.rendered_font_label(at, s.font_family, s.font_size)
+    let (contrast_text, contrast_ok) = p.contrast_label(at, s.color, s.font_size, s.font_weight)
+    let role = role_of(p, at)
+    let acc_name = if role != "" { name_of(p, at, role) } else { "" }
+    .Some(OverlayHudData {
+        label,
+        width: (q.width * 10.0).round() / 10.0,
+        height: (q.height * 10.0).round() / 10.0,
+        font: font_desc,
+        contrast: contrast_text,
+        contrast_ok,
+        role,
+        acc_name,
+    })
+}
+
+priv fn Page.rendered_font_label(p: Page, at: dom.NodeId, family_idx: u32, size: f32) -> str {
+    let fam = ""
+    for i in 0..p.tree.runs.len() {
+        let r: view layout.Run = p.tree.runs[i]
+        if r.glyphs.len == 0 || r.glyphs.from >= p.tree.glyphs.len() { continue }
+        let owner = r.node
+        if owner.is_none() || owner.i >= p.dom.nodes.len() { continue }
+        if owner == at || p.dom.nodes[owner.i].parent == at {
+            fam = p.fonts.family_of_face(p.tree.glyphs[r.glyphs.from].face)
+            if fam != "" { break }
+        }
+    }
+    if fam == "" && family_idx < p.fonts.families.len() && !p.fonts.families[family_idx].is_empty() {
+        fam = p.fonts.families[family_idx][0].clone()
+    }
+    if fam == "" { return "" }
+    "$fam ${fmt_tenth(size)}px"
+}
+
+priv fn Page.contrast_label(p: Page, at: dom.NodeId, color: css.Color, size: f32, weight: f32) -> (str, bool) {
+    let .Some(ground) = ground_of(p, at) else { return ("", true) }
+    let fg = over(color, ground)
+    let ratio = layout.contrast(fg, ground)
+    if !ratio.is_finite() { return ("", true) }
+    let need = if size >= 24.0 || size >= 18.6 && weight >= 700.0 { 3.0f32 } else { 4.5 }
+    let ok = ratio >= need
+    let hundredths = (ratio * 100.0).round().max(0.0).to_u64()
+    let whole = hundredths / 100
+    let frac = hundredths % 100
+    let frac_s = if frac < 10 { "0$frac" } else { "$frac" }
+    ("$whole.$frac_s ${if ok { "AA ✓" } else { "✗" }}", ok)
+}
+
+priv fn fmt_tenth(x: f32) -> str {
+    if !x.is_finite() { return "0" }
+    let t = (x * 10.0).round().to_i64()
+    let abs_t = t.abs()
+    let sign = if t < 0 { "-" } else { "" }
+    if abs_t % 10 == 0 { "$sign${abs_t / 10}" } else { "$sign${abs_t / 10}.${abs_t % 10}" }
+}
+
+priv fn quad_path(pts: [(f32, f32)], mut p: paint.Path) {
+    if pts.len < 4 { return }
+    p.move_to(pts[0].0, pts[0].1)
+    p.line_to(pts[1].0, pts[1].1)
+    p.line_to(pts[2].0, pts[2].1)
+    p.line_to(pts[3].0, pts[3].1)
+    p.close()
+}
+
+priv fn bounds_of_quads(all: [Vec<(f32, f32)>]) -> Option<(f32, f32, f32, f32)> {
+    if all.is_empty() { return .None }
+    let (x0, y0, x1, y1) = (std.f32.INFINITY, std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY)
+    for q in all {
+        for (x, y) in q {
+            x0 = x0.min(x)
+            y0 = y0.min(y)
+            x1 = x1.max(x)
+            y1 = y1.max(y)
+        }
+    }
+    if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() { .Some((x0, y0, x1, y1)) } else { .None }
+}
+
+priv fn solid_stroke(width: f32) -> paint.Stroke {
+    paint.Stroke { width, cap: .Butt, join: .Miter, miter_limit: 4.0, dashes: [], dash_offset: 0.0 }
+}
+
+priv fn dashed_stroke(width: f32, inv: f32) -> paint.Stroke {
+    paint.Stroke { width, cap: .Butt, join: .Miter, miter_limit: 4.0, dashes: [4.0 * inv, 3.0 * inv], dash_offset: 0.0 }
+}
+
+/// Draws all active native overlays in layout-viewport CSS coordinates while `Page.draw` holds
+/// `scale * translate(-corner.0, -corner.1)`.
+fn Page.paint_overlay(mut p: Page, mut canvas: paint.Canvas, _scale: f32) {
+    let seen = p.shows()
+    let zoomed = p.view.zoomed.max(0.01)
+    let inv = 1.0 / zoomed
+
+    // 1. Persistent pinned container outlines (grid / subgrid / flex).
+    p.paint_pins(mut canvas, inv)
+
+    // 2. Active hover node: 4-box .EvenOdd quads (or multi-line inline pieces), guides, and optional HUD.
+    let hovered = p.live_hover()
+    if hovered.is_some() {
+        let show_hud = p.tools.overlay.show_hud
+        if web.box_quads(mut p, hovered) is .Some(q) {
+            let box_bounds = p.paint_quads(mut canvas, q, seen, inv)
+            if show_hud {
+                if box_bounds is .Some((x0, y0, x1, y1)) && p.hud_info(hovered) is .Some(hud) {
+                    p.paint_hud(mut canvas, paint.Rect { x: x0, y: y0, w: (x1 - x0).max(0.0), h: (y1 - y0).max(0.0) }, hud, seen, inv)
+                }
+            }
+        }
+    }
+
+    // 3. Optional top-page HUD card for an element hovered inside an OOPIF.
+    if p.tools.overlay.foreign_hud is .Some(fh) {
+        let (rect, hud) = (fh.0, fh.1.clone())
+        let vx = seen.x + rect.x * inv
+        let vy = seen.y + rect.y * inv
+        p.paint_hud(mut canvas, paint.Rect { x: vx, y: vy, w: rect.w * inv, h: rect.h * inv }, hud, seen, inv)
+    }
+
+    // 4. Live Area Screenshot drag marquee (stored in glass CSS pixels).
+    if p.tools.overlay.area_marquee is .Some(m) {
+        let rx = seen.x + m.x * inv
+        let ry = seen.y + m.y * inv
+        let rw = (m.w * inv).max(0.0)
+        let rh = (m.h * inv).max(0.0)
+        p.paint_marquee(mut canvas, paint.Rect { x: rx, y: ry, w: rw, h: rh }, m.w, m.h, seen, inv)
+    }
+}
+
+priv fn Page.paint_pins(mut p: Page, mut canvas: paint.Canvas, inv: f32) {
+    let pins = p.tools.overlay.pins.clone()
+    let keep: Vec<(dom.NodeId, u32, u8)> = []
+    for (n, turn, kind) in pins {
+        if !n.is_some() || n.i >= p.dom.nodes.len() || p.dom.nodes[n.i].turn != turn || !p.dom.is_connected(n) { continue }
+        keep.push((n, turn, kind))
+        let .Some(q) = web.box_quads(mut p, n) else { continue }
+        let ring: Vec<(f32, f32)> = if q.sides.len() >= 2 { q.sides[1].clone() } else if !q.pieces.is_empty() { q.pieces[0].clone() } else { continue }
+        if ring.len() < 4 { continue }
+        let (rgba, badge) = match kind {
+            2 => (0x00A8_96CCu32, "subgrid")
+            3 => (0xE040_FBCCu32, "flex")
+            _ => (0x9B51_E0CCu32, "grid")
+        }
+        let path = paint.Path.new()
+        quad_path(ring, mut path)
+        canvas.stroke_path(path, dashed_stroke(1.5 * inv, inv), .Color(css.Color { rgba }))
+        p.paint_pill(mut canvas, ring[0].0, ring[0].1 - 15.0 * inv, badge, rgba | 0xFF, inv)
+    }
+    if keep.len() != p.tools.overlay.pins.len() {
+        p.tools.overlay.pins = move keep
+        p.tools.overlay.recompute_active()
+    }
+}
+
+/// Draws 4-box rings (margin/border/padding/content) with `.EvenOdd` subtraction, or multi-line pieces,
+/// plus subtle dashed viewport extension guide lines.
+priv fn Page.paint_quads(p: Page, mut canvas: paint.Canvas, q: web.BoxQuads, seen: paint.Rect, inv: f32) -> Option<(f32, f32, f32, f32)> {
+    let _ = p
+    let bounds: Option<(f32, f32, f32, f32)> = .None
+    if q.sides.len() == 4 {
+        let colors: [u32; 4] = [0xF6B2_6B80, 0xFFE5_998C, 0x93C4_7D80, 0x6FA8_DC8C]
+        for i in 0..4u64 {
+            let path = paint.Path.new()
+            quad_path(q.sides[i], mut path)
+            if i < 3 { quad_path(q.sides[i + 1], mut path) }
+            canvas.fill_path(path, .EvenOdd, .Color(css.Color { rgba: colors[i] }))
+        }
+        bounds = bounds_of_quads(q.sides)
+    } else if !q.pieces.is_empty() {
+        let stroke = dashed_stroke(1.0 * inv, inv)
+        for piece in q.pieces {
+            let path = paint.Path.new()
+            quad_path(piece, mut path)
+            canvas.fill_path(path, .NonZero, .Color(css.Color { rgba: 0x6FA8_DC8C }))
+            canvas.stroke_path(path, stroke, .Color(css.Color { rgba: 0x3B78_C2CC }))
+        }
+        bounds = bounds_of_quads(q.pieces)
+    }
+    if bounds is .Some((x0, y0, x1, y1)) {
+        let g = paint.Path.new()
+        let sx0 = seen.x
+        let sx1 = seen.x + seen.w
+        let sy0 = seen.y
+        let sy1 = seen.y + seen.h
+        g.move_to(x0, sy0); g.line_to(x0, sy1)
+        g.move_to(x1, sy0); g.line_to(x1, sy1)
+        g.move_to(sx0, y0); g.line_to(sx1, y0)
+        g.move_to(sx0, y1); g.line_to(sx1, y1)
+        canvas.stroke_path(g, dashed_stroke(1.0 * inv, inv), .Color(css.Color { rgba: 0x6FA8_DC99 }))
+    }
+    bounds
+}
+
+priv fn Page.paint_marquee(mut p: Page, mut canvas: paint.Canvas, r: paint.Rect, css_w: f32, css_h: f32, seen: paint.Rect, inv: f32) {
+    let dim = paint.Brush.Color(css.Color { rgba: 0x0000_0040 })
+    let sx0 = seen.x
+    let sy0 = seen.y
+    let sx1 = seen.x + seen.w
+    let sy1 = seen.y + seen.h
+    let rx0 = r.x.max(sx0).min(sx1)
+    let ry0 = r.y.max(sy0).min(sy1)
+    let rx1 = (r.x + r.w).max(sx0).min(sx1)
+    let ry1 = (r.y + r.h).max(sy0).min(sy1)
+    if ry0 > sy0 { canvas.fill_rect(paint.Rect { x: sx0, y: sy0, w: sx1 - sx0, h: ry0 - sy0 }, dim) }
+    if sy1 > ry1 { canvas.fill_rect(paint.Rect { x: sx0, y: ry1, w: sx1 - sx0, h: sy1 - ry1 }, dim) }
+    if rx0 > sx0 && ry1 > ry0 { canvas.fill_rect(paint.Rect { x: sx0, y: ry0, w: rx0 - sx0, h: ry1 - ry0 }, dim) }
+    if sx1 > rx1 && ry1 > ry0 { canvas.fill_rect(paint.Rect { x: rx1, y: ry0, w: sx1 - rx1, h: ry1 - ry0 }, dim) }
+    let frame = paint.Path.new()
+    frame.add_rect(paint.Rect { x: rx0, y: ry0, w: (rx1 - rx0).max(0.0), h: (ry1 - ry0).max(0.0) })
+    canvas.stroke_path(frame, solid_stroke(1.5 * inv), .Color(css.Color { rgba: 0x4DA3_FFFF }))
+    let badge = "${css_w.round().to_i64()} × ${css_h.round().to_i64()}"
+    p.paint_pill(mut canvas, rx1 - 64.0 * inv, (ry1 + 4.0 * inv).min(sy1 - 18.0 * inv), badge, 0x1A17_16EC, inv)
+}
+
+priv fn Page.paint_pill(mut p: Page, mut canvas: paint.Canvas, x: f32, y: f32, text: str, bg: u32, inv: f32) {
+    let fsize = 10.5 * inv
+    let q = font.Query { families: 0, weight: 600, italic: false }
+    let glyphs: Vec<font.Glyph> = []
+    p.fonts.shape_on(p.view.scale, q, fsize, text, false, mut glyphs)
+    let text_w = 0.0f32
+    for g in glyphs { text_w += g.advance }
+    if text_w <= 0.0 { text_w = text.len().to_f32() * 6.0 * inv }
+    let pad_x = 5.0 * inv
+    let box_w = text_w + pad_x * 2.0
+    let box_h = 15.0 * inv
+    let rect = paint.Rect { x: x.max(0.0), y: y.max(0.0), w: box_w, h: box_h }
+    canvas.fill_rounded(rect, paint.Radii { x: [3.0 * inv; 4], y: [3.0 * inv; 4] }, .Color(css.Color { rgba: bg }))
+    if !glyphs.is_empty() {
+        canvas.draw_glyphs(mut p.fonts, glyphs, fsize, rect.x + pad_x, rect.y + 11.2 * inv, css.Color { rgba: 0xFFFF_FFFF })
+    }
+}
+
+priv fn Page.paint_hud(mut p: Page, mut canvas: paint.Canvas, target: paint.Rect, hud: OverlayHudData, seen: paint.Rect, inv: f32) {
+    let fsize = 11.5 * inv
+    let line_h = 15.5 * inv
+    let pad_x = 8.0 * inv
+    let pad_y = 5.0 * inv
+    let q = font.Query { families: 0, weight: 400, italic: false }
+    let lines: Vec<(str, u32)> = []
+    lines.push(("${hud.label}  ${fmt_tenth(hud.width)} × ${fmt_tenth(hud.height)}", 0xF080_8FFF))
+    if hud.font != "" || hud.contrast != "" {
+        let sep = if hud.font != "" && hud.contrast != "" { "  ·  " } else { "" }
+        let color: u32 = if hud.contrast != "" && !hud.contrast_ok { 0xFF6F_83FF } else { 0x6CC9_9BFF }
+        lines.push(("${hud.font}$sep${hud.contrast}", color))
+    }
+    if hud.role != "" {
+        let acc = if hud.acc_name != "" { " \"${hud.acc_name}\"" } else { "" }
+        lines.push(("${hud.role}$acc", 0x86C8_BDFF))
+    }
+    let shaped: Vec<(Vec<font.Glyph>, u32)> = []
+    let max_w = 60.0 * inv
+    for (text, color) in lines {
+        let glyphs: Vec<font.Glyph> = []
+        p.fonts.shape_on(p.view.scale, q, fsize, text, false, mut glyphs)
+        let w = 0.0f32
+        for g in glyphs { w += g.advance }
+        max_w = max_w.max(w)
+        shaped.push((move glyphs, color))
+    }
+    let card_w = (max_w + pad_x * 2.0).min((seen.w - 12.0 * inv).max(80.0 * inv))
+    let card_h = shaped.len().to_f32() * line_h + pad_y * 2.0
+    let margin = 6.0 * inv
+    let cx = target.x.max(seen.x + margin).min((seen.x + seen.w - card_w - margin).max(seen.x + margin))
+    let above_y = target.y - card_h - margin
+    let cy = if above_y >= seen.y + margin { above_y } else { (target.y + target.h + margin).min((seen.y + seen.h - card_h - margin).max(seen.y + margin)) }
+    let card = paint.Rect { x: cx, y: cy, w: card_w, h: card_h }
+    canvas.fill_rounded(card, paint.Radii { x: [4.0 * inv; 4], y: [4.0 * inv; 4] }, .Color(css.Color { rgba: 0x1A17_16EC }))
+    let border = paint.Path.new()
+    border.add_rounded(card, paint.Radii { x: [4.0 * inv; 4], y: [4.0 * inv; 4] })
+    canvas.stroke_path(border, solid_stroke(1.0 * inv), .Color(css.Color { rgba: 0xFFFF_FF33 }))
+    for i in 0..shaped.len() {
+        let color = shaped[i].1
+        if !shaped[i].0.is_empty() {
+            canvas.draw_glyphs(mut p.fonts, shaped[i].0, fsize, cx + pad_x, cy + pad_y + (i.to_f32() + 0.82) * line_h, css.Color { rgba: color })
+        }
+    }
+}

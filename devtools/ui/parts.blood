@@ -5,12 +5,16 @@ namespace odin.devtools
 pub fn part_source(name: str) -> Option<str> {
     match name {
         "elements" => .Some(PART_ELEMENTS)
+        "styles" => .Some(PART_STYLES)
         "console" => .Some(PART_CONSOLE)
         "network" => .Some(PART_NETWORK)
         "settings" => .Some(PART_SETTINGS)
         _ => .None
     }
 }
+
+/// Byte length of the lazy Elements module payload (hard cap: 28 KB).
+pub fn elements_js_len() -> u64 { PART_ELEMENTS.len() }
 
 /// Byte length of the inline `<script>` body inside `CORE_HTML` (hard cap: 35 KB).
 pub fn core_js_len() -> u64 {

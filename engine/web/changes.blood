@@ -117,3 +117,171 @@ priv fn rule_block(s: css.Sheet, r: u32) -> str {
     let (from, to) = s.bytes_of(r)
     s.texts[s.rules[r].text][from..to].clone()
 }
+
+/// Hard byte cap for DevTools DOM edits (HTML fragments, attribute values, text edits).
+pub const MAX_DOM_EDIT: u64 = 1024 * 1024
+
+/// Checks whether a string is a valid non-empty HTML/SVG attribute name.
+priv fn is_valid_attr_name(name: str) -> bool {
+    if name == "" || name.len() > 256 { return false }
+    let bytes: [u8] = name
+    for c in bytes {
+        if c <= 0x20 || c == 0x7F || c is '"' | '\'' | '>' | '/' | '=' { return false }
+    }
+    true
+}
+
+/// Checks whether a string is a valid ASCII tag name (supports custom elements containing `-`).
+priv fn is_valid_tag_name(name: str) -> bool {
+    if name == "" || name.len() > 128 { return false }
+    let bytes: [u8] = name
+    if !std.text.is_ascii_alpha(bytes[0]) { return false }
+    for c in bytes {
+        if !(std.text.is_ascii_alnum(c) || c is '-' | '_' | '.' | ':') { return false }
+    }
+    true
+}
+
+/// Sets or renames a single attribute on `n`, preserving namespace and `STYLE_FINE`.
+pub fn set_attr_one(mut p: page.Page, n: dom.NodeId, old_name: str, name: str, value: str) -> bool fails { js.Throw } {
+    if n.is_none() || !p.dom.is_element(n) || value.len() > MAX_DOM_EDIT { return false }
+    let clean = if p.dom.nodes[n.i].space == .Html { name.ascii_lower_str() } else { name.clone() }
+    if !is_valid_attr_name(clean) { return false }
+    let old_clean = if old_name != "" && p.dom.nodes[n.i].space == .Html { old_name.ascii_lower_str() } else { old_name.clone() }
+    let space = dom.NO_WORD
+    if old_clean != "" && old_clean != clean {
+        let idx = first_attr(p.dom, n, old_clean)
+        if idx < p.dom.nodes[n.i].attrs.len() {
+            space = p.dom.nodes[n.i].attrs[idx].space
+            p.dom.remove_attr_at(n, idx)
+        }
+    } else {
+        let idx = first_attr(p.dom, n, clean)
+        if idx < p.dom.nodes[n.i].attrs.len() { space = p.dom.nodes[n.i].attrs[idx].space }
+    }
+    p.dom.set_attr_in(n, space, clean, value.clone())
+    if clean == "style" { p.dom.nodes[n.i].flags |= dom.STYLE_FINE }
+    changed(mut p)?
+    true
+}
+
+/// Removes a single attribute by name from `n`.
+pub fn remove_attr_one(mut p: page.Page, n: dom.NodeId, name: str) -> bool fails { js.Throw } {
+    if n.is_none() || !p.dom.is_element(n) { return false }
+    let clean = if p.dom.nodes[n.i].space == .Html { name.ascii_lower_str() } else { name.clone() }
+    let idx = first_attr(p.dom, n, clean)
+    if idx >= p.dom.nodes[n.i].attrs.len() { return false }
+    p.dom.remove_attr_at(n, idx)
+    changed(mut p)?
+    true
+}
+
+/// Renames an element's tag, copying attributes, moving children, and preserving/validating any ShadowRoot.
+pub fn rename_tag(mut p: page.Page, n: dom.NodeId, new_tag: str) -> Option<dom.NodeId> fails { js.Throw } {
+    if n.is_none() || !p.dom.is_element(n) || !p.dom.is_connected(n) { return .None }
+    if p.dom.nodes[n.i].tag is .Html | .Head | .Body { return .None }
+    let parent = p.dom.nodes[n.i].parent
+    if parent.is_none() { return .None }
+    let space = p.dom.nodes[n.i].space
+    let clean = if space == .Html { new_tag.trim().ascii_lower_str() } else { new_tag.trim().clone() }
+    if !is_valid_tag_name(clean) || clean is "html" | "head" | "body" { return .None }
+    if clean == p.dom.full_name(n) { return .Some(n) }
+    let made = p.dom.new_element_in(clean, space)
+    let shadow = p.dom.nodes[n.i].shadow
+    if shadow.is_some() {
+        let target_tag = p.dom.nodes[made.i].tag
+        let custom = target_tag == .Other && clean.contains("-")
+        if space != .Html || !custom && !can_host(target_tag) {
+            p.dom.nodes[made.i].kind = .Free
+            return .None
+        }
+    }
+    for a in p.dom.nodes[n.i].attrs.clone() {
+        p.dom.set_attr_in(made, a.space, a.name, a.value.clone())
+        if a.name == "style" { p.dom.nodes[made.i].flags |= dom.STYLE_FINE }
+    }
+    if shadow.is_some() {
+        p.dom.nodes[n.i].shadow = dom.NONE
+        p.dom.nodes[made.i].shadow = shadow
+        p.dom.nodes[shadow.i].host = made
+    }
+    if p.dom.nodes[n.i].content.is_some() && p.dom.is_tag(made, .Template) {
+        let frag = p.dom.nodes[n.i].content
+        p.dom.nodes[n.i].content = dom.NONE
+        p.dom.nodes[made.i].content = frag
+        p.dom.nodes[frag.i].host = made
+    }
+    let children = p.dom.children(n)
+    for c in children { p.dom.move_node(made, c, dom.NONE) }
+    p.dom.insert(parent, made, n)
+    p.dom.remove(n)
+    changed(mut p)?
+    .Some(made)
+}
+
+/// Replaces `n` with the parsed HTML fragment (`htm.parse_fragment` marks parsed `<script>`s `STARTED`).
+pub fn set_outer_html(mut p: page.Page, n: dom.NodeId, html: str) -> Vec<dom.NodeId> fails { js.Throw } {
+    if n.is_none() || !p.dom.is_connected(n) || p.dom.kind(n) is .Document | .Doctype || html.len() > MAX_DOM_EDIT { return [] }
+    let parent = p.dom.nodes[n.i].parent
+    if parent.is_none() || p.dom.nodes[n.i].tag == .Html { return [] }
+    let ctx_el = if p.dom.is_element(parent) { parent } else if p.dom.nodes[parent.i].host.is_some() && p.dom.is_element(p.dom.nodes[parent.i].host) { p.dom.nodes[parent.i].host } else { p.dom.body() }
+    if ctx_el.is_none() { return [] }
+    let frag = htm.parse_fragment(mut p.dom, ctx_el, html)
+    let inserted = p.dom.children(frag)
+    for c in inserted { p.dom.insert(parent, c, n) }
+    p.dom.remove(n)
+    changed(mut p)?
+    inserted
+}
+
+/// Moves `n` into `parent` before `before` (with strict cycle guard).
+pub fn move_dom_node(mut p: page.Page, n: dom.NodeId, parent: dom.NodeId, before: dom.NodeId) -> bool fails { js.Throw } {
+    if n.is_none() || parent.is_none() || n == parent || n == before { return false }
+    if p.dom.kind(n) is .Document | .Doctype | .Fragment || p.dom.nodes[n.i].tag == .Html { return false }
+    if !(p.dom.kind(parent) is .Element | .Fragment | .Document) { return false }
+    if p.dom.is_inside(parent, n) { return false }
+    if before.is_some() && p.dom.nodes[before.i].parent != parent { return false }
+    if p.dom.root(n) == p.dom.root(parent) {
+        p.dom.move_node(parent, n, before)
+    } else {
+        p.dom.remove(n)
+        p.dom.insert(parent, n, before)
+    }
+    changed(mut p)?
+    true
+}
+
+/// Clones `n` deeply and inserts the copy right after `n`.
+pub fn duplicate_dom_node(mut p: page.Page, n: dom.NodeId) -> dom.NodeId fails { js.Throw } {
+    if n.is_none() || !p.dom.is_connected(n) || p.dom.kind(n) is .Document | .Doctype | .Fragment { return dom.NONE }
+    if p.dom.nodes[n.i].tag is .Html | .Head | .Body { return dom.NONE }
+    let parent = p.dom.nodes[n.i].parent
+    if parent.is_none() { return dom.NONE }
+    let copy = p.dom.clone_node(n, true, p.dom.nodes[n.i].doc)
+    p.dom.insert(parent, copy, p.dom.nodes[n.i].next)
+    changed(mut p)?
+    copy
+}
+
+/// Removes `n` from the document.
+pub fn remove_dom_node(mut p: page.Page, n: dom.NodeId) -> bool fails { js.Throw } {
+    if n.is_none() || !p.dom.is_connected(n) || p.dom.kind(n) is .Document | .Doctype | .Fragment { return false }
+    if p.dom.nodes[n.i].tag == .Html { return false }
+    p.dom.remove(n)
+    changed(mut p)?
+    true
+}
+
+/// Parses an HTML fragment and inserts its children into `parent` before `before` (`<script>` stays `STARTED`).
+pub fn paste_html(mut p: page.Page, parent: dom.NodeId, before: dom.NodeId, html: str) -> Vec<dom.NodeId> fails { js.Throw } {
+    if parent.is_none() || html.len() > MAX_DOM_EDIT { return [] }
+    if !(p.dom.kind(parent) is .Element | .Fragment | .Document) { return [] }
+    if before.is_some() && p.dom.nodes[before.i].parent != parent { return [] }
+    let ctx_el = if p.dom.is_element(parent) { parent } else if p.dom.nodes[parent.i].host.is_some() && p.dom.is_element(p.dom.nodes[parent.i].host) { p.dom.nodes[parent.i].host } else { p.dom.body() }
+    if ctx_el.is_none() { return [] }
+    let frag = htm.parse_fragment(mut p.dom, ctx_el, html)
+    let inserted = p.dom.children(frag)
+    for c in inserted { p.dom.insert(parent, c, before) }
+    changed(mut p)?
+    inserted
+}

@@ -1,9 +1,11 @@
-/// Page-side DOM tree serialization, pick, open, and search helpers for developer tools.
+/// Page-side DOM tree serialization, virtual rows (`#top-layer`, `#adopted-style-sheets`,
+/// `::marker`, `::backdrop`, `::view-transition*`), 13 DOM adorners, cross-boundary XPath/CSS/text
+/// search, 7 native Copy generators, breadcrumbs, and bounded 50-entry/4 MiB Undo/Redo.
 namespace page
 
 /// A row of the tree, `depth` steps in.
 @derive(Copy)
-struct TreeRow { node: dom.NodeId, depth: u32, kind: RowKind }
+struct TreeRow { node: dom.NodeId, depth: u32, kind: RowKind, index: u32 = 0 }
 
 @derive(Copy, Eq, js.Builtins)
 enum RowKind {
@@ -11,20 +13,36 @@ enum RowKind {
     Node
     /// The end of an open element.
     End
-    /// `::before` and `::after` of an element.
+    /// Pseudo-elements of an element.
     Before
     After
+    Marker
+    Backdrop
+    /// Active view-transition pseudo-tree element (`Dom.curtain`).
+    ViewTransition
     /// The document in a frame, which is another page.
     Frame
+    /// Virtual `#top-layer` container and each entry inside `Dom.top`.
+    TopLayerRoot
+    TopLayerItem
+    /// Virtual `#adopted-style-sheets` container and each adopted sheet.
+    AdoptedRoot
+    AdoptedSheet
 }
 
 /// So many rows a tree has at the most, so many of them come at once, and so many nodes open together.
 const MOST_ROWS: u64 = 1_000_000
 const MOST_ROWS_AT_ONCE: u32 = 500
 const MOST_OPENED: u64 = 20_000
+const MOST_FIND_MATCHES: u64 = 10_000
 /// As much of an attribute or a text stands in a row, and an element with a shorter text and nothing else takes one.
 const MOST_IN_ROW: u64 = 300
 const SHORT_TEXT: u64 = 120
+
+/// Non-colliding `tree_key` namespace tags for virtual rows.
+const KEY_TOP_LAYER: u64 = 0xFFFF_FFFF_0000_0001
+const KEY_ADOPTED_TAG: u64 = 0xFFFF_FFFE_0000_0000
+const KEY_VT_TAG: u64 = 0xFFFF_FFFD_0000_0000
 
 /// The node that rows call so, if it is still there.
 fn Page.node_called(p: Page, name: str) -> dom.NodeId {
@@ -34,26 +52,67 @@ fn Page.node_called(p: Page, name: str) -> dom.NodeId {
 }
 
 /// Nodes with the same number come and go.
+@overflow(wrap)
 priv fn Page.tree_key(p: Page, n: dom.NodeId) -> u64 { n.i.to_u64() << 32 | p.dom.nodes[n.i].turn.to_u64() }
+
+@overflow(wrap)
+priv fn row_key(p: Page, r: TreeRow) -> u64 {
+    match r.kind {
+        .TopLayerRoot => KEY_TOP_LAYER
+        .AdoptedRoot => KEY_ADOPTED_TAG | r.node.i.to_u64()
+        .ViewTransition => KEY_VT_TAG | r.node.i.to_u64()
+        _ => p.tree_key(r.node)
+    }
+}
 
 /// What is around a node in the tree: for a shadow root its host, and the same for what is in a `<template>`.
 fn Page.outer_node(p: Page, n: dom.NodeId) -> dom.NodeId { if p.dom.nodes[n.i].parent.is_some() { p.dom.nodes[n.i].parent } else { p.dom.nodes[n.i].host } }
 
+/// Adopted sheets owned by `n` (document or shadow root), excluding element `<style>`/`<link>` sheets.
+priv fn Page.adopted_sheets_of(p: Page, n: dom.NodeId) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for o in p.css.cascade.owned {
+        if o.on && o.node == n && o.sheet < p.css.cascade.sheets.len() { out.push(o.sheet) }
+    }
+    out
+}
+
+/// Active non-leaving entries inside `Dom.top`.
+priv fn Page.live_top_entries(p: Page) -> Vec<dom.Top> {
+    [t for t in p.dom.top if t.kind != .Leaving && t.node.is_some() && p.dom.is_connected(t.node)]
+}
+
 /// What is directly in a node, in the order in which the tree has it. White space alone shows nothing.
-priv fn Page.inner_rows(p: Page, n: dom.NodeId) -> Vec<(dom.NodeId, RowKind)> {
+priv fn Page.inner_rows(p: Page, n: dom.NodeId) -> Vec<(dom.NodeId, RowKind, u32)> {
     let x: view dom.Node = p.dom.nodes[n.i]
-    let out: Vec<(dom.NodeId, RowKind)> = []
-    if x.shadow.is_some() && p.dom.is_shadow(x.shadow) { out.push((x.shadow, .Node)) }
-    if x.content.is_some() { out.push((x.content, .Node)) }
+    let out: Vec<(dom.NodeId, RowKind, u32)> = []
+    if n == dom.DOCUMENT || p.dom.is_shadow(n) {
+        if !p.adopted_sheets_of(n).is_empty() { out.push((n, .AdoptedRoot, 0)) }
+    }
+    if x.shadow.is_some() && p.dom.is_shadow(x.shadow) { out.push((x.shadow, .Node, 0)) }
+    if x.content.is_some() { out.push((x.content, .Node, 0)) }
     let is_element = x.kind == .Element
-    if is_element && p.frame_in(n).is_some() { out.push((n, .Frame)) }
-    if is_element && p.css.pseudo(n, .Before).is_some() { out.push((n, .Before)) }
+    if is_element && p.frame_in(n).is_some() { out.push((n, .Frame, 0)) }
+    if is_element && p.css.pseudo(n, .Marker).is_some() { out.push((n, .Marker, 0)) }
+    if is_element && p.css.pseudo(n, .Before).is_some() { out.push((n, .Before, 0)) }
     let c = x.first
     while c.is_some() {
-        if !(p.dom.nodes[c.i].kind is .Text) || p.dom.nodes[c.i].text.trim() != "" { out.push((c, .Node)) }
+        if !(p.dom.nodes[c.i].kind is .Text) || p.dom.nodes[c.i].text.trim() != "" { out.push((c, .Node, 0)) }
         c = p.dom.nodes[c.i].next
     }
-    if is_element && p.css.pseudo(n, .After).is_some() { out.push((n, .After)) }
+    if is_element && p.css.pseudo(n, .After).is_some() { out.push((n, .After, 0)) }
+    if is_element && p.css.pseudo(n, .Backdrop).is_some() { out.push((n, .Backdrop, 0)) }
+    if is_element && n == p.dom.html() && p.dom.curtain.is_some() && p.dom.curtain_shows {
+        let room = p.dom.nodes[p.dom.curtain.i].first
+        if room.is_some() {
+            let vc = p.dom.nodes[room.i].first
+            while vc.is_some() {
+                out.push((vc, .ViewTransition, 0))
+                vc = p.dom.nodes[vc.i].next
+            }
+        }
+    }
+    if n == dom.DOCUMENT && !p.live_top_entries().is_empty() { out.push((dom.DOCUMENT, .TopLayerRoot, 0)) }
     out
 }
 
@@ -73,17 +132,44 @@ priv fn Page.take_rows(mut p: Page) {
         for n in [p.dom.html(), p.dom.body()] { if n.is_some() { let _ = p.tools.open.insert(p.tree_key(n)) } }
     }
     let (out, next): (Vec<TreeRow>, Vec<TreeRow>) = ([], [])
-    // What is still to come, the next one at the end.
-    for (node, kind) in p.inner_rows(dom.DOCUMENT) { next.push(TreeRow { node, depth: 0, kind }) }
+    for (node, kind, index) in p.inner_rows(dom.DOCUMENT) { next.push(TreeRow { node, depth: 0, kind, index }) }
     next.reverse()
     while out.len() < MOST_ROWS && next.try_pop() is .Some(r) {
         out.push(r)
-        if r.kind != .Node || !p.tools.open.contains(p.tree_key(r.node)) || p.is_one_row(r.node) { continue }
-        let inner = p.inner_rows(r.node)
-        if inner.is_empty() { continue }
-        if p.dom.is_element(r.node) { next.push(TreeRow { kind: .End, ..r }) }
-        inner.reverse()
-        for (node, kind) in inner { next.push(TreeRow { node, depth: r.depth + 1, kind }) }
+        let is_open = p.tools.open.contains(row_key(p, r))
+        match r.kind {
+            .TopLayerRoot if is_open => {
+                let tops = p.live_top_entries()
+                let idx = tops.len()
+                while idx > 0 {
+                    idx -= 1
+                    next.push(TreeRow { node: tops[idx].node, depth: r.depth + 1, kind: .TopLayerItem, index: idx.to_u32() })
+                }
+            }
+            .AdoptedRoot if is_open => {
+                let sheets = p.adopted_sheets_of(r.node)
+                let idx = sheets.len()
+                while idx > 0 {
+                    idx -= 1
+                    next.push(TreeRow { node: r.node, depth: r.depth + 1, kind: .AdoptedSheet, index: idx.to_u32() })
+                }
+            }
+            .ViewTransition if is_open => {
+                let vc = p.dom.nodes[r.node.i].last
+                while vc.is_some() {
+                    if p.dom.kind(vc) == .Element { next.push(TreeRow { node: vc, depth: r.depth + 1, kind: .ViewTransition, index: 0 }) }
+                    vc = p.dom.nodes[vc.i].prev
+                }
+            }
+            .Node if is_open && !p.is_one_row(r.node) => {
+                let inner = p.inner_rows(r.node)
+                if inner.is_empty() { continue }
+                if p.dom.is_element(r.node) { next.push(TreeRow { kind: .End, ..r }) }
+                inner.reverse()
+                for (node, kind, index) in inner { next.push(TreeRow { node, depth: r.depth + 1, kind, index }) }
+            }
+            _ => {}
+        }
     }
     p.tools.rows = move out
     p.tools.version = p.dom.version
@@ -106,13 +192,109 @@ priv fn in_quotes(text: str) -> str { std.json.Value.Str(text.clone()).encode() 
 /// A text for a row: as much of it as fits there, on one line.
 priv fn in_row(text: str) -> str { in_quotes(cut(std.text.join(cut(text.clone(), MOST_IN_ROW * 4).split_whitespace(), " "), MOST_IN_ROW)) }
 
+/// Formats a `Dom.curtain` pseudo-element node back into `::view-transition*`.
+priv fn Page.vt_label(p: Page, n: dom.NodeId) -> str {
+    let raw = p.dom.words.text(p.dom.nodes[n.i].name)
+    let trimmed = if raw.starts_with(" ") { raw[1..].to_owned() } else { raw.to_owned() }
+    let base = if trimmed.starts_with("::") { trimmed } else { "::$trimmed" }
+    let id_w = p.dom.nodes[n.i].id
+    if id_w != dom.NO_WORD {
+        let id_text = p.dom.words.text(id_w)
+        if id_text != "" { return "$base($id_text)" }
+    }
+    base
+}
+
+priv fn Page.sheet_preview(p: Page, sheet_idx: u32) -> (u64, str) {
+    if sheet_idx >= p.css.cascade.sheets.len() { return (0, "") }
+    let s: view css.Sheet = p.css.cascade.sheets[sheet_idx]
+    let count = s.rules.len()
+    let preview = ""
+    if !s.texts.is_empty() {
+        let lines = s.texts[0].trim().split("\n")
+        if !lines.is_empty() { preview = cut(lines[0].trim(), 100) }
+    }
+    (count, preview)
+}
+
+/// Computes all 13 DOM adorners for an element node.
+priv fn Page.adorners_json(p: Page, n: dom.NodeId) -> str {
+    let chips: Vec<str> = []
+    let s: view css.Style = p.css.style(n)
+    if s.display is .Grid | .InlineGrid {
+        let sub_cols = s.grid_columns < p.css.tracks.len() && p.css.tracks[s.grid_columns].subgrid
+        let sub_rows = s.grid_rows < p.css.tracks.len() && p.css.tracks[s.grid_rows].subgrid
+        if sub_cols || sub_rows { chips.push("{\"kind\":\"subgrid\"}") } else { chips.push("{\"kind\":\"grid\"}") }
+    }
+    if s.display is .Flex | .InlineFlex { chips.push("{\"kind\":\"flex\"}") }
+    if s.container != .Normal { chips.push("{\"kind\":\"container\"}") }
+    let can_scroll = s.overflow_x is .Scroll | .Auto || s.overflow_y is .Scroll | .Auto
+    if can_scroll && n.i < p.tree.of_node.len() {
+        let b = p.tree.of_node[n.i]
+        if b.is_some() && b.i < p.tree.boxes.len() {
+            let bx: view layout.Box = p.tree.boxes[b.i]
+            if bx.scroll_width > bx.width + 0.5 || bx.scroll_height > bx.height + 0.5 { chips.push("{\"kind\":\"scroll\"}") }
+        }
+    }
+    if s.scrolling < p.css.scrollings.len() && p.css.scrollings[s.scrolling].snaps != .None { chips.push("{\"kind\":\"scroll-snap\"}") }
+    if p.dom.is_tag(n, .Slot) {
+        let assigned = p.dom.assigned(n)
+        let ref_s = if !assigned.is_empty() { ",\"ref\":\"${web.node_called(p, assigned[0])}\"" } else { "" }
+        chips.push("{\"kind\":\"slot\"$ref_s}")
+    }
+    let slot = p.dom.slot_of(n)
+    if slot.is_some() { chips.push("{\"kind\":\"reveal\",\"ref\":\"${web.node_called(p, slot)}\"}") }
+    if p.dom.is_on_top(n) && !p.dom.is_leaving(n) { chips.push("{\"kind\":\"top-layer\"}") }
+    if p.dom.has_attr(n, "popover") { chips.push("{\"kind\":\"popover\",\"open\":${p.dom.is_popover_open(n)}}") }
+    if p.dom.nodes[n.i].space == .Html && p.dom.tag_name(n).contains("-") { chips.push("{\"kind\":\"custom-element\"}") }
+    if p.dom.tag_name(n) is "video" | "audio" { chips.push("{\"kind\":\"media\"}") }
+    if p.images.left_out.contains(n.i) || p.loader.left_out_urls.contains(n.i) {
+        let ad_url = p.loader.left_out_urls.get_cloned(n.i) ?? p.dom.attr_or_empty(n, "src")
+        chips.push("{\"kind\":\"ad\",\"url\":${in_quotes(cut(ad_url, 500))}}")
+    }
+    if p.css.has_starting_style(n) { chips.push("{\"kind\":\"starting-style\"}") }
+    if chips.is_empty() { "" } else { ",\"adorners\":[${std.text.join(chips, ",")}]" }
+}
+
 priv fn Page.row_told(p: Page, r: TreeRow) -> str {
     let n = r.node
     let x: view dom.Node = p.dom.nodes[n.i]
     let head = "{\"node\":\"${web.node_called(p, n)}\",\"depth\":${r.depth},\"kind\":"
     match r.kind {
         .End => { return "$head\"end\",\"name\":${in_quotes(p.dom.full_name(n))}}" }
-        .Before | .After => { return "$head\"part\",\"name\":\"::${RowKind.name(RowKind.index(r.kind))}\"}" }
+        .Before => { return "$head\"part\",\"name\":\"::before\"}" }
+        .After => { return "$head\"part\",\"name\":\"::after\"}" }
+        .Marker => { return "$head\"part\",\"name\":\"::marker\"}" }
+        .Backdrop => { return "$head\"part\",\"name\":\"::backdrop\"}" }
+        .ViewTransition => {
+            let has_kids = false
+            let c = p.dom.nodes[n.i].first
+            while c.is_some() { if p.dom.kind(c) == .Element { has_kids = true; break }; c = p.dom.nodes[c.i].next }
+            let open = has_kids && p.tools.open.contains(row_key(p, r))
+            return "{\"node\":\"vt:${web.node_called(p, n)}\",\"depth\":${r.depth},\"kind\":\"part\",\"name\":${in_quotes(p.vt_label(n))},\"opens\":$has_kids,\"open\":$open,\"vt\":true}"
+        }
+        .TopLayerRoot => {
+            let open = p.tools.open.contains(KEY_TOP_LAYER)
+            return "{\"node\":\"top-layer\",\"depth\":${r.depth},\"kind\":\"top-layer\",\"name\":\"#top-layer\",\"opens\":true,\"open\":$open}"
+        }
+        .TopLayerItem => {
+            let tops = p.live_top_entries()
+            let t_kind = if r.index < tops.len() {
+                match tops[r.index].kind { .Modal => "modal", .Full => "fullscreen", .Menu => "menu", _ => "popover" }
+            } else { "popover" }
+            let label = "${web.name_of(p, n)} ($t_kind)"
+            return "$head\"top-layer-item\",\"name\":${in_quotes(label)},\"reveal\":\"${web.node_called(p, n)}\"}"
+        }
+        .AdoptedRoot => {
+            let key = KEY_ADOPTED_TAG | n.i.to_u64()
+            let open = p.tools.open.contains(key)
+            return "{\"node\":\"adopted:${web.node_called(p, n)}\",\"depth\":${r.depth},\"kind\":\"adopted\",\"name\":\"#adopted-style-sheets\",\"opens\":true,\"open\":$open}"
+        }
+        .AdoptedSheet => {
+            let sheets = p.adopted_sheets_of(n)
+            let (rules_n, preview) = if r.index < sheets.len() { p.sheet_preview(sheets[r.index]) } else { (0u64, "") }
+            return "{\"node\":\"adopted:${web.node_called(p, n)}:${r.index}\",\"depth\":${r.depth},\"kind\":\"adopted-sheet\",\"name\":\"sheet[${r.index}] ($rules_n rules)\",\"text\":${in_quotes(preview)}}"
+        }
         .Frame => { return "$head\"frame\"}" }
         .Node => {}
     }
@@ -123,7 +305,8 @@ priv fn Page.row_told(p: Page, r: TreeRow) -> str {
         .Element => {
             let attrs = ["[${in_quotes(a.name)},${in_row(a.value)},${a.value.len() > MOST_IN_ROW}]" for a in x.attrs[..std.num.min(x.attrs.len(), 100)]]
             let text = if is_one { ",\"text\":${in_row(p.dom.nodes[x.first.i].text)},\"inner\":\"${web.node_called(p, x.first)}\"" } else { "" }
-            "$head\"element\",\"name\":${in_quotes(p.dom.full_name(n))},\"attrs\":[${std.text.join(attrs, ",")}],\"hides\":${p.css.style(n).display == .None},$more$text}"
+            let adorners = p.adorners_json(n)
+            "$head\"element\",\"name\":${in_quotes(p.dom.full_name(n))},\"attrs\":[${std.text.join(attrs, ",")}],\"hides\":${p.css.style(n).display == .None || p.css.cascade.inspector_hidden.contains(n.i)},$more$text$adorners}"
         }
         .Text => "$head\"text\",\"text\":${in_row(x.text)}}"
         .Comment => "$head\"comment\",\"text\":${in_row(x.text)}}"
@@ -133,16 +316,42 @@ priv fn Page.row_told(p: Page, r: TreeRow) -> str {
     }
 }
 
+priv fn vc_or(n: dom.NodeId) -> dom.NodeId { n }
+
 fn Page.open_node(mut p: Page, n: dom.NodeId, on: bool, deep: bool) {
     if n.is_none() { return }
     let (all, at): (Vec<dom.NodeId>, u64) = ([n], 0)
     while deep && at < all.len() && all.len() < MOST_OPENED {
-        for (inner, kind) in p.inner_rows(all[at]) { if kind == .Node && p.dom.nodes[inner.i].kind is .Element | .Fragment { all.push(inner) } }
+        for (inner, kind, _) in p.inner_rows(all[at]) {
+            if kind == .Node && p.dom.nodes[inner.i].kind is .Element | .Fragment { all.push(inner) }
+        }
         at += 1
     }
     for x in all { if on { let _ = p.tools.open.insert(p.tree_key(x)) } else { let _ = p.tools.open.remove(p.tree_key(x)) } }
     p.tools.version = std.u64.MAX - 1
     p.tools.turned = p.tools.turned.wrapping_add(1)
+}
+
+/// Handles opening/closing virtual rows (`top-layer`, `adopted:<node>`, or `vt:<node>`) as well as regular nodes.
+fn Page.open_virtual(mut p: Page, name: str, on: bool) -> bool {
+    if name == "top-layer" {
+        if on { let _ = p.tools.open.insert(KEY_TOP_LAYER) } else { let _ = p.tools.open.remove(KEY_TOP_LAYER) }
+    } else if name.starts_with("adopted:") {
+        let n = p.node_called(name[8..])
+        if n.is_none() { return false }
+        let key = KEY_ADOPTED_TAG | n.i.to_u64()
+        if on { let _ = p.tools.open.insert(key) } else { let _ = p.tools.open.remove(key) }
+    } else if name.starts_with("vt:") {
+        let n = p.node_called(name[3..])
+        if n.is_none() { return false }
+        let key = KEY_VT_TAG | n.i.to_u64()
+        if on { let _ = p.tools.open.insert(key) } else { let _ = p.tools.open.remove(key) }
+    } else {
+        return false
+    }
+    p.tools.version = std.u64.MAX - 1
+    p.tools.turned = p.tools.turned.wrapping_add(1)
+    true
 }
 
 /// Opens all that is around a node.
@@ -161,38 +370,659 @@ fn Page.pick(mut p: Page, n: dom.NodeId) -> str {
     // The text of an element that takes one row has none of its own.
     let n = if n.is_some() && p.dom.kind(n) == .Text && p.is_one_row(p.dom.nodes[n.i].parent) { p.dom.nodes[n.i].parent } else { n }
     p.tools.picked = n
-    p.tools.turn = p.dom.nodes[n.i].turn
+    p.tools.turn = if n.is_some() { p.dom.nodes[n.i].turn } else { 0 }
     if n.is_none() { return "{}" }
+    p.push_history(n)
     p.open_way(n)
     p.take_rows()
     let row = p.tools.rows.find_index({ r => r.node == n && r.kind == .Node }) ?? return "{}"
-    "{\"node\":\"${web.node_called(p, n)}\",\"row\":$row}"
+    let crumbs = p.breadcrumbs_json(n)
+    "{\"node\":\"${web.node_called(p, n)}\",\"row\":$row,\"breadcrumbs\":$crumbs}"
 }
 
-/// Goes through all nodes, shadow trees and templates included, for one with these words or this selector.
-fn Page.find_node(mut p: Page, text: str, back: bool) -> str {
-    p.update_styles()
-    let (words, picked) = (text.trim().ascii_lower_str(), p.picked())
-    if words == "" { return "{\"count\":0}" }
-    let fits: Set<u32> = Set.new()
-    for n in p.css.select(mut p.dom, dom.DOCUMENT, text, false) ?? [] { let _ = fits.insert(n.i) }
-    // Each with its place among all, and whether it is only a text in a stylesheet or a script. Those count if there is nothing else.
-    let (found, next, seen, place): (Vec<(u64, dom.NodeId, bool)>, Vec<dom.NodeId>, u64, u64) = ([], [dom.DOCUMENT], 0, 0)
-    while next.try_pop() is .Some(n) {
-        let (x, is_one_row): (view dom.Node, bool) = (p.dom.nodes[n.i], p.is_one_row(n))
-        let (holder, text) = if is_one_row { (n, x.first) } else { (x.parent, if x.kind is .Text | .Comment { n } else { dom.NONE }) }
-        let by_name = x.kind == .Element && (fits.contains(n.i) || p.dom.full_name(n).ascii_lower_str().contains(words) || x.attrs.any({ a => "${a.name}=\"${a.value}\"".ascii_lower_str().contains(words) }))
-        seen += 1
-        if n == picked { place = seen }
-        if by_name || text.is_some() && p.dom.nodes[text.i].text.ascii_lower_str().contains(words) { found.push((seen, n, !by_name && holder.is_some() && p.dom.nodes[holder.i].tag is .Style | .Script)) }
-        if is_one_row { continue }
-        let inner = [i for (i, kind) in p.inner_rows(n) if kind == .Node]
-        inner.reverse()
-        next.append_move(inner)
+fn Page.breadcrumbs_json(p: Page, n: dom.NodeId) -> str {
+    if n.is_none() { return "[]" }
+    let chain: Vec<dom.NodeId> = []
+    let at = n
+    while at.is_some() && at != dom.DOCUMENT && chain.len() < 128 {
+        chain.push(at)
+        at = p.outer_node(at)
     }
-    if found.any({ f => !f.2 }) { found.retain({ f => !f.2 }) }
-    if found.is_empty() { return "{\"count\":0}" }
-    let (count, before) = (found.len(), found.count({ f => f.0 < place }))
-    let at = (if back { before + count - 1 } else if found.any({ f => f.0 == place }) { before + 1 } else { before }) % count
-    "{\"count\":$count,\"at\":${at + 1},\"node\":\"${web.node_called(p, found[at].1)}\"}"
+    chain.reverse()
+    let out: Vec<str> = []
+    for x in chain {
+        let kind = match p.dom.kind(x) {
+            .Element => "element"
+            .Text => "text"
+            .Comment => "comment"
+            _ => "root"
+        }
+        let label = match p.dom.kind(x) {
+            .Element => web.name_of(p, x)
+            .Text => "#text"
+            .Comment => "#comment"
+            _ => if p.dom.is_shadow(x) { "#shadow-root" } else { "#fragment" }
+        }
+        out.push("{\"node\":\"${web.node_called(p, x)}\",\"label\":${in_quotes(label)},\"kind\":\"$kind\"}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+// --- Cross-Boundary Search (Text, CSS Selector, and XPath 1.0) -----------------------------------
+
+/// Collects `DOCUMENT`, every open/closed `ShadowRoot`, and every `<template>` content fragment.
+priv fn Page.all_search_roots(p: Page) -> Vec<dom.NodeId> {
+    let roots: Vec<dom.NodeId> = [dom.DOCUMENT]
+    let stack: Vec<dom.NodeId> = [dom.DOCUMENT]
+    while stack.try_pop() is .Some(n) && roots.len() < 2048 {
+        let x: view dom.Node = p.dom.nodes[n.i]
+        if x.shadow.is_some() && p.dom.is_shadow(x.shadow) {
+            roots.push(x.shadow)
+            stack.push(x.shadow)
+        }
+        if x.content.is_some() {
+            roots.push(x.content)
+            stack.push(x.content)
+        }
+        let c = x.first
+        while c.is_some() {
+            stack.push(c)
+            c = p.dom.nodes[c.i].next
+        }
+    }
+    roots
+}
+
+priv fn looks_like_xpath(trimmed: str) -> bool {
+    trimmed.starts_with("/") || trimmed.starts_with("(") || trimmed.starts_with("./") || trimmed.starts_with("@")
+}
+
+/// Evaluates text, CSS selector, or XPath 1.0 across `DOCUMENT`, Shadow Roots, and `<template>`s.
+priv fn Page.find_matches(mut p: Page, text: str) -> Vec<dom.NodeId> {
+    p.update_styles()
+    let trimmed = text.trim()
+    let words = trimmed.ascii_lower_str()
+    if words == "" { return [] }
+    let roots = p.all_search_roots()
+    let fits: Set<u32> = Set.new()
+    let xpath_mode = false
+    if looks_like_xpath(trimmed) {
+        if (try dom.read_xpath(trimmed)).ok() is .Some(xp) {
+            xpath_mode = true
+            for root in roots {
+                if p.dom.find_xpath(xp, dom.XNode { node: root, attr: 0 }) is .Nodes(xs) {
+                    for item in xs { if item.node.is_some() { let _ = fits.insert(item.node.i) } }
+                }
+            }
+        }
+    } else {
+        let any_css = false
+        for root in roots {
+            if (try p.css.select(mut p.dom, root, trimmed, false)).ok() is .Some(list) {
+                any_css = true
+                for n in list { let _ = fits.insert(n.i) }
+            }
+        }
+        if !any_css {
+            if (try dom.read_xpath(trimmed)).ok() is .Some(xp) {
+                for root in roots {
+                    if p.dom.find_xpath(xp, dom.XNode { node: root, attr: 0 }) is .Nodes(xs) {
+                        for item in xs { if item.node.is_some() { let _ = fits.insert(item.node.i) } }
+                    }
+                }
+            }
+        }
+    }
+    // Walk in document order across shadow roots and templates, deduplicating and capping at MOST_FIND_MATCHES.
+    let found: Vec<(dom.NodeId, bool)> = []
+    let seen_nodes: Set<u32> = Set.new()
+    let stack: Vec<dom.NodeId> = [dom.DOCUMENT]
+    while stack.try_pop() is .Some(n) && found.len() < MOST_FIND_MATCHES {
+        let (x, is_one_row): (view dom.Node, bool) = (p.dom.nodes[n.i], p.is_one_row(n))
+        let (holder, tnode) = if is_one_row { (n, x.first) } else { (x.parent, if x.kind is .Text | .Comment { n } else { dom.NONE }) }
+        let matched = false
+        let low_prio = false
+        if xpath_mode {
+            matched = fits.contains(n.i)
+        } else {
+            let by_name = x.kind == .Element && (fits.contains(n.i) || p.dom.full_name(n).ascii_lower_str().contains(words) || x.attrs.any({ a => "${a.name}=\"${a.value}\"".ascii_lower_str().contains(words) }))
+            let by_text = tnode.is_some() && p.dom.nodes[tnode.i].text.ascii_lower_str().contains(words)
+            let by_xp = x.kind != .Element && fits.contains(n.i)
+            matched = by_name || by_text || by_xp
+            low_prio = !by_name && !by_xp && holder.is_some() && p.dom.nodes[holder.i].tag is .Style | .Script
+        }
+        if matched && seen_nodes.insert(n.i) { found.push((n, low_prio)) }
+        if is_one_row { continue }
+        let inner = [i for (i, kind, _) in p.inner_rows(n) if kind == .Node]
+        inner.reverse()
+        stack.append_move(inner)
+    }
+    if found.any({ f => !f.1 }) { found.retain({ f => !f.1 }) }
+    [f.0 for f in found]
+}
+
+/// Goes through all nodes, shadow trees and templates included, for one with these words, selector, or XPath.
+fn Page.find_node(mut p: Page, text: str, back: bool) -> str {
+    let matches = p.find_matches(text)
+    if matches.is_empty() { return "{\"count\":0}" }
+    let picked = p.picked()
+    let found_idx = matches.find_index({ n => n == picked })
+    let count = matches.len()
+    let at: u64 = match found_idx {
+        .Some(i) => if back { (i + count - 1) % count } else { (i + 1) % count }
+        .None => {
+            let order = p.doc_position(picked)
+            let before = matches.count({ n => p.doc_position(n) < order })
+            if back { (before + count - 1) % count } else { before % count }
+        }
+    }
+    "{\"count\":$count,\"at\":${at + 1},\"node\":\"${web.node_called(p, matches[at])}\"}"
+}
+
+priv fn Page.doc_position(p: Page, target: dom.NodeId) -> u64 {
+    if target.is_none() { return 0 }
+    let (stack, pos): (Vec<dom.NodeId>, u64) = ([dom.DOCUMENT], 0)
+    while stack.try_pop() is .Some(n) {
+        pos += 1
+        if n == target { return pos }
+        let inner = [i for (i, kind, _) in p.inner_rows(n) if kind == .Node]
+        inner.reverse()
+        stack.append_move(inner)
+    }
+    0
+}
+
+/// Returns all matching node IDs in document order for browser-side cross-OOPIF fan-out.
+fn Page.find_all_nodes(mut p: Page, text: str) -> str {
+    let matches = p.find_matches(text)
+    let out = [in_quotes(web.node_called(p, n)) for n in matches]
+    "{\"nodes\":[${std.text.join(out, ",")}]}"
+}
+
+// --- 7 Native Copy Generators --------------------------------------------------------------------
+
+priv fn escape_css_ident(s: str) -> str {
+    let out = ""
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if std.text.is_ascii_alnum(c) || c == '_' || (c == '-' && (i > 0 || bytes.len() > 1)) || c >= 0x80 {
+            out.push_byte(c)
+        } else {
+            out.push("\\")
+            out.push_byte(c)
+        }
+    }
+    out
+}
+
+priv fn Page.unique_in_root(mut p: Page, root: dom.NodeId, sel: str, target: dom.NodeId) -> bool {
+    let list = (try p.css.select(mut p.dom, root, sel, false)).ok() ?? return false
+    list.len() == 1 && list[0] == target
+}
+
+priv fn Page.nth_child_index(p: Page, n: dom.NodeId) -> u32 {
+    let i = 1u32
+    let prev = p.dom.nodes[n.i].prev
+    while prev.is_some() {
+        if p.dom.kind(prev) == .Element { i += 1 }
+        prev = p.dom.nodes[prev.i].prev
+    }
+    i
+}
+
+priv fn Page.same_tag_index(p: Page, n: dom.NodeId) -> (u32, u32) {
+    let tag = p.dom.full_name(n)
+    let before = 0u32
+    let total = 0u32
+    let parent = p.dom.nodes[n.i].parent
+    if parent.is_none() { return (1, 1) }
+    let c = p.dom.nodes[parent.i].first
+    while c.is_some() {
+        if p.dom.kind(c) == .Element && p.dom.full_name(c) == tag {
+            total += 1
+            if c == n { before = total }
+        }
+        c = p.dom.nodes[c.i].next
+    }
+    (if before == 0 { 1 } else { before }, total)
+}
+
+priv fn Page.selector_in_root(mut p: Page, root: dom.NodeId, n: dom.NodeId) -> str {
+    if !p.dom.is_element(n) { return "" }
+    let id_val = p.dom.attr_or_empty(n, "id")
+    if id_val != "" {
+        let sel = "#${escape_css_ident(id_val)}"
+        if p.unique_in_root(root, sel, n) { return sel }
+    }
+    let parts: Vec<str> = []
+    let at = n
+    while at.is_some() && at != root && p.dom.is_element(at) {
+        let tag = escape_css_ident(p.dom.tag_name(at))
+        let aid = p.dom.attr_or_empty(at, "id")
+        if aid != "" {
+            let id_sel = "#${escape_css_ident(aid)}"
+            let trial = if parts.is_empty() { id_sel.clone() } else { "$id_sel > ${std.text.join(parts, " > ")}" }
+            if p.unique_in_root(root, trial, n) { return trial }
+        }
+        let step = tag.clone()
+        let cls = p.dom.attr_or_empty(at, "class").split_whitespace()
+        if !cls.is_empty() {
+            let with_cls = "$tag.${escape_css_ident(cls[0])}"
+            let trial = if parts.is_empty() { with_cls.clone() } else { "$with_cls > ${std.text.join(parts, " > ")}" }
+            if p.unique_in_root(root, trial, n) { return trial }
+            step = with_cls
+        }
+        let (_, total) = p.same_tag_index(at)
+        if total > 1 { step = "$tag:nth-child(${p.nth_child_index(at)})" }
+        parts.insert(0, step) ?? ()
+        let joined = std.text.join(parts, " > ")
+        if p.unique_in_root(root, joined, n) { return joined }
+        at = p.dom.nodes[at.i].parent
+    }
+    std.text.join(parts, " > ")
+}
+
+priv fn escape_js_str(s: str) -> str { s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") }
+
+priv fn Page.xpath_for_node(p: Page, n: dom.NodeId, full: bool) -> str {
+    if !p.dom.is_element(n) { return "" }
+    let root = p.dom.root(n)
+    if !full {
+        let id_val = p.dom.attr_or_empty(n, "id")
+        if id_val != "" && !(id_val.contains("'") && id_val.contains("\"")) {
+            let q = if id_val.contains("\"") { "'$id_val'" } else { "\"$id_val\"" }
+            let xp = "//*[@id=$q]"
+            if (try dom.read_xpath(xp)).ok() is .Some(parsed) {
+                if p.dom.find_xpath(parsed, dom.XNode { node: root, attr: 0 }) is .Nodes(xs) && xs.len() == 1 && xs[0].node == n {
+                    return xp
+                }
+            }
+        }
+    }
+    let parts: Vec<str> = []
+    let at = n
+    while at.is_some() && p.dom.is_element(at) {
+        let tag = p.dom.tag_name(at)
+        let (idx, total) = p.same_tag_index(at)
+        let seg = if total > 1 { "$tag[$idx]" } else { tag }
+        parts.insert(0, seg) ?? ()
+        if !full {
+            let aid = p.dom.attr_or_empty(at, "id")
+            if aid != "" && at != n && !(aid.contains("'") && aid.contains("\"")) {
+                let q = if aid.contains("\"") { "'$aid'" } else { "\"$aid\"" }
+                return "//*[@id=$q]/${std.text.join(parts, "/")}"
+            }
+        }
+        at = p.dom.nodes[at.i].parent
+    }
+    "/${std.text.join(parts, "/")}"
+}
+
+priv fn Page.js_path_for_node(mut p: Page, n: dom.NodeId) -> str {
+    let target = if p.dom.is_element(n) { n } else { p.dom.parent_element(n) }
+    if target.is_none() { return "" }
+    let segs: Vec<(dom.NodeId, dom.NodeId, bool)> = []
+    let at = target
+    while at.is_some() {
+        let root = p.dom.root(at)
+        let is_closed = p.dom.is_shadow(root) && p.dom.is_closed(root)
+        segs.push((root, at, is_closed))
+        if root == dom.DOCUMENT || !p.dom.is_shadow(root) { break }
+        at = p.dom.nodes[root.i].host
+    }
+    segs.reverse()
+    let expr = "document"
+    for (root, node, closed) in segs {
+        if closed { return "/* closed shadow root */" }
+        let sel = p.selector_in_root(root, node)
+        if p.dom.is_shadow(root) { expr.push(".shadowRoot") }
+        expr.push(".querySelector(\"${escape_js_str(sel)}\")")
+    }
+    expr
+}
+
+fn Page.copy_node_as(mut p: Page, n: dom.NodeId, kind: DomCopyKind) -> str {
+    match kind {
+        .OuterHtml | .Element => cut(htm.serialize(p.dom, n, true), MOST_FULL_VALUE)
+        .Selector => p.selector_in_root(p.dom.root(n), if p.dom.is_element(n) { n } else { p.dom.parent_element(n) })
+        .JsPath => p.js_path_for_node(n)
+        .XPath => p.xpath_for_node(n, false)
+        .FullXPath => p.xpath_for_node(n, true)
+        .Styles => {
+            let el = if p.dom.is_element(n) { n } else { p.dom.parent_element(n) }
+            if el.is_none() { return "" }
+            let lines = ["${prop.css_name()}: $value;" for (prop, value, is_usual) in web.computed_looks(mut p, el) if !is_usual && value != ""]
+            std.text.join(lines, "\n")
+        }
+    }
+}
+
+// --- Path-Addressed Bounded Undo/Redo & Validated Mutations -------------------------------------
+
+priv fn Page.child_index(p: Page, parent: dom.NodeId, child: dom.NodeId) -> u32 {
+    let i = 0u32
+    let c = p.dom.nodes[parent.i].first
+    while c.is_some() {
+        if c == child { return i }
+        i += 1
+        c = p.dom.nodes[c.i].next
+    }
+    i
+}
+
+priv fn Page.child_at(p: Page, parent: dom.NodeId, idx: u32) -> dom.NodeId {
+    let i = 0u32
+    let c = p.dom.nodes[parent.i].first
+    while c.is_some() {
+        if i == idx { return c }
+        i += 1
+        c = p.dom.nodes[c.i].next
+    }
+    dom.NONE
+}
+
+priv fn Page.dom_path_of(p: Page, n: dom.NodeId) -> Vec<u32> {
+    let rev: Vec<u32> = []
+    let at = n
+    while at.is_some() && at != dom.DOCUMENT && rev.len() < 256 {
+        let parent = p.dom.nodes[at.i].parent
+        if parent.is_some() {
+            rev.push(p.child_index(parent, at))
+            at = parent
+        } else {
+            let host = p.dom.nodes[at.i].host
+            if host.is_none() { return [] }
+            if p.dom.nodes[host.i].shadow == at { rev.push(STEP_SHADOW) }
+            else if p.dom.nodes[host.i].content == at { rev.push(STEP_TEMPLATE) }
+            else { return [] }
+            at = host
+        }
+    }
+    if at != dom.DOCUMENT { return [] }
+    rev.reverse()
+    rev
+}
+
+priv fn Page.resolve_dom_path(p: Page, path: [u32]) -> dom.NodeId {
+    let at = dom.DOCUMENT
+    for step in path {
+        if at.is_none() || at.i >= p.dom.nodes.len() { return dom.NONE }
+        if step == STEP_SHADOW {
+            at = p.dom.nodes[at.i].shadow
+        } else if step == STEP_TEMPLATE {
+            at = p.dom.nodes[at.i].content
+        } else {
+            at = p.child_at(at, step)
+        }
+    }
+    at
+}
+
+priv fn Page.push_undo(mut p: Page, move op: UndoOp, bytes: u64) {
+    if bytes > MOST_UNDO_BYTES { return }
+    p.tools.redo.clear()
+    p.tools.undo.push(UndoEntry { op: move op, bytes })
+    p.tools.undo_bytes += bytes
+    while p.tools.undo.len() > MOST_UNDO || p.tools.undo_bytes > MOST_UNDO_BYTES {
+        if p.tools.undo.try_remove(0) is .Some(old) {
+            p.tools.undo_bytes = p.tools.undo_bytes.saturating_sub(old.bytes)
+        } else { break }
+    }
+}
+
+priv fn Page.mutate_reply(p: Page, focus: dom.NodeId) -> ToolsReply {
+    let f = if focus.is_some() && p.dom.is_connected(focus) { web.node_called(p, focus) } else { "" }
+    .Json("{\"ok\":true,\"canUndo\":${!p.tools.undo.is_empty()},\"canRedo\":${!p.tools.redo.is_empty()},\"focusNode\":${in_quotes(f)}}")
+}
+
+fn Page.apply_dom_mutate(mut p: Page, move op: DomMutateOp) -> ToolsReply {
+    match op {
+        .SetAttrs { node, text } => {
+            if text.len() > MOST_FULL_VALUE { return .Err("Edit exceeds 1 MiB") }
+            let n = p.node_called(node)
+            if n.is_none() || !p.dom.is_element(n) { return .Err("Node is gone") }
+            let before = web.source_of(p, n)
+            let path = p.dom_path_of(n)
+            if (try web.set_source(mut p, n, text.clone())) is .Err(e) { return .Err(web.inspect(mut p, e.value)) }
+            let after = web.source_of(p, n)
+            if !path.is_empty() && before != after {
+                let sz = before.len() + after.len() + path.len() * 4
+                p.push_undo(.Attrs { path, before, after }, sz)
+            }
+            p.mutate_reply(n)
+        }
+        .SetAttr { node, name, old_name, value } => {
+            if value.len() > MOST_FULL_VALUE || name.len() > 256 { return .Err("Attribute exceeds size cap") }
+            let n = p.node_called(node)
+            if n.is_none() || !p.dom.is_element(n) { return .Err("Node is gone") }
+            let before = web.source_of(p, n)
+            let path = p.dom_path_of(n)
+            match try web.set_attr_one(mut p, n, old_name, name, value) {
+                .Ok(true) => {
+                    let after = web.source_of(p, n)
+                    if !path.is_empty() && before != after { p.push_undo(.Attrs { path, before, after }, before.len() + after.len() + path.len() * 4) }
+                    p.mutate_reply(n)
+                }
+                .Ok(false) => .Err("Invalid attribute name")
+                .Err(e) => .Err(web.inspect(mut p, e.value))
+            }
+        }
+        .RemoveAttr { node, name } => {
+            let n = p.node_called(node)
+            if n.is_none() || !p.dom.is_element(n) { return .Err("Node is gone") }
+            let before = web.source_of(p, n)
+            let path = p.dom_path_of(n)
+            match try web.remove_attr_one(mut p, n, name) {
+                .Ok(true) => {
+                    let after = web.source_of(p, n)
+                    if !path.is_empty() { p.push_undo(.Attrs { path, before, after }, before.len() + after.len() + path.len() * 4) }
+                    p.mutate_reply(n)
+                }
+                .Ok(false) => p.mutate_reply(n)
+                .Err(e) => .Err(web.inspect(mut p, e.value))
+            }
+        }
+        .SetText { node, text } => {
+            if text.len() > MOST_FULL_VALUE { return .Err("Text exceeds 1 MiB") }
+            let n = p.node_called(node)
+            if n.is_none() || !(p.dom.kind(n) is .Text | .Comment) { return .Err("Node is not editable text") }
+            let before = p.dom.nodes[n.i].text.clone()
+            let path = p.dom_path_of(n)
+            if (try web.set_source(mut p, n, text.clone())) is .Err(e) { return .Err(web.inspect(mut p, e.value)) }
+            if !path.is_empty() && before != text { p.push_undo(.Text { path, before, after: text }, before.len() + text.len() + path.len() * 4) }
+            p.mutate_reply(n)
+        }
+        .SetHtml { node, html } => {
+            if html.len() > MOST_FULL_VALUE { return .Err("HTML exceeds 1 MiB") }
+            let n = p.node_called(node)
+            if n.is_none() || !p.dom.is_connected(n) { return .Err("Node is gone") }
+            let parent = p.dom.nodes[n.i].parent
+            if parent.is_none() { return .Err("Cannot replace root node") }
+            let idx = p.child_index(parent, n)
+            let parent_path = p.dom_path_of(parent)
+            let before_html = htm.serialize(p.dom, n, true)
+            match try web.set_outer_html(mut p, n, html.clone()) {
+                .Ok(inserted) => {
+                    if !parent_path.is_empty() {
+                        p.push_undo(.Replace { parent: parent_path, index: idx, before_html, after_count: inserted.len().to_u32(), after_html: html.clone() }, before_html.len() + html.len() + parent_path.len() * 4)
+                    }
+                    p.mutate_reply(inserted.get_cloned(0) ?? parent)
+                }
+                .Err(e) => .Err(web.inspect(mut p, e.value))
+            }
+        }
+        .RenameTag { node, tag } => {
+            let n = p.node_called(node)
+            if n.is_none() || !p.dom.is_element(n) { return .Err("Node is gone") }
+            let before = p.dom.full_name(n)
+            let path = p.dom_path_of(n)
+            match try web.rename_tag(mut p, n, tag.clone()) {
+                .Ok(.Some(renamed)) => {
+                    let after = p.dom.full_name(renamed)
+                    if !path.is_empty() && before != after { p.push_undo(.Tag { path, before, after }, before.len() + after.len() + path.len() * 4) }
+                    p.mutate_reply(renamed)
+                }
+                .Ok(.None) => .Err("Cannot rename tag")
+                .Err(e) => .Err(web.inspect(mut p, e.value))
+            }
+        }
+        .Move { node, parent, before } => {
+            let n = p.node_called(node)
+            let par = p.node_called(parent)
+            let bef = if before == "" { dom.NONE } else { p.node_called(before) }
+            if n.is_none() || par.is_none() { return .Err("Node is gone") }
+            let old_parent = p.dom.nodes[n.i].parent
+            if old_parent.is_none() { return .Err("Node has no parent") }
+            let from_parent = p.dom_path_of(old_parent)
+            let from_index = p.child_index(old_parent, n)
+            let to_parent = p.dom_path_of(par)
+            match try web.move_dom_node(mut p, n, par, bef) {
+                .Ok(true) => {
+                    let to_index = p.child_index(par, n)
+                    if !from_parent.is_empty() && !to_parent.is_empty() {
+                        p.push_undo(.Move { from_parent, from_index, to_parent, to_index }, (from_parent.len() + to_parent.len()) * 4 + 16)
+                    }
+                    p.mutate_reply(n)
+                }
+                .Ok(false) => .Err("Invalid move target")
+                .Err(e) => .Err(web.inspect(mut p, e.value))
+            }
+        }
+        .Remove { node } => {
+            let n = p.node_called(node)
+            if n.is_none() || !p.dom.is_connected(n) { return .Err("Node is gone") }
+            let parent = p.dom.nodes[n.i].parent
+            if parent.is_none() { return .Err("Cannot remove root node") }
+            let idx = p.child_index(parent, n)
+            let parent_path = p.dom_path_of(parent)
+            let html = htm.serialize(p.dom, n, true)
+            match try web.remove_dom_node(mut p, n) {
+                .Ok(true) => {
+                    if !parent_path.is_empty() { p.push_undo(.Remove { parent: parent_path, index: idx, html }, html.len() + parent_path.len() * 4) }
+                    p.mutate_reply(parent)
+                }
+                .Ok(false) => .Err("Cannot remove node")
+                .Err(e) => .Err(web.inspect(mut p, e.value))
+            }
+        }
+        .Duplicate { node } => {
+            let n = p.node_called(node)
+            if n.is_none() || !p.dom.is_connected(n) { return .Err("Node is gone") }
+            let parent = p.dom.nodes[n.i].parent
+            if parent.is_none() { return .Err("Cannot duplicate root node") }
+            let parent_path = p.dom_path_of(parent)
+            let idx = p.child_index(parent, n) + 1
+            match try web.duplicate_dom_node(mut p, n) {
+                .Ok(copy) if copy.is_some() => {
+                    let html = htm.serialize(p.dom, copy, true)
+                    if !parent_path.is_empty() { p.push_undo(.Insert { parent: parent_path, index: idx, count: 1, html }, html.len() + parent_path.len() * 4) }
+                    p.mutate_reply(copy)
+                }
+                .Ok(_) => .Err("Cannot duplicate node")
+                .Err(e) => .Err(web.inspect(mut p, e.value))
+            }
+        }
+        .PasteHtml { parent, before, html } => {
+            if html.len() > MOST_FULL_VALUE { return .Err("HTML exceeds 1 MiB") }
+            let par = p.node_called(parent)
+            let bef = if before == "" { dom.NONE } else { p.node_called(before) }
+            if par.is_none() { return .Err("Target parent is gone") }
+            let idx = if bef.is_some() { p.child_index(par, bef) } else { p.dom.children(par).len().to_u32() }
+            let parent_path = p.dom_path_of(par)
+            match try web.paste_html(mut p, par, bef, html.clone()) {
+                .Ok(inserted) => {
+                    if !parent_path.is_empty() && !inserted.is_empty() {
+                        p.push_undo(.Insert { parent: parent_path, index: idx, count: inserted.len().to_u32(), html: html.clone() }, html.len() + parent_path.len() * 4)
+                    }
+                    p.mutate_reply(inserted.get_cloned(0) ?? par)
+                }
+                .Err(e) => .Err(web.inspect(mut p, e.value))
+            }
+        }
+        .Undo => p.step_undo(true)
+        .Redo => p.step_undo(false)
+    }
+}
+
+priv fn Page.step_undo(mut p: Page, is_undo: bool) -> ToolsReply {
+    let entry = if is_undo { p.tools.undo.try_pop() } else { p.tools.redo.try_pop() }
+    let .Some(e) = entry else { return .Err(if is_undo { "Nothing to undo" } else { "Nothing to redo" }) }
+    if is_undo { p.tools.undo_bytes = p.tools.undo_bytes.saturating_sub(e.bytes) }
+    let focus = dom.NONE
+    let ok = true
+    match e.op.clone() {
+        .Attrs { path, before, after } => {
+            let n = p.resolve_dom_path(path)
+            let text = if is_undo { before.clone() } else { after.clone() }
+            if n.is_none() || (try web.set_source(mut p, n, text)) is .Err(_) { ok = false } else { focus = n }
+        }
+        .Text { path, before, after } => {
+            let n = p.resolve_dom_path(path)
+            let text = if is_undo { before.clone() } else { after.clone() }
+            if n.is_none() || (try web.set_source(mut p, n, text)) is .Err(_) { ok = false } else { focus = n }
+        }
+        .Tag { path, before, after } => {
+            let n = p.resolve_dom_path(path)
+            let tag = if is_undo { before.clone() } else { after.clone() }
+            if n.is_some() && (try web.rename_tag(mut p, n, tag)) is .Ok(.Some(renamed)) { focus = renamed } else { ok = false }
+        }
+        .Move { from_parent, from_index, to_parent, to_index } => {
+            let (src_p, src_i, dst_p, dst_i) = if is_undo { (to_parent.clone(), to_index, from_parent.clone(), from_index) } else { (from_parent.clone(), from_index, to_parent.clone(), to_index) }
+            let sp = p.resolve_dom_path(src_p)
+            let dp = p.resolve_dom_path(dst_p)
+            let n = if sp.is_some() { p.child_at(sp, src_i) } else { dom.NONE }
+            let bef = if dp.is_some() { p.child_at(dp, if sp == dp && src_i < dst_i { dst_i + 1 } else { dst_i }) } else { dom.NONE }
+            if n.is_some() && dp.is_some() && (try web.move_dom_node(mut p, n, dp, bef)) is .Ok(true) { focus = n } else { ok = false }
+        }
+        .Remove { parent, index, html } => {
+            let par = p.resolve_dom_path(parent)
+            if par.is_none() { ok = false }
+            else if is_undo {
+                let bef = p.child_at(par, index)
+                if (try web.paste_html(mut p, par, bef, html.clone())) is .Ok(ins) { focus = ins.get_cloned(0) ?? par } else { ok = false }
+            } else {
+                let n = p.child_at(par, index)
+                if n.is_some() && (try web.remove_dom_node(mut p, n)) is .Ok(true) { focus = par } else { ok = false }
+            }
+        }
+        .Insert { parent, index, count, html } => {
+            let par = p.resolve_dom_path(parent)
+            if par.is_none() { ok = false }
+            else if is_undo {
+                for _ in 0..count {
+                    let n = p.child_at(par, index)
+                    if n.is_none() || (try web.remove_dom_node(mut p, n)) is .Err(_) { ok = false; break }
+                }
+                focus = par
+            } else {
+                let bef = p.child_at(par, index)
+                if (try web.paste_html(mut p, par, bef, html.clone())) is .Ok(ins) { focus = ins.get_cloned(0) ?? par } else { ok = false }
+            }
+        }
+        .Replace { parent, index, before_html, after_count, after_html } => {
+            let par = p.resolve_dom_path(parent)
+            if par.is_none() { ok = false }
+            else {
+                let remove_n = if is_undo { after_count } else { 1u32 }
+                let restore = if is_undo { before_html.clone() } else { after_html.clone() }
+                for _ in 0..remove_n {
+                    let n = p.child_at(par, index)
+                    if n.is_none() || (try web.remove_dom_node(mut p, n)) is .Err(_) { ok = false; break }
+                }
+                if ok {
+                    let bef = p.child_at(par, index)
+                    if (try web.paste_html(mut p, par, bef, restore)) is .Ok(ins) { focus = ins.get_cloned(0) ?? par } else { ok = false }
+                }
+            }
+        }
+    }
+    if !ok { return .Err("DOM changed externally; cannot replay history step") }
+    if is_undo {
+        p.tools.redo.push(move e)
+    } else {
+        p.tools.undo.push(move e)
+        p.tools.undo_bytes += e.bytes
+    }
+    p.mutate_reply(focus)
 }

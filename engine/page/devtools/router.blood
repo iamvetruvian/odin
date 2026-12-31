@@ -1,7 +1,35 @@
-/// The page's side of the developer tools: typed `ToolsAsk` -> `ToolsReply` dispatch and
-/// edge-triggered `DIRTY_*` notifications. Nothing is kept here before DevTools opens, and no
-/// web script can tell whether it is open.
+/// The page's side of the developer tools: typed `ToolsAsk` -> `ToolsReply` dispatch,
+/// `$0`–`$4` pick history, bounded 50-entry/4 MiB Undo/Redo, forced popovers, native
+/// Blood overlays, and edge-triggered `DIRTY_*` notifications. Nothing is kept here before
+/// DevTools opens, and no web script can tell whether it is open.
 namespace page
+
+const MOST_KEPT_VALUES: u64 = 10_000
+const MOST_HISTORY: u64 = 5
+const MOST_UNDO: u64 = 50
+const MOST_UNDO_BYTES: u64 = 4 * 1024 * 1024
+const MOST_FULL_VALUE: u64 = 1024 * 1024
+const MAX_SCREENSHOT_BYTES: u64 = 16 * 1024 * 1024
+
+/// Child-step marker inside a path-addressed `DomPath`.
+const STEP_SHADOW: u32 = 0xFFFF_FFFF
+const STEP_TEMPLATE: u32 = 0xFFFF_FFFE
+
+/// Bounded undo/redo record using path-addressed targets so undo survives `Remove`/`RenameTag`/`SetHtml`.
+struct UndoEntry {
+    op: UndoOp
+    bytes: u64
+}
+
+enum UndoOp {
+    Attrs { path: Vec<u32>, before: str, after: str }
+    Text { path: Vec<u32>, before: str, after: str }
+    Tag { path: Vec<u32>, before: str, after: str }
+    Move { from_parent: Vec<u32>, from_index: u32, to_parent: Vec<u32>, to_index: u32 }
+    Remove { parent: Vec<u32>, index: u32, html: str }
+    Insert { parent: Vec<u32>, index: u32, count: u32, html: str }
+    Replace { parent: Vec<u32>, index: u32, before_html: str, after_count: u32, after_html: str }
+}
 
 pub struct Tools {
     /// What scripts gave that somebody typed, to look into: by number, of which the first `gone` count no more.
@@ -12,6 +40,16 @@ pub struct Tools {
     /// The node that the user picked, and its `Node.turn`.
     picked: dom.NodeId = dom.NONE
     turn: u32 = 0
+    /// Last 5 picked nodes `(node, turn)` backing `$0`–`$4`.
+    history: Vec<(dom.NodeId, u32)> = []
+    /// Bounded Undo/Redo command stack (<= 50 entries, <= 4 MiB total).
+    undo: Vec<UndoEntry> = []
+    redo: Vec<UndoEntry> = []
+    undo_bytes: u64 = 0
+    /// Popover node IDs pinned open by DevTools so light-dismiss ignores them.
+    forced_popovers: Set<u32> = Set.new()
+    /// Native Blood paint-time overlay state.
+    overlay: Overlay = Overlay {}
     /// The nodes that are open in the tree, by `tree_key`, and its rows, as of this version of the document.
     open: Set<u64> = Set.new()
     rows: Vec<TreeRow> = []
@@ -21,8 +59,6 @@ pub struct Tools {
     /// Somebody wants to hear once (`DIRTY_TREE`) when the document changes.
     waits: bool = false
 }
-
-const MOST_KEPT_VALUES: u64 = 10_000
 
 fn Tools.trace(t: Tools, mut m: js.Marker) {
     for v in t.kept { m.value(v) }
@@ -42,7 +78,31 @@ pub fn Tools.keep(mut t: Tools, v: js.Value) -> u64 {
 /// What the user picked in the tree of the developer tools, or on the page, if it is still there.
 pub fn Page.picked(p: Page) -> dom.NodeId {
     let n = p.tools.picked
-    if n.is_some() && p.dom.nodes[n.i].turn == p.tools.turn { n } else { dom.NONE }
+    if n.is_some() && n.i < p.dom.nodes.len() && p.dom.nodes[n.i].turn == p.tools.turn && p.dom.nodes[n.i].kind != .Free { n } else { dom.NONE }
+}
+
+/// Returns the `idx`-th picked node (`0` = `$0`, `1` = `$1`, ..., `4` = `$4`), skipping stale/duplicate entries.
+pub fn Page.history_node(p: Page, idx: u64) -> dom.NodeId {
+    let zero = p.picked()
+    if idx == 0 { return zero }
+    let seen = 0u64
+    for i in 0..p.tools.history.len() {
+        let (n, turn) = p.tools.history[i]
+        if !n.is_some() || n.i >= p.dom.nodes.len() || p.dom.nodes[n.i].turn != turn || p.dom.nodes[n.i].kind == .Free { continue }
+        if n == zero { continue }
+        seen += 1
+        if seen == idx { return n }
+    }
+    dom.NONE
+}
+
+/// Records `n` at the front of the 5-entry deduplicated pick history.
+pub fn Page.push_history(mut p: Page, n: dom.NodeId) {
+    if n.is_none() || n.i >= p.dom.nodes.len() { return }
+    let turn = p.dom.nodes[n.i].turn
+    p.tools.history.retain({ x => x.0 != n })
+    p.tools.history.insert(0, (n, turn)) ?? ()
+    if p.tools.history.len() > MOST_HISTORY { p.tools.history.truncate(MOST_HISTORY) }
 }
 
 /// The same for a text or a shadow tree: the element around it.
@@ -54,14 +114,22 @@ pub fn Page.picked_element(p: Page) -> dom.NodeId {
 
 fn Page.tools_ask(mut p: Page, id: u32, ask: ToolsAsk) {
     match ask {
-        .Leave => { p.tools = Tools { picked: p.tools.picked, turn: p.tools.turn } }
+        .Leave => {
+            p.css.clear_inspector_hidden(mut p.dom)
+            let forced = p.tools.forced_popovers.items()
+            for i in forced {
+                if i < p.dom.nodes.len() && p.dom.nodes[i].kind != .Free { let _ = web.force_popover(mut p, dom.NodeId { i }, false) }
+            }
+            p.clear_all_overlay()
+            p.tools = Tools { picked: p.tools.picked, turn: p.tools.turn }
+        }
         .Ping => p.out.push(.Tools { id, reply: .Ok })
         .Rows { from, many } => {
             let text = p.rows_told(from, std.num.min(many, MOST_ROWS_AT_ONCE))
             p.out.push(.Tools { id, reply: .Json(text) })
         }
         .Open { node, on, deep } => {
-            p.open_node(p.node_called(node), on, deep)
+            if !p.open_virtual(node, on) { p.open_node(p.node_called(node), on, deep) }
             p.out.push(.Tools { id, reply: .Ok })
         }
         .OpenFrame(frame) => {
@@ -78,6 +146,10 @@ fn Page.tools_ask(mut p: Page, id: u32, ask: ToolsAsk) {
         }
         .Find { text, back } => {
             let said = p.find_node(text, back)
+            p.out.push(.Tools { id, reply: .Json(said) })
+        }
+        .DomFindAll { text } => {
+            let said = p.find_all_nodes(text)
             p.out.push(.Tools { id, reply: .Json(said) })
         }
         .At { x, y } => {
@@ -117,6 +189,144 @@ fn Page.tools_ask(mut p: Page, id: u32, ask: ToolsAsk) {
             } }
             p.out.push(.Tools { id, reply: .Json(told) })
         }
+        .DomMutate(op) => {
+            let reply = p.apply_dom_mutate(op)
+            p.out.push(.Tools { id, reply })
+        }
+        .DomOuterHtml(node) => {
+            let n = p.node_called(node)
+            let text = if n.is_none() { "" } else { cut(htm.serialize(p.dom, n, true), MOST_FULL_VALUE) }
+            p.out.push(.Tools { id, reply: .Json("{\"html\":${in_quotes(text)}}") })
+        }
+        .DomAttrValue { node, name } => {
+            let n = p.node_called(node)
+            let val = if n.is_some() && p.dom.is_element(n) { cut(p.dom.attr_or_empty(n, name), MOST_FULL_VALUE) } else { "" }
+            p.out.push(.Tools { id, reply: .Json("{\"value\":${in_quotes(val)}}") })
+        }
+        .DomCopyPath { node, kind } => {
+            let n = p.node_called(node)
+            let text = if n.is_none() { "" } else { p.copy_node_as(n, kind) }
+            p.out.push(.Tools { id, reply: .Json("{\"text\":${in_quotes(text)}}") })
+        }
+        .DomHide { node } => {
+            let n = p.node_called(node)
+            let hidden = if n.is_some() && p.dom.is_element(n) {
+                let h = p.css.toggle_inspector_hide(mut p.dom, n)
+                p.update_styles()
+                p.screen.changed = true
+                h
+            } else { false }
+            p.out.push(.Tools { id, reply: .Json("{\"hidden\":$hidden}") })
+        }
+        .DomScrollIntoView(node) => {
+            let n = p.node_called(node)
+            if n.is_some() && p.dom.is_element(n) { web.scroll_into_view(mut p, n, "center", "nearest", .Now) }
+            p.out.push(.Tools { id, reply: .Ok })
+        }
+        .DomFocus(node) => {
+            let n = p.node_called(node)
+            if n.is_some() && p.dom.is_element(n) { web.move_focus(mut p, n) }
+            p.out.push(.Tools { id, reply: .Ok })
+        }
+        .DomForcePopover { node, on } => {
+            let n = p.node_called(node)
+            let open = if n.is_some() { web.force_popover(mut p, n, on) } else { false }
+            p.update_styles()
+            p.screen.changed = true
+            p.out.push(.Tools { id, reply: .Json("{\"open\":$open}") })
+        }
+        .DomStoreGlobal(node) => {
+            let n = p.node_called(node)
+            if n.is_none() {
+                p.out.push(.Tools { id, reply: .Err("Node is gone") })
+            } else {
+                let (name, text) = web.store_global(mut p, n)
+                p.out.push(.Tools { id, reply: .Json("{\"name\":${in_quotes(name)},\"text\":${in_quotes(text)}}") })
+            }
+        }
+        .DomBreadcrumbs(node) => {
+            let n = p.node_called(node)
+            let text = p.breadcrumbs_json(n)
+            p.out.push(.Tools { id, reply: .Json("{\"breadcrumbs\":$text}") })
+        }
+        .DomScreenshot(node) => {
+            let n = p.node_called(node)
+            if n.is_none() {
+                p.out.push(.Tools { id, reply: .Err("Node is gone") })
+            } else {
+                // Capture full node bounds (`cut = false`, including Shadow DOM & off-screen nodes) with `with_overlay = false`.
+                match try p.screenshot_node(n) {
+                    .Ok(bytes) => {
+                        if bytes.len() > MAX_SCREENSHOT_BYTES { p.out.push(.Tools { id, reply: .Err("Screenshot exceeds 16 MiB") }) }
+                        else { p.out.push(.Tools { id, reply: .Bytes(move bytes) }) }
+                    }
+                    .Err(e) => p.out.push(.Tools { id, reply: .Err(web.inspect(mut p, e.value)) })
+                }
+            }
+        }
+        .AreaScreenshot { x, y, w, h } => {
+            let shot = Shot { type: "image/png", quality: 1.0, area: [x, y, w, h], most: (16384.0, 16384.0) }
+            match try p.screenshot("", false, true, shot, true) {
+                .Ok(bytes) => {
+                    if bytes.len() > MAX_SCREENSHOT_BYTES { p.out.push(.Tools { id, reply: .Err("Screenshot exceeds 16 MiB") }) }
+                    else { p.out.push(.Tools { id, reply: .Bytes(move bytes) }) }
+                }
+                .Err(e) => p.out.push(.Tools { id, reply: .Err(web.inspect(mut p, e.value)) })
+            }
+        }
+        .OverlayHover { node, show_hud } => {
+            let n = p.node_called(node)
+            p.tools.overlay.foreign_hud = .None
+            p.tools.overlay.area_marquee = .None
+            if n.is_some() && p.dom.is_connected(n) {
+                p.update_layout()
+                p.tools.overlay.hover_node = n
+                p.tools.overlay.hover_turn = p.dom.nodes[n.i].turn
+                p.tools.overlay.show_hud = show_hud
+                p.tools.overlay.recompute_active()
+                let bounds_json = p.overlay_bounds_json(n)
+                let dirty = p.overlay_dirty_area(n)
+                p.note_overlay_dirty(dirty)
+                let hud_json = if p.hud_info(n) is .Some(h) { hud_data_json(h) } else { "null" }
+                p.out.push(.Tools { id, reply: .Json("{\"bounds\":$bounds_json,\"hud\":$hud_json}") })
+            } else {
+                p.clear_transient_overlay()
+                p.out.push(.Tools { id, reply: .Json("{\"bounds\":null,\"hud\":null}") })
+            }
+        }
+        .OverlayHud { x, y, w, h, hud } => {
+            p.tools.overlay.hover_node = dom.NONE
+            p.tools.overlay.area_marquee = .None
+            p.tools.overlay.foreign_hud = .Some((paint.Rect { x, y, w, h }, hud))
+            p.tools.overlay.recompute_active()
+            p.note_overlay_dirty(.None)
+            p.out.push(.Tools { id, reply: .Ok })
+        }
+        .OverlayArea { x, y, w, h } => {
+            p.tools.overlay.hover_node = dom.NONE
+            p.tools.overlay.foreign_hud = .None
+            p.tools.overlay.area_marquee = .Some(paint.Rect { x, y, w, h })
+            p.tools.overlay.recompute_active()
+            p.note_overlay_dirty(.None)
+            p.out.push(.Tools { id, reply: .Ok })
+        }
+        .OverlayPin { node, kind, on } => {
+            let n = p.node_called(node)
+            let code: u8 = match kind { "subgrid" => 2, "flex" => 3, _ => 1 }
+            if n.is_some() {
+                p.tools.overlay.pins.retain({ x => x.0 != n })
+                if on && p.dom.is_connected(n) {
+                    p.tools.overlay.pins.push((n, p.dom.nodes[n.i].turn, code))
+                }
+                p.tools.overlay.recompute_active()
+                p.note_overlay_dirty(.None)
+            }
+            p.out.push(.Tools { id, reply: .Ok })
+        }
+        .OverlayClear => {
+            p.clear_transient_overlay()
+            p.out.push(.Tools { id, reply: .Ok })
+        }
         .Run(source) => {
             let (made, awaits) = p.compile_typed(source)
             match made {
@@ -134,6 +344,26 @@ fn Page.tools_ask(mut p: Page, id: u32, ask: ToolsAsk) {
             p.out.push(.Tools { id, reply: .Json(text) })
         }
     }
+}
+
+priv fn Page.overlay_bounds_json(mut p: Page, n: dom.NodeId) -> str {
+    let .Some(q) = web.box_quads(mut p, n) else { return "null" }
+    let all = if !q.sides.is_empty() { q.sides } else { q.pieces }
+    let .Some((x0, y0, x1, y1)) = bounds_of_quads(all) else { return "null" }
+    "{\"x\":${tenths(x0)},\"y\":${tenths(y0)},\"w\":${tenths((x1 - x0).max(0.0))},\"h\":${tenths((y1 - y0).max(0.0))}}"
+}
+
+priv fn Page.overlay_dirty_area(mut p: Page, n: dom.NodeId) -> Option<layout.Area> {
+    let .Some(q) = web.box_quads(mut p, n) else { return .None }
+    let all = if !q.sides.is_empty() { q.sides } else { q.pieces }
+    let (x0, y0, x1, y1) = bounds_of_quads(all)?
+    let (sx, sy) = web.page_scroll(p)
+    let pad = 80.0f32
+    .Some(layout.Area { left: x0 + sx.to_f32() - pad, top: y0 + sy.to_f32() - pad, right: x1 + sx.to_f32() + pad, bottom: y1 + sy.to_f32() + pad })
+}
+
+priv fn hud_data_json(h: OverlayHudData) -> str {
+    "{\"label\":${in_quotes(h.label)},\"width\":${tenths(h.width)},\"height\":${tenths(h.height)},\"font\":${in_quotes(h.font)},\"contrast\":${in_quotes(h.contrast)},\"contrast_ok\":${h.contrast_ok},\"role\":${in_quotes(h.role)},\"acc_name\":${in_quotes(h.acc_name)}}"
 }
 
 /// A script that somebody typed as a function, and whether that gives a promise, since the script uses `await`. What one declares the next one can

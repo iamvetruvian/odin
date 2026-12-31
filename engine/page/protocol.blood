@@ -2220,6 +2220,40 @@ pub enum ToolsReply {
     Err(str)
 }
 
+/// Formats supported by the Elements Copy submenu.
+@derive(Copy, Eq, bind.Pack)
+pub enum DomCopyKind { OuterHtml, Element, Selector, JsPath, XPath, FullXPath, Styles }
+
+/// Validated DOM mutation operations for Elements Pro (bounded undo/redo).
+@derive(bind.Pack)
+pub enum DomMutateOp {
+    SetAttrs { node: str, text: str }
+    SetAttr { node: str, name: str, old_name: str, value: str }
+    RemoveAttr { node: str, name: str }
+    SetText { node: str, text: str }
+    SetHtml { node: str, html: str }
+    RenameTag { node: str, tag: str }
+    Move { node: str, parent: str, before: str }
+    Remove { node: str }
+    Duplicate { node: str }
+    PasteHtml { parent: str, before: str, html: str }
+    Undo
+    Redo
+}
+
+/// Precomputed native Blood Inspect HUD card metadata (also forwarded to top page on OOPIF hover).
+@derive(bind.Pack)
+pub struct OverlayHudData {
+    pub label: str
+    pub width: f32
+    pub height: f32
+    pub font: str
+    pub contrast: str
+    pub contrast_ok: bool
+    pub role: str
+    pub acc_name: str
+}
+
 /// What the developer tools of a window ask of a page: `engine/page/devtools/router.blood`.
 @derive(bind.Pack)
 pub enum ToolsAsk {
@@ -2238,7 +2272,7 @@ pub enum ToolsAsk {
     OpenFrame(u32)
     /// The user picks this node, or what is around it, or none, and the tree opens up as far as that: in which row it is.
     Pick { node: str, outer: bool }
-    /// The next node, or the one before, with this text or selector, counted from the one that is picked.
+    /// The next node, or the one before, with this text, selector, or XPath, counted from the one that is picked.
     Find { text: str, back: bool }
     /// What is at a point of the view: a node, or a frame with the point in its own view.
     At { x: f32, y: f32 }
@@ -2255,6 +2289,42 @@ pub enum ToolsAsk {
     Declare { node: str, key: str, from: u32, to: u32, text: str, off: bool }
     /// Liveness and protocol check.
     Ping
+    /// Validated DOM mutation or undo/redo command.
+    DomMutate(DomMutateOp)
+    /// Full outerHTML of a node (capped at `1 MiB`) for Edit as HTML / copy / cut.
+    DomOuterHtml(str)
+    /// Full untruncated value of a single attribute (capped at `1 MiB`).
+    DomAttrValue { node: str, name: str }
+    /// Generates a formatted copy string natively in Blood.
+    DomCopyPath { node: str, kind: DomCopyKind }
+    /// Toggles ephemeral `inspector-stylesheet` visibility hiding (`H`).
+    DomHide { node: str }
+    /// Scrolls the element into view.
+    DomScrollIntoView(str)
+    /// Moves focus to the element.
+    DomFocus(str)
+    /// Opens or closes a popover element and pins it against light-dismiss while forced.
+    DomForcePopover { node: str, on: bool }
+    /// Defines `globalThis.tempN` referencing the node and returns `{ name, text }`.
+    DomStoreGlobal(str)
+    /// Returns ancestor breadcrumb chain for the node.
+    DomBreadcrumbs(str)
+    /// Returns all matching node IDs in this frame (piercing shadow roots & `<template>`).
+    DomFindAll { text: str }
+    /// Captures full element bounds (`cut = false`, overlay-free) as PNG bytes.
+    DomScreenshot(str)
+    /// Captures view-coordinate area rect (overlay-free) as PNG bytes.
+    AreaScreenshot { x: f32, y: f32, w: f32, h: f32 }
+    /// Paints native 4-box overlay quads (and optionally the HUD card) for `node`.
+    OverlayHover { node: str, show_hud: bool }
+    /// Paints an unclipped HUD card on the top page for an element hovered inside an OOPIF.
+    OverlayHud { x: f32, y: f32, w: f32, h: f32, hud: OverlayHudData }
+    /// Paints the live Area Screenshot drag marquee in view CSS pixels.
+    OverlayArea { x: f32, y: f32, w: f32, h: f32 }
+    /// Toggles a persistent container pin outline (`grid`, `subgrid`, `flex`).
+    OverlayPin { node: str, kind: str, on: bool }
+    /// Clears transient hover/HUD/marquee overlays while preserving persistent pins.
+    OverlayClear
 }
 
 /// What assistive programs ask of a page: `access.blood`. `item`: `Item.id`. What people do is done as with a mouse and a keyboard.

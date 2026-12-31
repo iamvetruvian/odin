@@ -468,11 +468,78 @@ priv fn Dom.take_step(d: Dom, x: XPath, from: Vec<XNode>, s: Step) -> Vec<XNode>
     let out: Vec<XNode> = []
     for f in from {
         let found: Vec<XNode> = []
-        for y in d.along(s.axis, f) { if d.passes(x, s, y) { found.push(y) } }
+        d.collect_step(x, s, f, mut found)
         out.append_copy(d.pick(x, found, s.only))
     }
     let backwards = Axis.index(s.axis) >= Axis.index(.Parent)
     if from.len() > 1 || backwards { d.in_order(out) } else { out }
+}
+
+/// Walks an axis and appends only nodes passing `s.wants`, avoiding full-subtree buffer allocation.
+priv fn Dom.collect_step(d: Dom, x: XPath, s: Step, f: XNode, mut out: Vec<XNode>) {
+    let n = f.node
+    let own_attr = f.attr != 0
+    match s.axis {
+        .Descendant | .DescendantOrSelf => {
+            if s.axis == .DescendantOrSelf && d.passes(x, s, f) { out.push(f) }
+            if own_attr { return }
+            let at = d.following(n, n)
+            while at.is_some() {
+                if d.kind(at) != .Doctype {
+                    let y = XNode { node: at, attr: 0 }
+                    if d.passes(x, s, y) { out.push(y) }
+                }
+                at = d.following(at, n)
+            }
+        }
+        .Child => {
+            if own_attr { return }
+            let at = d.nodes[n.i].first
+            while at.is_some() {
+                if d.kind(at) != .Doctype {
+                    let y = XNode { node: at, attr: 0 }
+                    if d.passes(x, s, y) { out.push(y) }
+                }
+                at = d.nodes[at.i].next
+            }
+        }
+        .Following => {
+            let root = d.root(n)
+            let at = if own_attr { d.following(n, root) } else { d.after(n, root) }
+            while at.is_some() {
+                if d.kind(at) != .Doctype {
+                    let y = XNode { node: at, attr: 0 }
+                    if d.passes(x, s, y) { out.push(y) }
+                }
+                at = d.following(at, root)
+            }
+        }
+        .FollowingSibling => {
+            if own_attr { return }
+            let at = d.nodes[n.i].next
+            while at.is_some() {
+                if d.kind(at) != .Doctype {
+                    let y = XNode { node: at, attr: 0 }
+                    if d.passes(x, s, y) { out.push(y) }
+                }
+                at = d.nodes[at.i].next
+            }
+        }
+        .PrecedingSibling => {
+            if own_attr { return }
+            let at = d.nodes[n.i].prev
+            while at.is_some() {
+                if d.kind(at) != .Doctype {
+                    let y = XNode { node: at, attr: 0 }
+                    if d.passes(x, s, y) { out.push(y) }
+                }
+                at = d.nodes[at.i].prev
+            }
+        }
+        _ => {
+            for y in d.along(s.axis, f) { if d.passes(x, s, y) { out.push(y) } }
+        }
+    }
 }
 
 /// Those that fulfil all conditions.
@@ -492,22 +559,34 @@ priv fn Dom.pick(d: Dom, x: XPath, from: Vec<XNode>, only: Vec<u32>) -> Vec<XNod
     now
 }
 
-/// Sorts nodes as they are in the document, each once, and one tree after the other.
+/// Sorts nodes as they are in the document, each once, and one tree after the other in O(N) per root.
 priv fn Dom.in_order(d: Dom, nodes: Vec<XNode>) -> Vec<XNode> {
     if nodes.len() < 2 { return nodes.clone() }
     let wanted: Map<XNode, bool> = Map.new()
-    for n in nodes { wanted.insert(n, true) }
+    let has_attrs = false
+    for n in nodes {
+        wanted.insert(n, true)
+        if n.attr != 0 { has_attrs = true }
+    }
+    let seen_roots: Set<u32> = Set.new()
     let out: Vec<XNode> = []
     for n in nodes {
         if !wanted.contains(n) { continue }
         let root = d.root(n.node)
-        let at = root
-        while at.is_some() && wanted.len() > 0 {
-            for i in 0..d.nodes[at.i].attrs.len().to_u32() + 1 {
-                let x = XNode { node: at, attr: i }
-                if wanted.remove(x).is_some() { out.push(x) }
+        if seen_roots.insert(root.i) {
+            let at = root
+            while at.is_some() && wanted.len() > 0 {
+                let self_x = XNode { node: at, attr: 0 }
+                if wanted.remove(self_x).is_some() { out.push(self_x) }
+                if has_attrs && wanted.len() > 0 {
+                    let count = d.nodes[at.i].attrs.len().to_u32()
+                    for i in 1..count + 1 {
+                        let ax = XNode { node: at, attr: i }
+                        if wanted.remove(ax).is_some() { out.push(ax) }
+                    }
+                }
+                at = d.following(at, root)
             }
-            at = d.following(at, root)
         }
         // An attribute without an element is in no tree.
         if wanted.remove(n).is_some() { out.push(n) }

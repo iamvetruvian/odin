@@ -117,7 +117,7 @@ priv fn with_rule(p: page.Page, n: dom.NodeId, x: css.Applied) -> Ruled {
         r = s.rules[r].parent
     }
     if x.by == .Browser { return out }
-    if s.rules[x.rule].kind is .Style | .Nested { out.key = key_of("${x.sheet}.${x.rule}", rule_block(s, x.rule)) }
+    if s.rules[x.rule].kind is .Style | .Nested && p.css.cascade.sheets[x.sheet].base != "inspector-stylesheet" { out.key = key_of("${x.sheet}.${x.rule}", rule_block(s, x.rule)) }
     let before = s.bytes_of(x.rule).0.to_u32()
     for y in mut out.claims { y.from -= before; y.to -= before }
     place_sheet(p, n, x.sheet, mut out)
@@ -142,6 +142,10 @@ priv fn rule_around(words: dom.Words, s: css.Sheet, r: u32) -> str {
 priv fn place_sheet(p: page.Page, n: dom.NodeId, sheet: u32, mut out: Ruled) {
     let k: view css.Cascade = p.css.cascade
     let at = sheet
+    if k.sheets[at].base == "inspector-stylesheet" {
+        out.url = "inspector-stylesheet"
+        return
+    }
     // From the file that has it up to the one that the page asked for.
     while k.imports.find_index({ x => x.sheet == at }) is .Some(i) {
         let x: view css.Imported = k.imports[i]

@@ -839,6 +839,19 @@ pub fn Fonts.show_waiting(mut f: Fonts) {
 /// Whether what is in this face takes its room and isn't painted.
 pub fn Fonts.is_unseen(f: Fonts, face: u32) -> bool { face < f.faces.len() && f.faces[face].look.unseen }
 
+/// Returns the best human-readable family name for a shaped glyph face index.
+pub fn Fonts.family_of_face(f: Fonts, face: u32) -> str {
+    if face >= f.faces.len() { return "" }
+    let font_id = f.faces[face].look.font
+    for s in f.sources {
+        if s.state == .Here(font_id) {
+            if s.spelled != "" { return s.spelled.clone() }
+            if s.family != NO_NAME { return f.names.keys_view()[s.family].clone() }
+        }
+    }
+    ""
+}
+
 /// The same face, painted at once: a canvas has nothing else later.
 pub fn Fonts.seen(mut f: Fonts, face: u32) -> u32 { if f.is_unseen(face) { f.face_number(Look { unseen: false, ..f.faces[face].look }) } else { face } }
 

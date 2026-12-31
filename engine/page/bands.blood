@@ -125,6 +125,7 @@ fn Page.much_in(p: Page, parts: Option<Vec<paint.Area>>) -> u64 { if parts is .S
 
 /// Gets a picture ready to be painted in bands. Answers whether it will be.
 fn Page.plan_bands(mut p: Page, parts: Option<Vec<paint.Area>>, left: f32, top: f32, caret: bool, news: News) -> bool {
+    if p.tools.overlay.active { return false }
     // shortcut: pages in frames are painted by one thread, worth more once one of them fills a large window
     if p.near.hands < 2 || p.realm != 0 || p.opening.kind == .Frame || p.now > p.screen.painted + STILL_PAINTS || p.now < p.screen.alone_until || p.fonts.weight() > MANY_LETTERS { return false }
     let n = p.much_in(parts) + p.much_in(.Some(p.belt.new.clone()))

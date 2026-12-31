@@ -906,14 +906,24 @@ priv fn Shell.work(mut s: Shell, mut d: Desktop, mut b: odin.Browser) needs { De
             }
             3 => if s.tools_page != 0 && s.tools_opened_at == 0 || now >= s.tools_selftest_at + 5_000_000_000 {
                 dt_log("devtools_selftest=warm_open")
+                if b.tab(s.tab) is .Some(t) && b.page(b.tabs[t].live) is .Some(pi) {
+                    b.pages[pi].send(.Tools { id: 0, ask: .OverlayArea { x: 10.0, y: 10.0, w: 100.0, h: 60.0 } })
+                }
+                dt_log("devtools_selftest=overlay_paint")
+                s.tools_selftest_step = 4
+                s.tools_selftest_at = now + 120_000_000
+            }
+            4 => if now >= s.tools_selftest_at {
+                b.clear_tab_overlay(s.tab)
+                dt_log("devtools_selftest=overlay_clear")
                 b.open_tools(s.tab, false)
                 s.tools_page = 0
                 s.tools_visible = false
                 s.sync_tools_insets(d, mut b)
-                s.tools_selftest_step = 4
+                s.tools_selftest_step = 5
                 s.tools_selftest_at = now + 150_000_000
             }
-            4 => if now >= s.tools_selftest_at {
+            5 => if now >= s.tools_selftest_at {
                 dt_log("devtools_selftest=teardown_done")
                 d.done = true
                 return
@@ -1081,10 +1091,6 @@ priv fn pass(mut shells: Vec<Shell>, mut d: Desktop, mut b: odin.Browser, move n
         }
         .ToolsAttach { window, tab, panel } => {
             for s in mut shells { if s.id == window { s.open_or_focus_tools(mut d, mut b, tab, panel) } }
-            return
-        }
-        .ToolsMark { window, tab, data } => {
-            for s in mut shells { if s.id == window { s.send_tools_mark(mut b, tab, data) } }
             return
         }
         .Quit => { d.done = true; return }
@@ -1400,7 +1406,9 @@ priv fn Shell.follow(mut s: Shell, mut d: Desktop, mut b: odin.Browser) needs { 
         s.soil_all()
     }
     // The mouse stays over the page that it was over, whichever has the keyboard now.
+    let old_tab = s.tab
     let under = if s.over == 0 { std.mem.replace(mut s.tab, active) } else { s.over }
+    if old_tab != 0 && old_tab != active { b.clear_tab_overlay(old_tab) }
     s.tab = active
     s.over = if s.beside.any({ p => p.tab == under }) { under } else { 0 }
     let agents: Vec<str> = []
@@ -1782,9 +1790,11 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: odin.Browser, name: str
             let tab = number(p.get_view("tab")).to_u32()
             let target = if s.mode is .DevTools(bound) { bound } else if tab != 0 { tab } else { b.active_in(s.id) }
             let on = is_on(p, "on")
+            let mode = word(p, "mode")
+            let mode_s = if mode == "area" { "area" } else { "pick" }
             s.pick_active_tab = if on { target } else { 0 }
             if b.tab(target) is .Some(t) {
-                b.tell(b.tabs[t].window, "{\"name\":\"tools_glass\",\"data\":{\"on\":$on,\"tab\":$target}}")
+                b.tell(b.tabs[t].window, "{\"name\":\"tools_glass\",\"data\":{\"on\":$on,\"tab\":$target,\"mode\":\"$mode_s\"}}")
             }
         }
         "ui.tools.glass_event" => {
@@ -1792,19 +1802,15 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: odin.Browser, name: str
             let kind = word(p, "kind")
             let (gx, gy) = (number(p.get_view("x")), number(p.get_view("y")))
             let (px, py) = s.in_page(b, tab, gx, gy)
-            if kind is "click" | "cancel" { s.pick_active_tab = 0 }
+            if kind is "click" | "cancel" | "drag_end" { s.pick_active_tab = 0 }
             if b.tab(tab) is .Some(t) {
                 let host = if b.tabs[t].tools_undocked != 0 { b.tabs[t].tools_undocked } else { b.tabs[t].window }
-                b.tell_tools_window(host, "{\"name\":\"tools.glass\",\"data\":{\"kind\":${quote(kind)},\"tab\":$tab,\"x\":$px,\"y\":$py}}")
-            }
-        }
-        "ui.tools.mark" => {
-            let tab = number(p.get_view("tab")).to_u32()
-            let data = if p.get_view("data") is .Some(v) { v.encode() } else { "null" }
-            if b.tab(tab) is .Some(t) {
-                let host_win = b.tabs[t].window
-                if host_win == s.id { s.send_tools_mark(mut b, tab, data) }
-                else { b.news.push(.ToolsMark { window: host_win, tab, data }) }
+                if kind is "drag_move" | "drag_end" {
+                    let (px0, py0) = s.in_page(b, tab, number(p.get_view("x0")), number(p.get_view("y0")))
+                    b.tell_tools_window(host, "{\"name\":\"tools.glass\",\"data\":{\"kind\":${quote(kind)},\"tab\":$tab,\"x\":$px,\"y\":$py,\"x0\":$px0,\"y0\":$py0}}")
+                } else {
+                    b.tell_tools_window(host, "{\"name\":\"tools.glass\",\"data\":{\"kind\":${quote(kind)},\"tab\":$tab,\"x\":$px,\"y\":$py}}")
+                }
             }
         }
         "ui.tools.inspect" => {
@@ -4111,33 +4117,6 @@ priv fn Shell.lose_tools(mut s: Shell, mut d: Desktop, mut b: odin.Browser, why:
             s.soil_all()
         }
     }
-}
-
-priv fn map_mark_polys(v: view std.json.Value, zoom: f32, side: f32, top: f32) -> str {
-    let polys: Vec<str> = []
-    for i in 0..v.len() {
-        if v.at_view(i) is .Some(poly) && poly.is_array() {
-            let pts: Vec<str> = []
-            for j in 0..poly.len() {
-                if poly.at_view(j) is .Some(pt) && pt.len() >= 2 {
-                    pts.push("[${number(pt.at_view(0)) * zoom + side},${number(pt.at_view(1)) * zoom + top}]")
-                }
-            }
-            polys.push("[${std.text.join(pts, ",")}]")
-        }
-    }
-    "[${std.text.join(polys, ",")}]"
-}
-
-priv fn Shell.send_tools_mark(mut s: Shell, mut b: odin.Browser, tab: u32, data: str) {
-    let parsed = std.json.Value.parse(data) ?? std.json.Value.Null
-    if parsed.is_null() { return b.tell(s.id, "{\"name\":\"tools_mark\",\"data\":null}") }
-    let (zoom, side) = (s.zoom_of(b, tab), if s.beside.find_index({ p => p.tab == tab }) is .Some(i) { s.beside[i].side } else { s.side })
-    let top = s.top
-    let body = if parsed.get_view("sides") is .Some(sv) && sv.is_array() { "{\"sides\":${map_mark_polys(sv, zoom, side, top)}}" }
-        else if parsed.get_view("pieces") is .Some(pv) && pv.is_array() { "{\"pieces\":${map_mark_polys(pv, zoom, side, top)}}" }
-        else { "null" }
-    b.tell(s.id, "{\"name\":\"tools_mark\",\"data\":$body}")
 }
 
 priv fn Shell.soil(mut s: Shell, p: Part) { add_part(mut s.soiled, p, s.width, s.height) }

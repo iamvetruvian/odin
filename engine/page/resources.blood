@@ -222,6 +222,7 @@ fn Page.sheet_came(mut p: Page, n: dom.NodeId, l: Load) {
     if without_fragment(p.upgraded(address)) != without_fragment(l.asked) { return }
     let fits = p.is_sheet(l)
     // One that didn't come is an empty sheet, as in Chrome: pages look there for what they needn't wait for. A policy leaves nothing.
+    if l.problem == .Some(LEFT_OUT) { p.loader.left_out_urls.insert(n.i, l.asked.clone()) } else { let _ = p.loader.left_out_urls.remove(n.i) }
     if l.problem != .Some("") {
         let secret = if l.head is .Some(h) { h.visibility == .Opaque } else { !web.has_own_origin(p, l.url) }
         p.note_sheet(l)
@@ -382,6 +383,7 @@ priv fn Page.show_picture(mut p: Page, n: dom.NodeId, url: str, density: f32, ho
     if !has_other { p.drop_picture(n) }
     p.await_picture(n, state == .Loading && !has_other)
     p.leave_out(n, state == .LeftOut)
+    if state == .LeftOut { p.loader.left_out_urls.insert(n.i, url.clone()) } else { let _ = p.loader.left_out_urls.remove(n.i) }
     match state {
         .Loading => p.await_room(n, url)
         .There => {
@@ -487,6 +489,7 @@ fn Page.picture_came(mut p: Page, address: str, l: Load) {
         }
         p.await_picture(n, false)
         p.leave_out(n, is_left_out)
+        if is_left_out { p.loader.left_out_urls.insert(n.i, l.asked.clone()) } else { let _ = p.loader.left_out_urls.remove(n.i) }
         // An `<object>` shows what is in it instead of what a server sends along with a 404.
         let is_gone = p.is_embedded(n) && l.head is .Some(h) && h.status >= 400
         // Also a drawing, as scripts reach into those.

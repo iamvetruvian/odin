@@ -170,6 +170,13 @@ def test_microbench_evaluator() -> None:
     bad_copy = [{"name": "htm.bench_html_parse_doc", "stats": {"min_ns_per_iter": 1000.0, "allocs_per_iter": 10.0, "heap_bytes_per_iter": 1000.0, "buffer_copies_per_iter": 1.0}}]
     st3, _, _, _, _, _ = evaluate_microbench_entries(bad_copy, base)
     _assert(st3 == "FAIL", "0->1 buffer copy regression must FAIL microbench")
+    # Hard SLA gates fail even when baseline is absent.
+    sla_xp = [{"name": "page.bench_devtools_xpath_50k", "stats": {"min_ns_per_iter": 30_000_000.0, "allocs_per_iter": 1.0, "heap_bytes_per_iter": 16.0, "buffer_copies_per_iter": 0.0}}]
+    st_sla1, _, _, _, bugs_sla1, _ = evaluate_microbench_entries(sla_xp, None)
+    _assert(st_sla1 == "FAIL" and any("BENCH-SLA-" in b.id for b in bugs_sla1), "xpath 50k > 25ms must FAIL hard SLA")
+    sla_ov = [{"name": "page.bench_devtools_overlay_paint", "stats": {"min_ns_per_iter": 600_000.0, "allocs_per_iter": 1.0, "heap_bytes_per_iter": 16.0, "buffer_copies_per_iter": 0.0}}]
+    st_sla2, _, _, _, bugs_sla2, _ = evaluate_microbench_entries(sla_ov, None)
+    _assert(st_sla2 == "FAIL" and any("BENCH-SLA-" in b.id for b in bugs_sla2), "overlay paint > 0.5ms must FAIL hard SLA")
 
 
 def test_crawl_parity_and_agent_gates() -> None:
@@ -273,12 +280,24 @@ def test_memory_cap_and_chunking() -> None:
 
 
 def test_devtools_static_and_kept_fault_injection() -> None:
-    def make_tree(root: pathlib.Path, core_js: str, elements_js: str, kept_has_dt: bool = True) -> None:
-        for rel in (
+    def make_tree(
+        root: pathlib.Path,
+        core_js: str,
+        elements_js: str,
+        kept_has_dt: bool = True,
+        styles_js: str = "const ok = 1;",
+        include_overlay: bool = True,
+        iface_txt: str = "// clean\n",
+        shell_txt: str = "// clean\n",
+    ) -> None:
+        rels = [
             "devtools/registry.blood", "devtools/router.blood", "devtools/ui/parts.blood",
             "devtools/ui/settings.blood", "devtools/ui/console.blood", "devtools/ui/network.blood",
             "engine/page/devtools/router.blood", "engine/page/devtools/dom.blood", "engine/page/devtools/styles.blood",
-        ):
+        ]
+        if include_overlay:
+            rels.append("engine/page/devtools/overlay.blood")
+        for rel in rels:
             p = root / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text('const X: str = r##""##\n', encoding="utf-8")
@@ -287,6 +306,10 @@ def test_devtools_static_and_kept_fault_injection() -> None:
         (root / "devtools/prefs.blood").write_text("const DEVTOOLS_FORMAT: u8 = 1\n", encoding="utf-8")
         (root / "devtools/ui/core.blood").write_text(f"<script>{core_js}</script>\n", encoding="utf-8")
         (root / "devtools/ui/elements.blood").write_text(f'const PART_ELEMENTS: str = r##"{elements_js}"##\n', encoding="utf-8")
+        (root / "devtools/ui/styles.blood").write_text(f'const PART_STYLES: str = r##"{styles_js}"##\n', encoding="utf-8")
+        (root / "ui").mkdir(parents=True, exist_ok=True)
+        (root / "ui/interface.blood").write_text(iface_txt, encoding="utf-8")
+        (root / "ui/shell.blood").write_text(shell_txt, encoding="utf-8")
         (root / "profile").mkdir(parents=True, exist_ok=True)
         dt_line = "assert DEVTOOLS_FORMAT == 1\n" if kept_has_dt else ""
         (root / "profile/kept_tests.blood").write_text(
@@ -305,9 +328,33 @@ def test_devtools_static_and_kept_fault_injection() -> None:
 
     with tempfile.TemporaryDirectory() as td:
         root = pathlib.Path(td)
+        make_tree(root, "const ok = 1;", "x" * 29_000)
+        ok, details, bugs, _m = evaluate_devtools_static(root)
+        _assert(not ok and any(b.id == "DT-ELEMENTS-BUDGET" for b in bugs), f"29 KB elements.blood must fail: {details}")
+
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
         make_tree(root, "const ok = 1;", "el.innerHTML = 'bad';")
         ok, details, _bugs, _m = evaluate_devtools_static(root)
         _assert(not ok and any("innerHTML" in d for d in details), f"innerHTML sink must fail: {details}")
+
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        make_tree(root, "const ok = 1;", "const ok = 1;", styles_js="x.innerHTML = 'bad';")
+        ok, details, _bugs, _m = evaluate_devtools_static(root)
+        _assert(not ok and any("innerHTML" in d for d in details), f"innerHTML sink in styles.blood must fail: {details}")
+
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        make_tree(root, "const ok = 1;", "const ok = 1;", include_overlay=False)
+        ok, details, bugs, _m = evaluate_devtools_static(root)
+        _assert(not ok and any(b.id == "DT-MISSING-FILE" for b in bugs), f"missing overlay.blood must fail: {details}")
+
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        make_tree(root, "const ok = 1;", "const ok = 1;", iface_txt="odin.on('tools_mark', ()=>{})\n", shell_txt=".ToolsMark => {}\n")
+        ok, details, bugs, _m = evaluate_devtools_static(root)
+        _assert(not ok and sum(1 for b in bugs if b.id == "DT-LEGACY-MARKS") >= 2, f"legacy marks must fail: {details}")
 
     with tempfile.TemporaryDirectory() as td:
         root = pathlib.Path(td)
@@ -341,3 +388,7 @@ def run_all_self_tests() -> int:
             print(f"FAIL self-test:{name}: {exc}")
     print(f"\nHarness self-tests: {len(tests) - failed} passed, {failed} failed")
     return 0 if failed == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_all_self_tests())

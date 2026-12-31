@@ -659,7 +659,10 @@ fn Page.child_ended(mut p: Page, id: u32, why: str) {
     if n.is_some() {
         // Its last picture stays. For the page a frame that failed has loaded too.
         p.child_below(id, .Nothing)
-        if why == LEFT_OUT { p.leave_out(n, true) }
+        if why == LEFT_OUT {
+            p.leave_out(n, true)
+            p.loader.left_out_urls.insert(n.i, p.dom.attr_or_empty(n, "src"))
+        }
         if !p.children.all[i].loaded { p.child_loaded(id) }
         return
     }

@@ -1,385 +1,390 @@
-/// Migrated lazy Elements + Styles module loaded via `tools.core.part("elements")`.
-/// Scoped per `tab_id` via `ctx.session(tabId).data.elements`, strictly `textContent`-only.
+/// Lazy Elements Pro module loaded via `tools.core.part("elements")` (hard cap: `<= 28 KB` JS).
+/// Auto-loads `styles` sub-pane, renders virtualized DOM + virtual roots + 13 adorners,
+/// supports inline edit/HTML/drag-reorder/undo-redo, cross-OOPIF XPath search, breadcrumbs, and native overlays.
 namespace odin.devtools
 
 const PART_ELEMENTS: str = r##"
-const { make, rpc, mark, session, registerCancelEdit } = ctx
-const ROW = 22, AHEAD = 100, VOID = new Set('area base br col embed hr img input link meta source track wbr'.split(' '))
-
-const css = document.createElement('style')
-css.textContent = `
-.el-tree > .long > * { right: auto; min-width: 100%; padding-right: 12px; font-family: var(--code); white-space: pre; }
-.el-tree .on { background: var(--pick); }
-.el-tree .hides { opacity: .55; }
-.el-tree .tag { color: var(--tag); }
-.el-tree .key { color: var(--key); }
-.el-tree .value { color: var(--text); }
-.el-tree .sign, .el-tree .soft { color: var(--soft); }
-.el-tree .fold { position: relative; display: inline-block; width: 12px; height: 22px; margin-left: -12px; vertical-align: top; }
-.el-tree .fold::before { content: ''; position: absolute; left: 1px; top: 7px; border: 4px solid transparent; border-left: 5px solid var(--soft); border-right: 0; }
-.el-tree .open > .fold::before { transform: rotate(90deg); }
-.el-looks { padding: 0; font-family: var(--code); user-select: text; }
-.el-rule { padding: 6px 10px; border-bottom: 1px solid var(--line); }
-.el-rule .from { float: right; max-width: 55%; margin-left: 8px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--soft); }
-.el-claim { position: relative; padding-left: 26px; text-indent: -12px; }
-.el-claim input[type=checkbox] { position: absolute; left: 0; top: 3px; width: 11px; height: 11px; margin: 0; accent-color: var(--soft); }
-.el-claim .key { color: var(--key); }
-.el-claim.lost > span, .el-claim.off > span { text-decoration: line-through; opacity: .65; }
-.el-claim .wrong { color: var(--tag); }
-.el-rule .add { margin-left: 6px; color: var(--soft); }
-.el-writes { height: 17px; min-width: 40px; padding: 0 3px; border: 1px solid var(--ink); border-radius: 3px; background: var(--raised); font: 12px/15px var(--code); }
-.el-writes.wrong { border-color: var(--red); color: var(--tag); }
-.el-box { display: grid; place-items: center; width: fit-content; margin: 10px auto; color: #1d1d1d; text-align: center; }
-.el-box div { position: relative; padding: 18px 30px; border: 1px dashed rgba(0,0,0,.35); }
-.el-box .margin { background: #f0c79a; } .el-box .border { background: #f1dd9b; }
-.el-box .padding { background: #bcd9ae; } .el-box .content { min-width: 80px; padding: 4px 8px; background: #a9c9ea; }
-.el-box b, .el-box i { position: absolute; font: 10px/13px var(--code); }
-.el-box b { left: 4px; top: 2px; opacity: .7; }
-.el-box i:nth-of-type(1) { top: 2px; left: 0; right: 0; } .el-box i:nth-of-type(3) { bottom: 2px; left: 0; right: 0; }
-.el-box i:nth-of-type(2), .el-box i:nth-of-type(4) { top: calc(50% - 6px); width: 28px; }
-.el-box i:nth-of-type(2) { right: 1px; } .el-box i:nth-of-type(4) { left: 1px; }
-.el-computed { padding: 2px 10px; } .el-computed .key { color: var(--key); }
-`
+const {make,rpc,overlay,session,registerCancelEdit,announce}=ctx,ROW=22,AHEAD=100,VOID=new Set('area base br col embed hr img input link meta source track wbr'.split(' '))
+const css=document.createElement('style')
+css.textContent=`.el-tree>.long>*{right:auto;min-width:100%;padding-right:12px;font-family:var(--code);white-space:pre}.el-tree .on{background:var(--pick)}.el-tree .hides{opacity:.55}.el-tree .drop-before{box-shadow:inset 0 2px 0 var(--number)}.el-tree .drop-after{box-shadow:inset 0 -2px 0 var(--number)}.el-tree .drop-in{outline:1px dashed var(--number);outline-offset:-1px}.el-tree .tag{color:var(--tag)}.el-tree .key{color:var(--key)}.el-tree .value{color:var(--text)}.el-tree .sign,.el-tree .soft{color:var(--soft)}.el-tree .fold{position:relative;display:inline-block;width:12px;height:22px;margin-left:-12px;vertical-align:top}.el-tree .fold::before{content:'';position:absolute;left:1px;top:7px;border:4px solid transparent;border-left:5px solid var(--soft);border-right:0}.el-tree .open>.fold::before{transform:rotate(90deg)}.el-chip{display:inline-block;margin-left:5px;padding:0 5px;border:1px solid var(--line);border-radius:3px;font:600 10px/15px var(--face);color:var(--soft);background:var(--field);vertical-align:1px}.el-chip.act{color:var(--ink);border-color:var(--number)}.el-chip.on{background:var(--pick);color:var(--number);border-color:var(--number)}.el-chip.ad{color:var(--red);border-color:var(--red)}.el-more{margin-left:2px;padding:0 3px;border-radius:3px;background:var(--field);color:var(--soft);font-size:10px}.el-crumbs{flex:none;display:flex;align-items:center;gap:2px;height:24px;padding:0 6px;overflow-x:auto;white-space:nowrap;border-top:1px solid var(--line);background:var(--bar);font:11px/18px var(--code)}.el-crumbs button{padding:1px 5px;border-radius:3px;color:var(--soft)}.el-crumbs button:hover,.el-crumbs button[aria-current="true"]{background:var(--pick);color:var(--ink)}.el-writes{height:17px;min-width:40px;padding:0 3px;border:1px solid var(--ink);border-radius:3px;background:var(--raised);font:12px/15px var(--code)}.el-html{display:block;width:96%;min-height:84px;padding:4px 6px;border:1px solid var(--number);border-radius:3px;background:var(--raised);font:12px/16px var(--code);user-select:text}.el-ad-tip{position:fixed;z-index:45;max-width:340px;padding:6px 8px;border:1px solid var(--line);border-radius:5px;background:var(--raised);box-shadow:0 4px 12px var(--shade);font:11px/15px var(--code)}`
 document.head.append(css)
-
-const stateOf = tabId => {
-  const s = session(tabId)
-  if (!s.data.elements) s.data.elements = { docs: new Map(), picked: null, frame: '', looks: null, looksText: '', looksPart: 'rules', allLooks: false, reads: false, readsAgain: false, wants: 0 }
-  return s.data.elements
-}
-const parseJson = txt => { try { return typeof txt === 'string' ? JSON.parse(txt) : txt } catch { return {} } }
-const askDom = (tab, method, frame, params = {}) => rpc(`tools.dom.${method}`, { tab, frame, ...params }).then(parseJson)
-const askStyles = (tab, method, frame, params = {}) => rpc(`tools.styles.${method}`, { tab, frame, ...params }).then(parseJson)
-const innerOf = (frame, child) => frame ? `${frame}.${child}` : `${child}`
-const COLOR = /#(?:[0-9a-f]{8}|[0-9a-f]{6}|[0-9a-f]{3,4})\b|\b(?:rgb|hsl|hwb|lab|lch|oklab|oklch|color)a?\([^()]*\)/gi
-
-let hostEl = null, treeEl = null, treeInner = null, looksEl = null, seekEl = null, soughtEl = null, filterEl = null, allBtn = null
-let spans = [], writes = null, written = [], curTab = 0, pickMode = false
-
-const spanAt = i => spans.find(x => i >= x.at && i < x.at + x.count)
-const rowAt = i => { const x = spanAt(i); return x?.doc.rows.get(i - x.at + x.from) }
-const frameAfter = i => spans.find(x => x.at === i + 1 && !x.from)
-const placeOf = (frame, row) => { const x = spans.find(x => x.frame === frame && row >= x.from && row < x.from + x.count); return x ? x.at + row - x.from : -1 }
-const indent = i => 16 + ((spanAt(i)?.depth ?? 0) + (rowAt(i)?.depth ?? 0)) * 12
-
-function spansOf(st, frame = '', depth = 0, out = [], at = 0) {
-  const doc = st.docs.get(frame)
-  if (!doc) return out.push({ frame, from: 0, count: 0, at, depth }), [out, at]
-  let from = 0
-  for (const [row, child, deep] of doc.frames || []) {
-    out.push({ frame, doc, from, count: row + 1 - from, at, depth })
-    at = spansOf(st, innerOf(frame, child), depth + deep + 1, out, at + row + 1 - from)[1]
-    from = row + 1
+const pj=t=>{try{return typeof t==='string'?JSON.parse(t):t}catch{return {}}}
+const ask=(m,f,p={},t=ctx.activeTab)=>rpc(`tools.dom.${m}`,{tab:t,frame:f,...p}).then(pj)
+const ov=(m,p={})=>overlay(m,p).then(pj,()=>({}))
+const io=(f,c)=>f?`${f}.${c}`:`${c}`
+const stOf=id=>{const s=session(id);return s.data.elements||(s.data.elements={docs:new Map(),picked:null,crumbs:[],pins:new Set(),matches:[],matchAt:-1,lastQuery:'',reads:false,readsAgain:false,wants:0,clipHtml:''})}
+let hostEl=null,treeEl=null,treeInner=null,stylesHost=null,stylesMod=null,seekEl=null,soughtEl=null,crumbsEl=null
+let spans=[],writes=null,drag=null,adTip=null
+const spanAt=i=>spans.find(x=>i>=x.at&&i<x.at+x.count)
+const rowAt=i=>{const x=spanAt(i);return x?.doc.rows.get(i-x.at+x.from)}
+const frameAfter=i=>spans.find(x=>x.at===i+1&&!x.from)
+const placeOf=(f,r)=>{const x=spans.find(x=>x.frame===f&&r>=x.from&&r<x.from+x.count);return x?x.at+r-x.from:-1}
+const indent=i=>16+((spanAt(i)?.depth??0)+(rowAt(i)?.depth??0))*12
+function spansOf(st,frame='',depth=0,out=[],at=0){
+  const doc=st.docs.get(frame)
+  if(!doc)return out.push({frame,from:0,count:0,at,depth}),[out,at]
+  let from=0
+  for(const [row,child,deep] of doc.frames||[]){
+    out.push({frame,doc,from,count:row+1-from,at,depth})
+    at=spansOf(st,io(frame,child),depth+deep+1,out,at+row+1-from)[1]
+    from=row+1
   }
-  out.push({ frame, doc, from, count: doc.count - from, at, depth })
-  return [out, at + doc.count - from]
+  out.push({frame,doc,from,count:doc.count-from,at,depth})
+  return [out,at+doc.count-from]
 }
-const pickedAt = st => st.picked ? placeOf(st.picked.frame, st.docs.get(st.picked.frame)?.picked ?? -1) : -1
-
-function takeRows(st, frame, r) {
-  if (!Array.isArray(r?.rows)) { st.docs.set(frame, { count: 0, frames: [], rows: new Map(), version: '', picked: -1 }); return }
-  const old = st.docs.get(frame), rows = old?.version === r.version && old.rows.size < 5000 ? old.rows : new Map()
-  r.rows.forEach((x, i) => rows.set(r.from + i, x))
-  st.docs.set(frame, { count: r.count, frames: r.frames || [], rows, version: r.version, picked: r.picked, url: r.url })
+const pickedAt=st=>st.picked?placeOf(st.picked.frame,st.docs.get(st.picked.frame)?.picked??-1):-1
+const clearTip=()=>{adTip?.remove();adTip=null}
+const hasCap=n=>(ctx.manifest.domains||[]).some(d=>d[0]===n)
+const isStruct=k=>/end|frame|part|top-layer|adopted/.test(k)
+const msgAnn=m=>announce(m)
+function takeRows(st,frame,r){
+  if(!Array.isArray(r?.rows)){st.docs.set(frame,{count:0,frames:[],rows:new Map(),version:'',picked:-1});return}
+  const old=st.docs.get(frame),rows=old?.version===r.version&&old.rows.size<5000?old.rows:new Map()
+  r.rows.forEach((x,i)=>rows.set(r.from+i,x))
+  st.docs.set(frame,{count:r.count,frames:r.frames||[],rows,version:r.version,picked:r.picked,url:r.url})
 }
-
-async function readTree(tabId) {
-  if (!treeEl || tabId !== ctx.activeTab || ctx.isWorker) return
-  const st = stateOf(tabId)
-  if (st.reads) { st.readsAgain = true; return }
-  st.reads = true
-  const from = performance.now(), low = Math.floor(treeEl.scrollTop / ROW) - AHEAD, high = low + Math.ceil(treeEl.clientHeight / ROW) + 2 * AHEAD
-  const wanted = new Map()
-  for (const x of spansOf(st)[0]) {
-    const a = Math.max(low, x.at) - x.at + x.from, b = Math.min(high, x.at + x.count) - x.at + x.from
-    if (!x.doc) wanted.set(x.frame, [0, 2 * AHEAD])
-    else if (a < b) wanted.set(x.frame, [Math.min(a, wanted.get(x.frame)?.[0] ?? a), Math.max(b, wanted.get(x.frame)?.[1] ?? b)])
-    else if (!wanted.has(x.frame) && x.at <= high && x.at + x.count >= low) wanted.set(x.frame, [a, a + 1])
+async function readTree(tabId=ctx.activeTab){
+  if(!treeEl||tabId!==ctx.activeTab||ctx.isWorker)return
+  const st=stOf(tabId)
+  if(st.reads){st.readsAgain=true;return}
+  st.reads=true
+  const t0=performance.now(),low=Math.floor(treeEl.scrollTop/ROW)-AHEAD,high=low+Math.ceil(treeEl.clientHeight/ROW)+2*AHEAD,want=new Map()
+  for(const x of spansOf(st)[0]){
+    const a=Math.max(low,x.at)-x.at+x.from,b=Math.min(high,x.at+x.count)-x.at+x.from
+    if(!x.doc)want.set(x.frame,[0,2*AHEAD])
+    else if(a<b)want.set(x.frame,[Math.min(a,want.get(x.frame)?.[0]??a),Math.max(b,want.get(x.frame)?.[1]??b)])
+    else if(!want.has(x.frame)&&x.at<=high&&x.at+x.count>=low)want.set(x.frame,[a,a+1])
   }
-  const got = await Promise.all([...wanted].map(([f, [a, b]]) => askDom(tabId, 'rows', f, { from: a, many: b - a }).then(r => [f, r], () => [f, null])))
-  for (const [f, r] of got) takeRows(st, f, r)
-  const valid = new Set(spansOf(st)[0].map(x => x.frame))
-  for (const f of st.docs.keys()) if (!valid.has(f)) st.docs.delete(f)
-  if (tabId === ctx.activeTab) { drawTree(); readLooks(tabId) }
-  const body = st.picked || st.wants ? null : [...(st.docs.get('')?.rows.values() || [])].find(x => x.name === 'body')
-  if (body) pickNode('', body.node, false)
-  setTimeout(() => { st.reads = false; if (st.readsAgain) { st.readsAgain = false; readTree(tabId) } }, Math.max(60, (performance.now() - from) * 4))
-  if (spansOf(st)[0].some(x => !x.doc)) readTree(tabId)
+  const got=await Promise.all([...want].map(([f,[a,b]])=>ask('rows',f,{from:a,many:b-a},tabId).then(r=>[f,r],()=>[f,null])))
+  for(const [f,r] of got)takeRows(st,f,r)
+  const valid=new Set(spansOf(st)[0].map(x=>x.frame))
+  for(const f of st.docs.keys())if(!valid.has(f))st.docs.delete(f)
+  if(tabId===ctx.activeTab){drawTree();drawCrumbs();stylesMod?.update?.(tabId,st.picked)}
+  const body=st.picked||st.wants?null:[...(st.docs.get('')?.rows.values()||[])].find(x=>x.name==='body')
+  if(body)pickNode('',body.node,false)
+  setTimeout(()=>{st.reads=false;if(st.readsAgain){st.readsAgain=false;readTree(tabId)}},Math.max(60,(performance.now()-t0)*4))
+  if(spansOf(st)[0].some(x=>!x.doc))readTree(tabId)
 }
-
-function drawTree() {
-  if (!treeEl || !treeInner || writes || ctx.isWorker) return
-  const st = stateOf(ctx.activeTab), [all, count] = spansOf(st)
-  spans = all
-  treeInner.style.height = `${count * ROW}px`
-  const from = Math.max(0, Math.floor(treeEl.scrollTop / ROW) - 4)
-  const to = Math.min(count, Math.ceil((treeEl.scrollTop + treeEl.clientHeight) / ROW) + 4)
-  const rows = [], sel = pickedAt(st)
-  for (let i = from; i < to; i++) {
-    const x = spanAt(i), r = rowAt(i), e = make('div', { className: 'row-of', style: `top:${i * ROW}px;padding-left:${indent(i)}px` })
-    e.dataset.at = i
-    if (!r) { rows.push(e); continue }
-    const bit = (t, c = '') => e.append(make('span', { className: c, textContent: t }))
-    if (r.opens) e.append(make('span', { className: 'fold' }))
-    if (r.open) e.classList.add('open')
-    if (r.hides) e.classList.add('hides')
-    if (r.kind === 'element') {
-      bit('<', 'sign'); bit(r.name, 'tag')
-      const attrs = make('span', { className: 'attrs' })
-      for (const [k, v] of r.attrs || []) {
-        attrs.append(make('span', { className: 'key', textContent: ` ${k}` }))
-        if (v) attrs.append(make('span', { className: 'sign', textContent: '="' }), make('span', { className: 'value', textContent: v }), make('span', { className: 'sign', textContent: '"' }))
+const reloadNow=async()=>{stOf(ctx.activeTab).reads=false;await readTree()}
+function makeAdorner(st,sp,r,a){
+  const k=a.kind,pk=`${sp.frame}:${r.node}:${k}`,isPin=k==='grid'||k==='subgrid'||k==='flex'
+  const b=make('button',{type:'button',className:`el-chip${isPin||/^(slot|reveal|top-layer|popover|ad)$/.test(k)?' act':''}${isPin&&st.pins.has(pk)||k==='popover'&&a.open?' on':''}${k==='ad'?' ad':''}`,textContent:k})
+  if(isPin)b.setAttribute('aria-pressed',st.pins.has(pk))
+  b.onclick=async e=>{
+    e.stopPropagation();clearTip()
+    if(isPin){const on=!st.pins.has(pk);on?st.pins.add(pk):st.pins.delete(pk);await ov('pin',{frame:sp.frame,node:r.node,kind:k,on});drawTree()}
+    else if((k==='slot'||k==='reveal')&&a.ref)pickNode(sp.frame,a.ref,true)
+    else if(k==='top-layer'){await ask('open',sp.frame,{node:'top-layer',on:true,deep:false});readTree()}
+    else if(k==='popover'){await ask('force_popover',sp.frame,{node:r.node,on:!a.open});readTree()}
+    else if(k==='ad'){
+      const i=await ask('ad_provenance',sp.frame,{url:a.url||''}).catch(()=>({}))
+      const m=i.matched?`Blocked by ${i.rule||'filter'}: ${a.url||''}`:`Ad filter provenance: ${a.url||'unknown'}`
+      msgAnn(m);const rc=b.getBoundingClientRect()
+      adTip=make('div',{className:'el-ad-tip',textContent:m,style:`left:${Math.min(rc.left,innerWidth-260)}px;top:${Math.min(rc.bottom+4,innerHeight-60)}px`})
+      document.body.append(adTip);setTimeout(()=>document.addEventListener('pointerdown',clearTip,{once:true}),0)
+    }
+  }
+  return b
+}
+function drawTree(){
+  if(!treeEl||!treeInner||writes||ctx.isWorker)return
+  const st=stOf(ctx.activeTab),[all,count]=spansOf(st);spans=all
+  treeInner.style.height=`${count*ROW}px`
+  const from=Math.max(0,Math.floor(treeEl.scrollTop/ROW)-4),to=Math.min(count,Math.ceil((treeEl.scrollTop+treeEl.clientHeight)/ROW)+4),rows=[],sel=pickedAt(st)
+  for(let i=from;i<to;i++){
+    const x=spanAt(i),r=rowAt(i),e=make('div',{className:'row-of',style:`top:${i*ROW}px;padding-left:${indent(i)}px`});e.dataset.at=i
+    if(!r){rows.push(e);continue}
+    const bit=(t,c='')=>e.append(make('span',{className:c,textContent:t}))
+    if(r.opens)e.append(make('span',{className:'fold'}))
+    if(r.open)e.classList.add('open')
+    if(r.hides)e.classList.add('hides')
+    if(r.kind==='element'){
+      bit('<','sign');bit(r.name,'tag')
+      const attrs=make('span',{className:'attrs'})
+      for(const [k,v,tr] of r.attrs||[]){
+        const p=make('span',{className:'attr-p'});p.dataset.k=k;p.append(make('span',{className:'key',textContent:` ${k}`}))
+        if(v||tr){
+          p.append(make('span',{className:'sign',textContent:'="'}),make('span',{className:'value',textContent:v}))
+          if(tr)p.append(make('button',{type:'button',className:'el-more',textContent:'…',ariaLabel:`Expand ${k}`,onclick:async ev=>{
+            ev.stopPropagation();const f=await ask('attr_value',x.frame,{node:r.node,name:k}).catch(()=>({}));ev.target.previousSibling.textContent=f.value??v;ev.target.remove()
+          }}))
+          p.append(make('span',{className:'sign',textContent:'"'}))
+        }
+        attrs.append(p)
       }
-      e.append(attrs); bit('>', 'sign')
-      if (r.text !== undefined) bit(r.text, 'text')
-      else if (r.opens && !r.open) bit('…', 'soft')
-      if (!r.open && !(VOID.has(r.name) && !r.opens)) { bit('</', 'sign'); bit(r.name, 'tag'); bit('>', 'sign') }
-    } else if (r.kind === 'end') { bit('</', 'sign'); bit(r.name, 'tag'); bit('>', 'sign') }
-    else if (r.kind === 'text') bit(`"${r.text}"`, 'text')
-    else if (r.kind === 'comment') bit(`<!--${r.text}-->`, 'soft text')
-    else bit(r.kind === 'doctype' ? `<!DOCTYPE ${r.name}>` : r.kind === 'frame' ? `#document ${frameAfter(i)?.doc?.url || ''}` : r.name, 'soft')
-    if (!/end|part|frame/.test(r.kind)) {
-      const on = i === sel
-      e.classList.toggle('on', on); e.setAttribute('role', 'treeitem')
-      e.setAttribute('aria-level', x.depth + r.depth + 1); e.setAttribute('aria-selected', on)
-      if (r.opens) e.setAttribute('aria-expanded', !!r.open)
+      e.append(attrs);bit('>','sign')
+      if(r.text!==undefined)bit(r.text,'text');else if(r.opens&&!r.open)bit('…','soft')
+      if(!r.open&&!(VOID.has(r.name)&&!r.opens)){bit('</','sign');bit(r.name,'tag');bit('>','sign')}
+      for(const a of r.adorners||[])e.append(makeAdorner(st,x,r,a))
+    }else if(r.kind==='end'){bit('</','sign');bit(r.name,'tag');bit('>','sign')}
+    else if(r.kind==='text')bit(`"${r.text}"`,'text')
+    else if(r.kind==='comment')bit(`<!--${r.text}-->`,'soft text')
+    else if(r.kind==='top-layer-item'){
+      bit(r.name,'soft')
+      if(r.reveal)e.append(make('button',{type:'button',className:'el-chip act',textContent:'reveal',onclick:ev=>{ev.stopPropagation();pickNode(x.frame,r.reveal,true)}}))
+    }else if(r.kind==='adopted-sheet'){bit(`${r.name} `,'soft');if(r.text)bit(r.text,'text')}
+    else bit(r.kind==='doctype'?`<!DOCTYPE ${r.name}>`:r.kind==='frame'?`#document ${frameAfter(i)?.doc?.url||''}`:r.name,'soft')
+    if(!/end|frame/.test(r.kind)){
+      const on=i===sel;e.classList.toggle('on',on);e.setAttribute('role','treeitem')
+      e.setAttribute('aria-level',x.depth+r.depth+1);e.setAttribute('aria-selected',on)
+      if(r.opens)e.setAttribute('aria-expanded',!!r.open)
     }
     rows.push(e)
   }
   treeInner.replaceChildren(...rows)
 }
-
-async function pickNode(frame, node, reveal, more = {}) {
-  const tabId = ctx.activeTab, st = stateOf(tabId)
-  st.wants++
-  const r = await askDom(tabId, 'pick', frame, { node, ...more }).catch(() => ({}))
-  st.wants--
-  if (!r.node || tabId !== ctx.activeTab) return
-  for (let inner = frame; inner; inner = inner.slice(0, Math.max(0, inner.lastIndexOf('.')))) {
-    const up = inner.slice(0, Math.max(0, inner.lastIndexOf('.')))
-    await askDom(tabId, 'open_frame', up, { child: +inner.split('.').at(-1) }).catch(() => {})
-  }
-  st.picked = { frame, node: r.node }
-  if (st.docs.get(frame)) st.docs.get(frame).picked = r.row
-  if (reveal && treeEl) {
-    st.reads = false
-    await readTree(tabId)
-    const at = pickedAt(st)
-    if (at >= 0) {
-      const top = at * ROW, low = top + ROW - treeEl.clientHeight
-      if (top < treeEl.scrollTop || low > treeEl.scrollTop) treeEl.scrollTop = Math.max(0, (top + low) / 2)
-    }
-  }
-  drawTree(); readLooks(tabId)
-}
-
-function writeOver(old, label, text, [from, to], onInput, onDone) {
-  const e = make(text.includes('\n') ? 'textarea' : 'input', { className: 'el-writes', value: text, ariaLabel: label, spellcheck: false, autocomplete: 'off' })
-  const end = (val, step) => { if (writes === e) { writes = null; registerCancelEdit(null); onDone(val, step) } }
-  e.oninput = () => { if (!text.includes('\n')) e.style.width = `calc(${e.value.length + 1}ch + 8px)`; onInput?.(e) }
-  e.onblur = () => end(e.value, 0)
-  e.onkeydown = ev => {
-    ev.stopPropagation()
-    if (ev.key === 'Enter' && (!text.includes('\n') || ev.ctrlKey || ev.metaKey) || ev.key === 'Tab') { end(e.value, ev.shiftKey ? -1 : 1); ev.preventDefault() }
-    else if (ev.key === 'Escape') { end(null, 0); ev.preventDefault() }
-    else if (onInput && /^Arrow(Up|Down)$/.test(ev.key)) {
-      for (const m of e.value.matchAll(/(?<![\w#.])-?(?:\d*\.)?\d+/g)) {
-        if (m.index > e.selectionStart || m.index + m[0].length < e.selectionStart) continue
-        e.setRangeText(`${+(+m[0] + (ev.shiftKey ? 10 : ev.altKey ? 0.1 : 1) * (ev.key === 'ArrowUp' ? 1 : -1)).toFixed(4)}`, m.index, m.index + m[0].length, 'select')
-        e.oninput(); break
-      }
-      ev.preventDefault()
-    }
-  }
-  writes = e
-  registerCancelEdit(() => { if (writes === e) { end(null, 0); return true } return false })
-  old.replaceWith(e)
-  if (!text.includes('\n')) e.style.width = `calc(${text.length + 1}ch + 8px)`
-  e.focus(); e.setSelectionRange(from, to)
-}
-
-function valueView(value) {
-  const e = make('span', {}), pts = value.split(COLOR), cols = value.match(COLOR) || []
-  pts.forEach((t, i) => {
-    e.append(t)
-    if (cols[i]) e.append(make('i', { className: 'swatch', style: `background-color:${cols[i]}` }), cols[i])
+function drawCrumbs(){
+  if(!crumbsEl)return
+  const st=stOf(ctx.activeTab),f=st.picked?.frame||''
+  crumbsEl.replaceChildren()
+  ;(st.crumbs||[]).forEach((c,i)=>{
+    if(i)crumbsEl.append(make('span',{className:'soft',textContent:'›'}))
+    const b=make('button',{type:'button',textContent:c.label,'aria-current':i===st.crumbs.length-1?'true':undefined})
+    b.onclick=()=>pickNode(f,c.node,true);b.onmouseenter=()=>hoverOverlay(f,c.node);b.onmouseleave=()=>ov('clear');crumbsEl.append(b)
   })
-  return e
 }
-const textOf = c => c.name ? `${c.name}: ${c.value}${c.important ? ' !important' : ''}` : ''
-
-async function readLooks(tabId) {
-  const st = stateOf(tabId), picked = st.picked
-  if (!picked?.node || !looksEl || ctx.isWorker) return
-  const txt = await rpc('tools.styles.get', { tab: tabId, frame: picked.frame, node: picked.node }).catch(() => '{}')
-  if (tabId !== ctx.activeTab || st.picked !== picked || txt === st.looksText) return
-  st.looksText = txt; st.looks = parseJson(txt); drawLooks()
-}
-
-function drawLooks() {
-  if (!looksEl || writes) return
-  const st = stateOf(ctx.activeTab), d = st.looks, words = (filterEl?.value || '').trim().toLowerCase()
-  written = []
-  if (allBtn) allBtn.hidden = st.looksPart !== 'computed'
-  if (!d?.own || !st.picked) { looksEl.replaceChildren(); return }
-  const out = []
-  if (st.looksPart === 'computed') {
-    if (!words && d.box) {
-      const b = d.box, side = (n, s, inner) => make('div', { className: n }, make('b', { textContent: n }), ...s.map(x => make('i', { textContent: x || '–' })), inner)
-      out.push(make('div', { className: 'el-box' }, side('margin', b.margin, side('border', b.border, side('padding', b.padding, make('div', { className: 'content', textContent: `${b.width} × ${b.height}` }))))))
-    } else if (!words) out.push(make('div', { className: 'el-computed soft', textContent: `No box: ${d.why}` }))
-    for (const [k, v, u] of d.computed || []) if (words ? `${k}: ${v}`.toLowerCase().includes(words) : st.allLooks || !u) out.push(make('div', { className: 'el-computed' }, make('span', { className: 'key', textContent: k }), ': ', valueView(v)))
-  } else {
-    const addRule = (r, node) => {
-      const claims = (r.claims || []).filter(c => !words || `${c.name}: ${c.value}`.toLowerCase().includes(words))
-      if (!claims.length && (words || !r.key)) return
-      const e = make('div', { className: 'el-rule' }), head = make('div', {})
-      if (r.url) head.append(make('span', { className: 'from', textContent: `${r.url.split('/').pop() || r.url}:${r.line}` }))
-      for (const a of r.around || []) e.append(make('div', { className: 'soft', textContent: a }))
-      if (r.by === 'style') head.append('style attribute')
-      else if (r.by === 'attributes') head.append('attributes')
-      else (r.selectors || []).filter(s => s[1] || r.by !== 'browser').forEach(([s, ok], i) => head.append(i ? ', ' : '', make('span', { className: ok ? '' : 'soft', textContent: s })))
-      head.append(' {'); e.append(head)
-      for (const c of claims) {
-        const line = make('div', { className: `el-claim${c.fate === 'counts' ? '' : c.fate === 'off' ? ' off' : ' lost'}` },
-          make('span', {}, make('span', { className: 'key', textContent: c.name }), ': ', valueView(c.value), c.important ? ' !important' : '', ';'))
-        if (r.key && c.whole) {
-          const x = { tab: ctx.activeTab, frame: st.picked.frame, node, key: r.key, from: c.from, to: c.to, claim: c }
-          const tick = make('input', { type: 'checkbox', checked: c.fate !== 'off', ariaLabel: textOf(c) })
-          tick.onchange = () => askStyles(x.tab, 'declare', x.frame, { node: x.node, key: x.key, from: x.from, to: x.to, text: textOf(c), off: !tick.checked }).then(() => readLooks(x.tab))
-          line.prepend(tick)
-          line.lastChild.onclick = () => writeOver(line.lastChild, c.name, textOf(c), [c.name.length + 2, textOf(c).length], null, (val) => {
-            if (val !== null && val !== textOf(c)) askStyles(x.tab, 'declare', x.frame, { node: x.node, key: x.key, from: x.from, to: x.to, text: val, off: false }).then(() => readLooks(x.tab))
-            else drawLooks()
-          })
-          written.push(x)
-        }
-        e.append(line)
-      }
-      const end = make('div', { className: 'soft', textContent: '}' })
-      if (r.key && !words) {
-        const at = r.claims?.at(-1)?.to ?? 0
-        const add = make('button', { type: 'button', className: 'add', textContent: '+ Add', onclick: () => {
-          const slot = make('span', { textContent: '' }); end.before(make('div', { className: 'el-claim' }, slot))
-          writeOver(slot, 'New declaration', '', [0, 0], null, val => {
-            if (val?.trim()) askStyles(ctx.activeTab, 'declare', st.picked.frame, { node, key: r.key, from: at, to: at, text: val, off: false }).then(() => readLooks(ctx.activeTab))
-            else drawLooks()
-          })
-        } })
-        end.append(add)
-      }
-      e.append(end); out.push(e)
-    }
-    for (const r of d.own) addRule(r, d.node)
-    for (const [name, rs] of d.parts || []) { out.push(make('h3', { textContent: name })); for (const r of rs) addRule(r, d.node) }
-    for (const [node, name, rs] of d.from || []) { out.push(make('h3', {}, 'Inherited from ', make('button', { type: 'button', textContent: name, style: 'color:var(--tag)', onclick: () => pickNode(st.picked.frame, node, true) }))); for (const r of rs) addRule(r, node) }
+async function pickNode(frame,node,reveal,more={}){
+  const tabId=ctx.activeTab,st=stOf(tabId);st.wants++
+  const r=await ask('pick',frame,{node,...more},tabId).catch(()=>({}));st.wants--
+  if(!r.node||tabId!==ctx.activeTab)return
+  for(let inr=frame;inr;inr=inr.slice(0,Math.max(0,inr.lastIndexOf('.')))){
+    const up=inr.slice(0,Math.max(0,inr.lastIndexOf('.')));await ask('open_frame',up,{child:+inr.split('.').at(-1)},tabId).catch(()=>{})
   }
-  looksEl.replaceChildren(...out.length ? out : [make('div', { className: 'el-computed soft', textContent: 'No rules' })])
+  st.picked={frame,node:r.node};st.crumbs=r.breadcrumbs||[]
+  if(st.docs.get(frame))st.docs.get(frame).picked=r.row
+  if(reveal&&treeEl){
+    await reloadNow()
+    const at=pickedAt(st)
+    if(at>=0){const top=at*ROW,low=top+ROW-treeEl.clientHeight;if(top<treeEl.scrollTop||low>treeEl.scrollTop)treeEl.scrollTop=Math.max(0,(top+low)/2)}
+  }
+  drawTree();drawCrumbs();stylesMod?.update?.(tabId,st.picked)
 }
-
-async function thingAt(tab, x, y) {
-  for (let frame = '', i = 0; i < 20; i++) {
-    const r = await askDom(tab, 'at', frame, { x, y }).catch(() => ({}))
-    if (r.frame === undefined) return r.node ? { frame, node: r.node } : null
-    frame = innerOf(frame, r.frame); x = r.x; y = r.y
+function editInline(old,label,text,multi,onDone){
+  const e=make(multi?'textarea':'input',{className:multi?'el-html':'el-writes',value:text,ariaLabel:label,spellcheck:false,autocomplete:'off'})
+  const end=(v,s=0)=>{if(writes===e){writes=null;registerCancelEdit(null);onDone(v,s)}}
+  e.onblur=()=>end(e.value,0)
+  e.onkeydown=ev=>{
+    ev.stopPropagation()
+    if(ev.key==='Enter'&&(!multi||ev.ctrlKey||ev.metaKey)){end(e.value,0);ev.preventDefault()}
+    else if(ev.key==='Tab'&&!multi){end(e.value,ev.shiftKey?-1:1);ev.preventDefault()}
+    else if(ev.key==='Escape'){end(null,0);ev.preventDefault()}
+  }
+  writes=e;registerCancelEdit(()=>writes===e?(end(null,0),true):false);old.replaceWith(e)
+  if(!multi)e.style.width=`calc(${Math.max(4,text.length+1)}ch + 8px)`
+  e.focus();e.setSelectionRange(0,text.length)
+}
+async function editAttrCycle(sp,r,idx){
+  const attrs=r.attrs||[];if(idx<0)idx=attrs.length
+  const ex=attrs[idx],cn=ex?.[0]||''
+  let cv=ex?.[1]||''
+  if(ex?.[2]){const full=await ask('attr_value',sp.frame,{node:r.node,name:cn}).catch(()=>({}));cv=full.value??cv}
+  const at=placeOf(sp.frame,stOf(ctx.activeTab).docs.get(sp.frame)?.picked??-1)
+  const rowEl=treeInner.querySelector(`[data-at="${at}"]`)||treeInner.querySelector('.row-of.on')
+  const target=ex&&rowEl?rowEl.querySelectorAll('.attr-p')[idx]:rowEl?.querySelector('.attrs')
+  if(!target)return
+  const slot=make('span',{});ex?target.replaceWith(slot):target.append(slot)
+  const init=ex?`${cn}="${cv}"`:''
+  editInline(slot,ex?`Edit attribute ${cn}`:'Add attribute',init,false,async(val,step)=>{
+    if(val!==null&&val!==init){
+      const m=/^\s*([^\s"'=/>]+)(?:\s*=\s*(?:"([\s\S]*)"|'([\s\S]*)'|(\S*)))?\s*$/.exec(val)
+      if(!val.trim()&&ex)await ask('mutate',sp.frame,{op:'remove_attr',node:r.node,name:cn})
+      else if(m)await ask('mutate',sp.frame,{op:'set_attr',node:r.node,old_name:cn,name:m[1],value:m[2]??m[3]??m[4]??''})
+      else await ask('mutate',sp.frame,{op:'set_attrs',node:r.node,text:val})
+    }
+    await reloadNow()
+    if(step){const n=idx+step;if(n>=0&&n<=attrs.length)editAttrCycle(sp,rowAt(pickedAt(stOf(ctx.activeTab)))||r,n)}
+  })
+}
+async function doMutate(sp,body){
+  const res=await ask('mutate',sp.frame,body).catch(()=>({}))
+  if(res.focusNode)stOf(ctx.activeTab).picked={frame:sp.frame,node:res.focusNode}
+  await reloadNow()
+}
+async function editAsHtml(sp,r){
+  const {html=''}=await ask('outer_html',sp.frame,{node:r.node}).catch(()=>({}))
+  const rowEl=treeInner.querySelector(`.row-of[data-at="${placeOf(sp.frame,stOf(ctx.activeTab).docs.get(sp.frame)?.picked??-1)}"]`)||treeInner.querySelector('.row-of.on')
+  if(rowEl)editInline(rowEl,'Edit as HTML',html,true,async v=>{if(v!==null&&v!==html)await doMutate(sp,{op:'set_html',node:r.node,html:v});else await reloadNow()})
+}
+async function copyNode(sp,r,k){const res=await ask('copy_path',sp.frame,{node:r.node,kind:k}).catch(()=>({}));if(res.text!==undefined){ctx.copy(res.text);msgAnn(`Copied ${k}`)}}
+async function cutNode(sp,r){const {html=''}=await ask('outer_html',sp.frame,{node:r.node}).catch(()=>({}));stOf(ctx.activeTab).clipHtml=html;ctx.copy(html);await doMutate(sp,{op:'remove',node:r.node})}
+async function pasteNode(sp,r){const h=stOf(ctx.activeTab).clipHtml;if(h)await doMutate(sp,{op:'paste_html',parent:r.node,before:'',html:h})}
+async function captureShot(sp,r){
+  if(!sp||!r){const p=stOf(ctx.activeTab).picked;if(!p)return;sp={frame:p.frame};r={node:p.node}}
+  const res=await ask('save_screenshot',sp.frame,{node:r.node,mode:'node',filename:'element.png'}).catch(()=>({}))
+  msgAnn(res.ok?`Saved ${res.name}`:'Screenshot failed')
+}
+function openNodeMenu(sp,r,x,y){
+  const copyKinds=[['Copy outer HTML','outer_html'],['Copy element','element'],['Copy selector','selector'],['Copy JS path','js_path'],['Copy XPath','xpath'],['Copy full XPath','full_xpath'],['Copy styles','styles']]
+  const pop=(r.adorners||[]).find(a=>a.kind==='popover'),mut=b=>()=>doMutate(sp,b)
+  const items=[
+    {label:'Add attribute',run:()=>editAttrCycle(sp,r,(r.attrs||[]).length)},
+    {label:'Edit attribute',run:()=>editAttrCycle(sp,r,0)},
+    {label:'Edit as HTML',shortcut:'F2',run:()=>editAsHtml(sp,r)},
+    {label:'Duplicate element',run:mut({op:'duplicate',node:r.node})},
+    {label:'Cut',shortcut:'Ctrl+X',run:()=>cutNode(sp,r)},
+    {label:'Copy outer HTML',shortcut:'Ctrl+C',run:()=>copyNode(sp,r,'outer_html')},
+    {label:'Paste HTML',shortcut:'Ctrl+V',run:()=>pasteNode(sp,r)},
+    {label:'Delete element',shortcut:'Del',run:mut({op:'remove',node:r.node})},
+    {label:'Undo',shortcut:'Ctrl+Z',run:mut({op:'undo'})},
+    {label:'Redo',shortcut:'Ctrl+Y',run:mut({op:'redo'})},
+    null,
+    {label:'Copy ▸',run:()=>ctx.openMenu(copyKinds.map(([label,k])=>({label,run:()=>copyNode(sp,r,k)})),x+14,y+14)},
+    null,
+    {label:'Hide element',shortcut:'H',run:()=>ask('hide',sp.frame,{node:r.node}).then(()=>readTree())},
+    {label:'Scroll into view',run:()=>ask('scroll_into_view',sp.frame,{node:r.node})},
+    {label:'Focus',run:()=>ask('focus',sp.frame,{node:r.node})},
+    ...(pop?[{label:pop.open?'Unforce popover':'Force open popover',run:()=>ask('force_popover',sp.frame,{node:r.node,on:!pop.open}).then(()=>readTree())}]:[]),
+    {label:'Expand recursively',run:()=>ask('open',sp.frame,{node:r.node,on:true,deep:true}).then(()=>readTree())},
+    {label:'Collapse children',run:()=>ask('open',sp.frame,{node:r.node,on:false,deep:true}).then(()=>readTree())},
+    null,
+    {label:'Store as global variable',run:async()=>{const g=await ask('store_global',sp.frame,{node:r.node}).catch(()=>({}));if(g.name)ctx.logTempGlobal(g.name,g.text||'')}},
+    {label:'Capture node screenshot',run:()=>captureShot(sp,r)},
+    {label:'Capture area screenshot',run:()=>ctx.startAreaShot()},
+  ]
+  if(hasCap('dom_breakpoints'))items.push(null,{label:'Break on…',run:()=>{}})
+  ctx.openMenu(items,x,y)
+}
+async function thingAt(tab,x,y){
+  for(let f='',i=0;i<20;i++){
+    const r=await ask('at',f,{x,y},tab).catch(()=>({}))
+    if(r.frame===undefined)return r.node?{frame:f,node:r.node}:null
+    f=io(f,r.frame);x=r.x;y=r.y
   }
   return null
 }
-async function markNode(frame, node) {
-  if (!node) return mark(null)
-  const tab = ctx.activeTab, ways = frame ? frame.split('.') : []
-  const r = await askDom(tab, 'where', frame, { node }).catch(() => ({}))
-  let all = r.sides || r.pieces || []
-  for (let i = ways.length; i > 0; i--) {
-    const at = await askDom(tab, 'where_frame', ways.slice(0, i - 1).join('.'), { child: +ways[i - 1] }).catch(() => [])
-    if (at.length !== 3) { all = []; break }
-    const [[x, y], rt, dn] = at
-    all = all.map(s => s.map(([a, b]) => [x + a * (rt[0] - x) / 100 + b * (dn[0] - x) / 100, y + a * (rt[1] - y) / 100 + b * (dn[1] - y) / 100]))
+async function hoverOverlay(frame,node){
+  if(!node)return ov('clear')
+  const tab=ctx.activeTab,r=await ov('hover',{frame,node})
+  if(frame&&r?.bounds&&r?.hud){
+    let b=r.bounds
+    const ws=frame.split('.')
+    for(let i=ws.length;i>0;i--){
+      const at=await ask('where_frame',ws.slice(0,i-1).join('.'),{child:+ws[i-1]},tab).catch(()=>[])
+      if(at.length!==3){b=null;break}
+      const [[ox,oy],rt,dn]=at,dx=rt[0]-ox,dy=rt[1]-oy
+      b={x:ox+b.x*dx/100+b.y*(dn[0]-ox)/100,y:oy+b.x*dy/100+b.y*(dn[1]-oy)/100,w:b.w*Math.hypot(dx,dy)/100,h:b.h*Math.hypot(dn[0]-ox,dn[1]-oy)/100}
+    }
+    if(b)ov('hud',{...b,...r.hud})
   }
-  mark(r.sides ? { sides: all } : all.length ? { pieces: all } : null)
 }
-
-function mount(container, { tab }) {
-  hostEl = container; curTab = tab
-  if (ctx.isWorker) {
-    container.replaceChildren(make('div', { id: 'worker-note', textContent: 'Elements are not available for Worker targets. Switch to Console to evaluate scripts here.' }))
-    return
+async function runSearch(back){
+  const st=stOf(ctx.activeTab),q=(seekEl?.value||'').trim()
+  if(!q){st.matches=[];st.matchAt=-1;st.lastQuery='';soughtEl.textContent='';return}
+  if(q!==st.lastQuery||!st.matches.length){
+    const r=await ask('find_all','',{text:q}).catch(()=>({total:0,matches:[]}))
+    st.lastQuery=q;st.matches=r.matches||[];st.matchAt=-1
   }
-  treeInner = make('div', { className: 'long' })
-  treeEl = make('div', { className: 'tools-list el-tree', role: 'tree', ariaLabel: 'DOM tree', tabIndex: 0 }, treeInner)
-  looksEl = make('div', { className: 'tools-shows el-looks', tabIndex: 0 })
-  seekEl = make('input', { placeholder: 'Text, selector or attribute', ariaLabel: 'Find DOM node', spellcheck: false, autocomplete: 'off' })
-  soughtEl = make('span', { className: 'soft', role: 'status' })
-  filterEl = make('input', { placeholder: 'Filter styles', ariaLabel: 'Filter styles', spellcheck: false, autocomplete: 'off' })
-  const st = stateOf(tab)
-  allBtn = make('button', { type: 'button', textContent: 'All', 'aria-pressed': st.allLooks, hidden: st.looksPart !== 'computed', onclick: () => { st.allLooks = !st.allLooks; allBtn.setAttribute('aria-pressed', st.allLooks); drawLooks() } })
-  const rulesBtn = make('button', { type: 'button', textContent: 'Rules', 'aria-pressed': st.looksPart === 'rules', onclick: () => { st.looksPart = 'rules'; rulesBtn.setAttribute('aria-pressed', true); compBtn.setAttribute('aria-pressed', false); drawLooks() } })
-  const compBtn = make('button', { type: 'button', textContent: 'Computed', 'aria-pressed': st.looksPart === 'computed', onclick: () => { st.looksPart = 'computed'; compBtn.setAttribute('aria-pressed', true); rulesBtn.setAttribute('aria-pressed', false); drawLooks() } })
-  filterEl.oninput = drawLooks
-  seekEl.onkeydown = async e => {
-    if (e.key !== 'Enter') return
-    const r = await askDom(ctx.activeTab, 'find', st.picked?.frame || '', { text: seekEl.value, back: e.shiftKey }).catch(() => ({ count: 0 }))
-    soughtEl.textContent = r.count ? `${r.at} of ${r.count}` : 'Not found'
-    if (r.node) pickNode(st.picked?.frame || '', r.node, true)
-    e.preventDefault()
+  if(!st.matches.length){soughtEl.textContent='Not found';return}
+  st.matchAt=back?(st.matchAt<=0?st.matches.length-1:st.matchAt-1):(st.matchAt+1)%st.matches.length
+  const m=st.matches[st.matchAt];soughtEl.textContent=`${st.matchAt+1} of ${st.matches.length}`;pickNode(m.frame,m.node,true)
+}
+const clearDrop=()=>treeInner?.querySelectorAll('.drop-before,.drop-after,.drop-in').forEach(el=>el.classList.remove('drop-before','drop-after','drop-in'))
+const rowInfo=el=>{const rowEl=el?.closest?.('.row-of'),at=+(rowEl?.dataset.at??-1);return {rowEl,at,r:rowAt(at),sp:spanAt(at)}}
+async function mount(container,{tab}){
+  hostEl=container
+  if(ctx.isWorker){container.replaceChildren(make('div',{id:'worker-note',textContent:'Elements are not available for Worker targets. Switch to Console to evaluate scripts here.'}));return}
+  const st=stOf(tab)
+  treeInner=make('div',{className:'long'})
+  treeEl=make('div',{className:'tools-list el-tree',role:'tree',ariaLabel:'DOM tree',tabIndex:0},treeInner)
+  stylesHost=make('div',{className:'tools-one'})
+  seekEl=make('input',{value:st.lastQuery||'',placeholder:'Find by string, selector, or XPath',ariaLabel:'Find DOM node',spellcheck:false,autocomplete:'off'})
+  soughtEl=make('span',{className:'soft',role:'status'})
+  crumbsEl=make('nav',{className:'el-crumbs',ariaLabel:'DOM breadcrumbs'})
+  seekEl.onkeydown=e=>{if(e.key==='Enter'){runSearch(e.shiftKey);e.preventDefault()}}
+  treeEl.onscroll=drawTree
+  treeEl.onmousemove=e=>{if(drag)return;const {r,sp}=rowInfo(e.target);if(r?.node&&r.kind==='element')hoverOverlay(sp.frame,r.node);else ov('clear')}
+  treeEl.onmouseleave=()=>{if(!drag)ov('clear')}
+  treeEl.oncontextmenu=e=>{const {r,sp}=rowInfo(e.target);if(!r||!r.node||isStruct(r.kind))return;e.preventDefault();pickNode(sp.frame,r.node,false);openNodeMenu(sp,r,e.clientX,e.clientY)}
+  treeEl.onpointerdown=e=>{
+    const {r,sp}=rowInfo(e.target)
+    if(!r||e.button||e.target.closest('.el-writes,.el-html,.el-chip,.el-more')||e.target.className==='fold')return
+    if(/element|text|comment/.test(r.kind)){drag={frame:sp.frame,node:r.node,x0:e.clientX,y0:e.clientY,active:false,target:null,pos:''};treeEl.setPointerCapture?.(e.pointerId)}
   }
-  treeEl.onscroll = drawTree
-  treeEl.onmousemove = e => {
-    const at = +(e.target.closest('.row-of')?.dataset.at ?? -1), r = rowAt(at)
-    if (r?.node && !/doctype|comment|root/.test(r.kind)) markNode(spanAt(at).frame, r.node)
-    else mark(null)
+  treeEl.onpointermove=e=>{
+    if(!drag)return
+    if(!drag.active&&Math.hypot(e.clientX-drag.x0,e.clientY-drag.y0)<4)return
+    drag.active=true
+    const rc=treeEl.getBoundingClientRect()
+    if(e.clientY<rc.top+20)treeEl.scrollTop-=8;else if(e.clientY>rc.bottom-20)treeEl.scrollTop+=8
+    clearDrop()
+    const {rowEl,at,r,sp}=rowInfo(document.elementFromPoint(e.clientX,e.clientY))
+    if(!r||!rowEl||sp.frame!==drag.frame||r.node===drag.node||isStruct(r.kind)){drag.target=null;return}
+    const rr=rowEl.getBoundingClientRect(),frac=(e.clientY-rr.top)/Math.max(1,rr.height)
+    drag.pos=frac<0.25?'before':frac>0.75?'after':r.kind==='element'?'in':'after'
+    drag.target={frame:sp.frame,row:r,at};rowEl.classList.add(`drop-${drag.pos}`)
   }
-  treeEl.onmouseleave = () => mark(null)
-  treeEl.onmousedown = async e => {
-    const at = +(e.target.closest('.row-of')?.dataset.at ?? -1), r = rowAt(at), sp = spanAt(at)
-    if (!r || e.button || e.target.className.includes('el-writes')) return
-    if (e.target.className === 'fold') { await askDom(ctx.activeTab, 'open', sp.frame, { node: r.node, on: !r.open, deep: e.altKey }); return readTree(ctx.activeTab) }
-    if (e.detail === 2 && r.opens) { await askDom(ctx.activeTab, 'open', sp.frame, { node: r.node, on: !r.open, deep: false }); return readTree(ctx.activeTab) }
-    if (e.detail === 2 && /element|text|comment/.test(r.kind)) {
-      const target = e.target.closest('.text') && r.inner || r.node
-      const { text } = await askDom(ctx.activeTab, 'source', sp.frame, { node: target }).catch(() => ({}))
-      const old = e.target.closest('.row-of').querySelector(r.kind !== 'element' || e.target.closest('.text') ? '.text' : '.attrs')
-      if (text !== undefined && old) writeOver(old, 'Edit DOM', text, [0, text.length], null, val => {
-        if (val !== null && val !== text) askDom(ctx.activeTab, 'write', sp.frame, { node: target, text: val }).then(() => readTree(ctx.activeTab))
-        else drawTree()
-      })
+  treeEl.onpointerup=async()=>{
+    const d=drag;drag=null;clearDrop();if(!d?.active||!d.target)return
+    const t=d.target.row
+    if(d.pos==='in')await doMutate({frame:d.frame},{op:'move',node:d.node,parent:t.node,before:''})
+    else{
+      const c=await ask('breadcrumbs',d.frame,{node:t.node}).catch(()=>({})),par=(c.breadcrumbs||[]).at(-2)?.node
+      if(!par)return
+      let before=d.pos==='before'?t.node:''
+      if(d.pos==='after'){const nxt=rowAt(d.target.at+1);before=nxt&&nxt.kind!=='end'&&nxt.depth===t.depth?nxt.node:''}
+      await doMutate({frame:d.frame},{op:'move',node:d.node,parent:par,before})
+    }
+  }
+  treeEl.onmousedown=async e=>{
+    const {r,sp}=rowInfo(e.target)
+    if(!r||e.button||e.target.closest('.el-writes,.el-html,.el-chip,.el-more'))return
+    if(e.target.className==='fold'){await ask('open',sp.frame,{node:r.node,on:!r.open,deep:e.altKey});return readTree()}
+    if(e.detail===2&&r.opens&&!e.target.closest('.tag,.attr-p,.text')){await ask('open',sp.frame,{node:r.node,on:!r.open,deep:false});return readTree()}
+    if(e.detail===2&&r.kind==='element'&&e.target.closest('.tag'))return editInline(e.target.closest('.tag'),'Rename tag',r.name,false,v=>v&&v!==r.name?doMutate(sp,{op:'rename_tag',node:r.node,tag:v}):drawTree())
+    if(e.detail===2&&r.kind==='element'&&e.target.closest('.attr-p')){const p=e.target.closest('.attr-p');return editAttrCycle(sp,r,[...p.parentElement.children].indexOf(p))}
+    if(e.detail===2&&/element|text|comment/.test(r.kind)){
+      const tg=e.target.closest('.text')&&r.inner||r.node,{text}=await ask('source',sp.frame,{node:tg}).catch(()=>({}))
+      const old=e.target.closest('.row-of').querySelector(r.kind!=='element'||e.target.closest('.text')?'.text':'.attrs')
+      if(text!==undefined&&old)editInline(old,'Edit DOM',text,false,v=>v!==null&&v!==text?doMutate(sp,{op:tg===r.node&&r.kind==='element'?'set_attrs':'set_text',node:tg,text:v}):drawTree())
       return
     }
-    if (r.node) pickNode(sp.frame, r.node, false)
+    if(r.node&&!/end|frame/.test(r.kind))pickNode(sp.frame,r.node,false)
   }
-  container.replaceChildren(
-    make('div', { className: 'tools-line' }, seekEl, soughtEl),
-    make('div', { className: 'tools-split' }, treeEl,
-      make('div', { className: 'tools-one' },
-        make('div', { className: 'tools-line' }, rulesBtn, compBtn, allBtn, make('span', { className: 'gap' }), filterEl),
-        looksEl)),
-  )
+  treeEl.onkeydown=async e=>{
+    if(writes)return
+    const sel=pickedAt(st),r=rowAt(sel),sp=spanAt(sel),cmd=e.ctrlKey||e.metaKey,k=e.key.toLowerCase()
+    if(cmd&&k==='f'){seekEl?.focus();seekEl?.select();e.preventDefault();return}
+    if(!r||!sp)return
+    if(cmd&&k==='z'){await doMutate(sp,{op:e.shiftKey?'redo':'undo'});e.preventDefault()}
+    else if(cmd&&k==='y'){await doMutate(sp,{op:'redo'});e.preventDefault()}
+    else if(cmd&&k==='x'){await cutNode(sp,r);e.preventDefault()}
+    else if(cmd&&k==='c'){await copyNode(sp,r,'outer_html');e.preventDefault()}
+    else if(cmd&&k==='v'){await pasteNode(sp,r);e.preventDefault()}
+    else if(e.key==='F2'&&r.kind==='element'){editAsHtml(sp,r);e.preventDefault()}
+    else if((e.key==='Delete'||e.key==='Backspace')&&/element|text|comment/.test(r.kind)){await doMutate(sp,{op:'remove',node:r.node});e.preventDefault()}
+    else if(k==='h'&&!cmd&&r.kind==='element'){await ask('hide',sp.frame,{node:r.node});readTree();e.preventDefault()}
+    else if(e.key==='ArrowDown'||e.key==='ArrowUp'){
+      const d=e.key==='ArrowDown'?1:-1,lim=(spans.at(-1)?.at+spans.at(-1)?.count)||0
+      for(let i=sel+d;i>=0&&i<lim;i+=d){const nr=rowAt(i);if(nr?.node&&!/end|frame/.test(nr.kind)){pickNode(spanAt(i).frame,nr.node,true);break}}
+      e.preventDefault()
+    }else if(e.key==='ArrowRight'&&r.opens&&!r.open){await ask('open',sp.frame,{node:r.node,on:true,deep:false});readTree();e.preventDefault()}
+    else if(e.key==='ArrowLeft'&&r.opens&&r.open){await ask('open',sp.frame,{node:r.node,on:false,deep:false});readTree();e.preventDefault()}
+  }
+  container.replaceChildren(make('div',{className:'tools-line'},seekEl,soughtEl),make('div',{className:'tools-split'},treeEl,stylesHost),crumbsEl)
+  stylesMod=await ctx.loadPart('styles').catch(()=>null)
+  stylesMod?.mount?.(stylesHost,{onPickNode:pickNode})
   readTree(tab)
 }
-
 return {
-  mount,
-  pickNode,
-  focus: () => treeEl?.focus(),
-  onDirty: tab => { if (tab === ctx.activeTab) readTree(tab) },
-  onPage: tab => { const st = stateOf(tab); st.docs.clear(); st.picked = null; st.looks = null; st.looksText = ''; if (tab === ctx.activeTab) readTree(tab) },
-  onTab: tab => { if (hostEl) mount(hostEl, { tab }) },
-  onTarget: tab => { if (hostEl) mount(hostEl, { tab }) },
-  onGlass: async d => {
-    if (!d) return
-    if (d.kind === 'move') {
-      const f = await thingAt(d.tab, d.x, d.y)
-      if (f) markNode(f.frame, f.node)
-    } else if (d.kind === 'click') {
-      ctx.setPick(false)
-      const f = await thingAt(d.tab, d.x, d.y)
-      mark(null)
-      if (f) pickNode(f.frame, f.node, true)
-    } else if (d.kind === 'cancel') mark(null)
+  mount,pickNode,
+  captureNode:()=>captureShot(null,null),
+  focusSearch:()=>{seekEl?.focus();seekEl?.select()},
+  focus:()=>treeEl?.focus(),
+  onDirty:tab=>{if(tab===ctx.activeTab)readTree(tab)},
+  onPage:tab=>{const st=stOf(tab);st.docs.clear();st.picked=null;st.crumbs=[];st.pins.clear();st.matches=[];st.matchAt=-1;stylesMod?.clear?.();if(tab===ctx.activeTab)readTree(tab)},
+  onTab:tab=>{if(hostEl)mount(hostEl,{tab})},
+  onTarget:tab=>{if(hostEl)mount(hostEl,{tab})},
+  onGlass:async d=>{
+    if(!d)return
+    if(d.kind==='move'){const f=await thingAt(d.tab,d.x,d.y);if(f)hoverOverlay(f.frame,f.node)}
+    else if(d.kind==='click'){ctx.setPick(false);const f=await thingAt(d.tab,d.x,d.y);ov('clear');if(f)pickNode(f.frame,f.node,true)}
+    else if(d.kind==='drag_move')ov('area',{x:Math.min(d.x0,d.x),y:Math.min(d.y0,d.y),w:Math.abs(d.x-d.x0),h:Math.abs(d.y-d.y0)})
+    else if(d.kind==='drag_end'){
+      const x=Math.min(d.x0,d.x),y=Math.min(d.y0,d.y),w=Math.abs(d.x-d.x0),h=Math.abs(d.y-d.y0)
+      await ov('clear')
+      if(w>=2&&h>=2){const res=await ask('save_screenshot','',{mode:'area',x,y,w,h,filename:'area-screenshot.png'},d.tab).catch(()=>({}));msgAnn(res.ok?`Saved ${res.name}`:'Area screenshot failed')}
+    }else if(d.kind==='cancel')ov('clear')
   },
-  inspect: async (tab, x, y) => {
-    const f = await thingAt(tab, x, y)
-    if (f) pickNode(f.frame, f.node, true)
-  },
+  inspect:async(tab,x,y)=>{const f=await thingAt(tab,x,y);if(f)pickNode(f.frame,f.node,true)},
 }
 "##

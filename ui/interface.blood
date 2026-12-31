@@ -1005,7 +1005,6 @@ body:has(:is(#passkey, #crash):not([hidden])) #dialog.wish, body:has(#dialog:not
 <div id="verge"></div>
 <div id="panes"></div>
 <div id="glass" style="position:fixed;inset:var(--top) var(--end) var(--edge) var(--left);cursor:crosshair;z-index:8" hidden></div>
-<div id="marks" style="position:fixed;inset:0;pointer-events:none;z-index:7" hidden></div>
 <div id="zone" hidden></div>
 <section class="sheet" id="visitor" role="alert" hidden>
     <p id="caller"></p>
@@ -4601,54 +4600,47 @@ function darken_pages() {
 $('to-clear').onclick = open_clear
 $('to-passwords').onclick = open_passwords
 
-// --- Passive DevTools pick glass & temporary highlight overlay (SPEC-01; retired in SPEC-02) ---
+// --- Passive DevTools pick & area-screenshot glass capture (overlays render natively in Blood) ---
 
-let glass_tab = 0
-function set_glass(on, tab) {
+let glass_tab = 0, glass_mode = 'pick', drag_start = null
+function set_glass(on, tab, mode = 'pick') {
     glass_tab = on ? (tab || state.active) : 0
+    glass_mode = mode || 'pick'
+    drag_start = null
     $('glass').hidden = !on
-    if (!on) set_marks(null)
     cover()
 }
-function set_marks(m) {
-    const el = $('marks')
-    el.textContent = ''
-    if (!m || (!m.sides && !m.pieces)) { el.hidden = true; return }
-    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
-    svg.setAttribute('width', '100%')
-    svg.setAttribute('height', '100%')
-    svg.style.cssText = 'position:fixed;inset:0;pointer-events:none'
-    const fills = ['rgba(246,178,107,.5)', 'rgba(255,229,153,.55)', 'rgba(147,196,125,.5)', 'rgba(111,168,220,.55)']
-    const pts = list => list.map(p => p[0] + ',' + p[1]).join(' ')
-    if (m.sides) {
-        m.sides.forEach((poly, i) => {
-            const p = document.createElementNS('http://www.w3.org/2000/svg', 'polygon')
-            p.setAttribute('points', pts(poly))
-            p.setAttribute('fill', fills[i] || fills[3])
-            svg.append(p)
-        })
-    } else if (m.pieces) {
-        m.pieces.forEach(poly => {
-            const p = document.createElementNS('http://www.w3.org/2000/svg', 'polygon')
-            p.setAttribute('points', pts(poly))
-            p.setAttribute('fill', fills[3])
-            svg.append(p)
-        })
-    }
-    el.append(svg)
-    el.hidden = false
-}
-$('glass').addEventListener('pointermove', e => { if (glass_tab) run('ui.tools.glass_event', { kind: 'move', tab: glass_tab, x: e.clientX, y: e.clientY }) })
+$('glass').addEventListener('pointermove', e => {
+    if (!glass_tab) return
+    if (drag_start) run('ui.tools.glass_event', { kind: 'drag_move', tab: glass_tab, x: e.clientX, y: e.clientY, x0: drag_start[0], y0: drag_start[1] })
+    else run('ui.tools.glass_event', { kind: 'move', tab: glass_tab, x: e.clientX, y: e.clientY })
+})
 $('glass').addEventListener('pointerdown', e => {
     e.preventDefault()
     if (!glass_tab) return
-    const kind = e.button === 0 ? 'click' : 'cancel'
+    if (e.button !== 0) {
+        const tab = glass_tab
+        set_glass(false, 0)
+        run('ui.tools.glass_event', { kind: 'cancel', tab, x: e.clientX, y: e.clientY })
+        return
+    }
+    if (glass_mode === 'area' || e.shiftKey) {
+        drag_start = [e.clientX, e.clientY]
+        $('glass').setPointerCapture?.(e.pointerId)
+        run('ui.tools.glass_event', { kind: 'drag_move', tab: glass_tab, x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY })
+        return
+    }
     const tab = glass_tab
     set_glass(false, 0)
-    run('ui.tools.glass_event', { kind, tab, x: e.clientX, y: e.clientY })
+    run('ui.tools.glass_event', { kind: 'click', tab, x: e.clientX, y: e.clientY })
 })
-odin.on('tools_glass', d => set_glass(!!d?.on, d?.tab || 0))
-odin.on('tools_mark', d => set_marks(d))
+$('glass').addEventListener('pointerup', e => {
+    if (!glass_tab || !drag_start) return
+    const [x0, y0] = drag_start, tab = glass_tab
+    set_glass(false, 0)
+    run('ui.tools.glass_event', { kind: 'drag_end', tab, x: e.clientX, y: e.clientY, x0, y0 })
+})
+odin.on('tools_glass', d => set_glass(!!d?.on, d?.tab || 0, d?.mode || 'pick'))
 
 // --- Which browser opens links, newer versions, and pages that are gone ---
 

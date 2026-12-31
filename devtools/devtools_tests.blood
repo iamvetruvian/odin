@@ -386,3 +386,86 @@ test "tools.core.ready queues pre-script messages in FIFO order and flushes them
         }
     } }
 }
+
+test "tools.dom.find_all fans out in parallel across collapsed OOPIFs and handles dropped frames" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (id, top) = b.pretend_tab("https://a.example/")
+            let f1 = b.pretend(.Child(top), 2, "https://b.example/one")
+            let f2 = b.pretend(.Child(f1), 5, "https://c.example/two")
+            let tools = b.pretend_tools(b.tabs[0].window)
+            b.open_tools(id, true)
+            let _ = (b.sent(top), b.sent(f1), b.sent(f2))
+            assert b.tools_rpc(tools, "tools.dom.find_all", "\"tab\":$id,\"text\":\"//div\"") == ""
+            let s_top = b.sent(top)
+            let s_f1 = b.sent(f1)
+            let s_f2 = b.sent(f2)
+            assert s_top.len() == 1 && s_f1.len() == 1 && s_f2.len() == 1
+            let .Tools { id: id0, ask: .DomFindAll { .. } } = s_top[0] else { assert false; return }
+            let .Tools { id: id1, ask: .DomFindAll { .. } } = s_f1[0] else { assert false; return }
+            let .Tools { id: id2, ask: .DomFindAll { .. } } = s_f2[0] else { assert false; return }
+            // Reply out of order and drop f2; merged result must still flush cleanly.
+            b.say(f1, .Tools { id: id1, reply: .Json("{\"nodes\":[\"4.1\"]}") })
+            assert b.told_to(tools) == ""
+            b.drop_page(f2)
+            assert b.told_to(tools) == ""
+            b.say(top, .Tools { id: id0, reply: .Json("{\"nodes\":[\"2.0\"]}") })
+            let out = b.told_to(tools)
+            assert out.contains("\"total\":2") && out.contains("\"frame\":\"\"") && out.contains("\"node\":\"2.0\"") && out.contains("\"frame\":\"2\"") && out.contains("\"node\":\"4.1\"")
+            let _ = id2
+        }
+    } }
+}
+
+test "OOPIF overlay coordination clears prior overlay page and tools.dom.ad_provenance matches quiet list" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (id, top) = b.pretend_tab("https://a.example/")
+            let f1 = b.pretend(.Child(top), 3, "https://b.example/ad")
+            let tools = b.pretend_tools(b.tabs[0].window)
+            b.open_tools(id, true)
+            let _ = b.tools_rpc(tools, "tools.overlay.hover", "\"tab\":$id,\"frame\":\"\",\"node\":\"1.0\"")
+            assert b.tabs[0].tools_overlay_page == top
+            let _ = (b.sent(top), b.sent(f1))
+            let _ = b.tools_rpc(tools, "tools.overlay.hover", "\"tab\":$id,\"frame\":\"3\",\"node\":\"2.0\"")
+            assert b.tabs[0].tools_overlay_page == f1
+            assert b.sent(top).any({ m => m is .Tools { ask: .OverlayClear, .. } })
+            let _ = b.tools_rpc(tools, "tools.overlay.clear", "\"tab\":$id")
+            assert b.tabs[0].tools_overlay_page == 0
+            // Ad provenance uses adblock/quiet.blood.
+            let hit = b.tools_rpc(tools, "tools.dom.ad_provenance", "\"tab\":$id,\"url\":\"https://1rx.io/px.gif\"")
+            assert hit.contains("\"matched\":true") && hit.contains("1rx.io")
+            let miss = b.tools_rpc(tools, "tools.dom.ad_provenance", "\"tab\":$id,\"url\":\"https://example.org/app.js\"")
+            assert miss.contains("\"matched\":false")
+        }
+    } }
+}
+
+test "DOM screenshot binary security, save_screenshot via Browser.save_file, and 1 MiB mutation cap" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (id, top) = b.pretend_tab("https://a.example/")
+            let w1 = b.tabs[0].window
+            let face = b.pretend(.Interface(w1), 0, "about:interface")
+            let tools = b.pretend_tools(w1)
+            b.open_tools(id, true)
+            // Binary screenshot RPCs denied on non-tools pages.
+            assert b.tools_bin(face, "tools.dom.screenshot_binary", "\"tab\":$id,\"node\":\"1.0\"").1 != ""
+            assert b.tools_bin(face, "tools.dom.area_screenshot_binary", "\"tab\":$id,\"x\":0,\"y\":0,\"w\":10,\"h\":10").1 != ""
+            // Oversized > 1 MiB DOM mutation rejected before reaching page.
+            let huge_val = "a".repeat(MAX_DOM_EDIT_BYTES + 1)
+            let _ = b.sent(top)
+            let too_big = b.tools_rpc(tools, "tools.dom.mutate", "\"tab\":$id,\"op\":\"set_text\",\"node\":\"1.0\",\"text\":\"$huge_val\"")
+            assert too_big.contains("1 MiB") && b.sent(top).is_empty()
+            // Save screenshot routes PNG bytes into Browser.save_file flow.
+            let _ = b.sent(top)
+            assert b.tools_rpc(tools, "tools.dom.save_screenshot", "\"tab\":$id,\"mode\":\"node\",\"node\":\"1.0\",\"filename\":\"el.png\"") == ""
+            let req = b.sent(top)
+            assert req.len() == 1 && req[0] is .Tools { ask: .DomScreenshot("1.0"), .. }
+            let .Tools { id: sid, .. } = req[0] else { assert false; return }
+            b.say(top, .Tools { id: sid, reply: .Bytes([0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) })
+            let saved = b.told_to(tools)
+            assert saved.contains("\"ok\":true") && saved.contains("\"bytes\":8") && saved.contains("\"name\":\"el.png\"")
+        }
+    } }
+}

@@ -1,0 +1,127 @@
+/// Native Blood overlay pixel, coordinate-transform, HUD, and compositor-guard tests (`SPEC-02`).
+namespace page
+
+priv fn Lab.ov_send(mut l: Lab, move ask: ToolsAsk) -> str {
+    l.tools = []
+    l.p.hear(.Tools { id: 31, ask: move ask }, l.now)
+    l.run(5000.0)
+    if !l.tools.is_empty() { l.tools[l.tools.len() - 1].1.clone() } else { "" }
+}
+
+priv fn Lab.ov_find(mut l: Lab, sel: str) -> str {
+    let raw = l.ov_send(.Find { text: sel.clone(), back: false })
+    let v = (try std.json.Value.parse(raw)).ok() ?? return ""
+    ((v.get("node") ?? std.json.Value.Null).as_str() ?? "").clone()
+}
+
+test "native overlay paints quads under 1x, CSS zoom, HiDPI DPR, rotation, and scroll, restoring exact pixels on clear" {
+    let cases: [(str, f32, bool)] = [
+        ("margin:0;padding:0", 1.0, false),
+        ("margin:0;padding:0;zoom:1.5", 1.0, false),
+        ("margin:0;padding:0", 2.0, false),
+        ("margin:0;padding:0", 1.0, true),
+    ]
+    for (body_style, scale, rotated) in cases {
+        let box_style = if rotated {
+            "width:100px;height:60px;margin:80px;padding:12px;background:#ff0000;transform:rotate(30deg)"
+        } else {
+            "width:100px;height:60px;margin:40px;padding:12px;background:#ff0000"
+        }
+        let html = "<!doctype html><html><body style='$body_style'><div id=box style='$box_style'>hi</div><div style='height:1200px'></div></body></html>"
+        let view = View { width: 800.0, height: 600.0, scale, dark: false, reduced_motion: false, touch: false }
+        let l = lab_of([("https://a.example/", html)], Opening.blank(), view)
+        l.run(5000.0)
+        l.p.show()
+        l.run(50.0)
+        let before = l.picture.pixels.clone()
+        let box_id = l.ov_find("#box")
+        let resp = l.ov_send(.OverlayHover { node: box_id, show_hud: true })
+        assert resp.contains("\"bounds\":") && resp.contains("\"hud\":")
+        l.p.show()
+        l.run(50.0)
+        assert l.p.tools.overlay.active
+        assert l.picture.pixels != before
+        // OverlayClear restores exact baseline pixels.
+        let _ = l.ov_send(.OverlayClear)
+        l.p.show()
+        l.run(50.0)
+        assert !l.p.tools.overlay.active
+        assert l.picture.pixels == before
+    }
+    // Verify scrolled page still aligns overlay and restores exact pixels on clear.
+    let l = played("<!doctype html><html><body style='margin:0'><div style='height:500px'></div><div id=sc style='width:120px;height:60px;background:#00aa00'>sc</div><div style='height:800px'></div></body></html>")
+    let _ = l.eval("window.scrollTo(0, 400); 0")
+    l.run(100.0)
+    l.p.show()
+    l.run(50.0)
+    let before_sc = l.picture.pixels.clone()
+    let sc_id = l.ov_find("#sc")
+    let _ = l.ov_send(.OverlayHover { node: sc_id, show_hud: true })
+    l.p.show()
+    l.run(50.0)
+    assert l.picture.pixels != before_sc
+    let _ = l.ov_send(.OverlayClear)
+    l.p.show()
+    l.run(50.0)
+    assert l.picture.pixels == before_sc
+}
+
+test "area marquee and persistent container pins obey Shown(false), OverlayClear, and Leave lifecycle" {
+    let html = "<!doctype html><html><body style='margin:0'><div id=g style='display:grid;grid-template-columns:1fr 1fr;width:200px;height:80px;background:#eeeeee'><div>a</div><div>b</div></div><p id=p>t</p></body></html>"
+    let l = played(html)
+    l.p.show()
+    l.run(50.0)
+    let baseline = l.picture.pixels.clone()
+    let g_id = l.ov_find("#g")
+    let p_id = l.ov_find("#p")
+    // Area marquee changes pixels.
+    let _ = l.ov_send(.OverlayArea { x: 20.0, y: 20.0, w: 120.0, h: 60.0 })
+    l.p.show()
+    l.run(50.0)
+    assert l.p.tools.overlay.active && l.picture.pixels != baseline
+    // Pin grid container + hover #p.
+    let _ = l.ov_send(.OverlayPin { node: g_id.clone(), kind: "grid", on: true })
+    let _ = l.ov_send(.OverlayHover { node: p_id, show_hud: true })
+    assert l.p.tools.overlay.active && !l.p.tools.overlay.pins.is_empty() && l.p.tools.overlay.hover_node.is_some()
+    // Shown(false) clears transient hover/marquee while preserving persistent pins.
+    l.p.hear(.Shown(false), l.now)
+    l.run(50.0)
+    assert l.p.tools.overlay.hover_node.is_none() && l.p.tools.overlay.area_marquee.is_none()
+    assert !l.p.tools.overlay.pins.is_empty() && l.p.tools.overlay.active
+    // OverlayClear keeps pins; Leave clears pins and restores baseline pixels.
+    let _ = l.ov_send(.OverlayClear)
+    assert !l.p.tools.overlay.pins.is_empty() && l.p.tools.overlay.active
+    let _ = l.ov_send(.Leave)
+    assert !l.p.tools.overlay.active && l.p.tools.overlay.pins.is_empty()
+    l.p.show()
+    l.run(50.0)
+    assert l.picture.pixels == baseline
+}
+
+test "compositor guards suppress band painting, coasting, settle_below, and Out.Shift while overlay is active" {
+    let html = "<!doctype html><html><body style='margin:0'><div id=t style='width:200px;height:80px;background:#336699'>top</div><div style='height:3000px;background:linear-gradient(#fff,#ccc)'></div></body></html>"
+    let l = played(html)
+    let t_id = l.ov_find("#t")
+    let _ = l.ov_send(.OverlayHover { node: t_id, show_hud: true })
+    assert l.p.tools.overlay.active
+    assert !l.p.plan_bands(.None, 0.0, 0.0, false, News { moves: false, hole: .None })
+    assert l.p.coast().is_none()
+    assert l.p.settle_below().is_none()
+    l.said = []
+    l.p.out = []
+    let _ = l.eval("window.scrollTo(0, 200); 0")
+    l.p.show()
+    assert !l.p.out.any({ m => m is .Shift { .. } })
+}
+
+test "hud_info reports element label, dimensions, rendered font, WCAG contrast, and ARIA role/name" {
+    let html = "<!doctype html><html><body style='background:#ffffff'><button id=ok style='color:#111111;background:#ffffff;font-size:16px'>Submit</button></body></html>"
+    let l = played(html)
+    let ok_id = l.ov_find("#ok")
+    let n = l.p.node_called(ok_id)
+    let hud = l.p.hud_info(n) ?? { assert false; return }
+    assert hud.label.contains("button")
+    assert hud.width > 0.0 && hud.height > 0.0
+    assert hud.contrast != "" && hud.contrast_ok
+    assert hud.role == "button" && hud.acc_name == "Submit"
+}

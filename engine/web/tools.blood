@@ -9,20 +9,45 @@ const MOST_PROPS: u64 = 1000
 const MOST_TEXT: u64 = 20_000
 const MOST_LINE: u64 = 300
 
-/// What such scripts see and the page doesn't: `$0` is the element that the user picked, `$(selector)` finds the first element, and `$$(selector)` an
-/// array of all. A page that calls something so keeps its own.
+/// What such scripts see and the page doesn't: `$0`–`$4` are the last five picked nodes, `$(selector)` finds the first element, and
+/// `$$(selector)` an array of all. A page that calls something so keeps its own.
 pub fn typed_scope(mut p: page.Page) -> js.Object {
-    // Only documents (`Page` and `Frame`) have a DOM for `$0`, `$`, and `$$`.
+    // Only documents (`Page` and `Frame`) have a DOM for `$0`–`$4`, `$`, and `$$`.
     if p.opening.kind == .Worker { return js.scope_of(mut p, []) }
     let names: Vec<(str, js.Value)> = []
-    for name in [r"$0", r"$", r"$$"] {
+    let history_names: [str; 5] = [r"$0", r"$1", r"$2", r"$3", r"$4"]
+    for i in 0..5u64 {
+        let name = history_names[i]
         let key = p.vm.key(name)
         if p.vm.exec.lexical.contains(key.bits) || p.vm.own_slot(p.vm.global, key).is_some() { continue }
-        let n = p.picked()
-        let v = if name != r"$0" { p.vm.new_native(name, 1, .Web(.Api(.Picks(name == r"$$")))).value() } else if n.is_none() { js.UNDEFINED } else { wrap(mut p, n) }
+        let n = p.history_node(i)
+        let v = if n.is_none() { js.UNDEFINED } else { wrap(mut p, n) }
+        names.push((name.clone(), v))
+    }
+    for name in [r"$", r"$$"] {
+        let key = p.vm.key(name)
+        if p.vm.exec.lexical.contains(key.bits) || p.vm.own_slot(p.vm.global, key).is_some() { continue }
+        let v = p.vm.new_native(name, 1, .Web(.Api(.Picks(name == r"$$")))).value()
         names.push((name.clone(), v))
     }
     js.scope_of(mut p, names)
+}
+
+/// Defines `globalThis.tempN` referencing `n`, returning `(name, one_line_preview)`.
+pub fn store_global(mut p: page.Page, n: dom.NodeId) -> (str, str) {
+    let v = wrap(mut p, n)
+    let chosen = ""
+    for k in 1..10_000u64 {
+        let name = "temp$k"
+        let key = p.vm.key(name)
+        if p.vm.own_slot(p.vm.global, key).is_none() {
+            let desc = js.Desc.data(v, js.WRITABLE | js.ENUMERABLE | js.CONFIGURABLE)
+            let _ = try js.define_own(mut p, p.vm.global, key, desc)
+            chosen = name
+            break
+        }
+    }
+    (chosen, on_one_line(mut p, v))
 }
 
 priv fn typed_select(mut p: page.Page, all: bool, a: js.Args) -> js.Value fails { js.Throw } {
@@ -140,32 +165,62 @@ priv fn numeral(x: f32) -> str { if x.is_finite() { js.number_text((x.to_f64() *
 
 priv fn points_told(all: Vec<(f32, f32)>) -> str { "[${std.text.join(["[${numeral(x.0)},${numeral(x.1)}]" for x in all], ",")}]" }
 
-/// Where an element is in the view, as JSON: its `name` and size, and the corners of what its margin, its border, its padding and its content reach to.
-/// One on several lines has only the corners of each `piece`, and one that nobody sees has none.
-pub fn place_told(mut p: page.Page, n: dom.NodeId) -> str {
-    // For a text the element around it.
+/// Transformed 4-box quads (margin, border, padding, content) or multi-line piece quads in layout-viewport CSS coordinates.
+pub struct BoxQuads {
+    pub width: f32
+    pub height: f32
+    pub sides: Vec<Vec<(f32, f32)>> = []
+    pub pieces: Vec<Vec<(f32, f32)>> = []
+}
+
+/// Computes exact transformed box quads for `n` (shared by `place_told` and native `overlay.blood`).
+pub fn box_quads(mut p: page.Page, n: dom.NodeId) -> Option<BoxQuads> {
     let at = if p.dom.is_element(n) { n } else { p.dom.parent_element(n) }
-    if at.is_none() { return "{}" }
-    let head = "{\"name\":${json(name_of(p, at))}"
-    let .Some(x) = boxed(mut p, at) else { return "$head}" }
+    if at.is_none() { return .None }
+    let x = boxed(mut p, at)?
     let b = box_of(p, at)
     if b.is_none() || x.pieces > 1 {
-        let (left, top) = view_place(p)
-        let all = [points_told([(r.x - left, r.y - top), (r.x + r.w - left, r.y - top), (r.x + r.w - left, r.y + r.h - top), (r.x - left, r.y + r.h - top)]) for r in rects(mut p, at)]
-        return "$head,\"width\":${numeral(x.area.w)},\"height\":${numeral(x.area.h)},\"pieces\":[${std.text.join(all[..std.num.min(all.len(), 200)].to_vec(), ",")}]}"
+        let (sx, sy) = page_scroll(p)
+        let (left, top) = (sx.to_f32(), sy.to_f32())
+        let all = rects(mut p, at)
+        let pieces: Vec<Vec<(f32, f32)>> = []
+        for i in 0..std.num.min(all.len(), 200) {
+            let r = all[i]
+            pieces.push([(r.x - left, r.y - top), (r.x + r.w - left, r.y - top), (r.x + r.w - left, r.y + r.h - top), (r.x - left, r.y + r.h - top)])
+        }
+        return .Some(BoxQuads { width: x.area.w, height: x.area.h, pieces })
     }
-    // The tree has its sizes as they are with `zoom`.
     let z = zoom_of(p, at)
     let (w, h) = (x.width + x.padding.left + x.padding.right + x.border.left + x.border.right, x.height + x.padding.top + x.padding.bottom + x.border.top + x.border.bottom)
-    let out: Vec<str> = []
+    let sides: Vec<Vec<(f32, f32)>> = []
     let e = css.Edges { top: -x.margin.top, right: -x.margin.right, bottom: -x.margin.bottom, left: -x.margin.left }
     let none = css.Edges { top: 0.0f32, right: 0.0f32, bottom: 0.0f32, left: 0.0f32 }
     for more in [none, css.Edges { top: x.margin.top, right: x.margin.right, bottom: x.margin.bottom, left: x.margin.left }, x.border, x.padding] {
         e = css.Edges { top: e.top + more.top, right: e.right + more.right, bottom: e.bottom + more.bottom, left: e.left + more.left }
         let corners: Vec<(f32, f32)> = [(e.left * z, e.top * z), ((w - e.right) * z, e.top * z), ((w - e.right) * z, (h - e.bottom) * z), (e.left * z, (h - e.bottom) * z)]
-        out.push(points_told(p.tree.points_of(p.dom, p.css, b, corners)))
+        sides.push(p.tree.points_of(p.dom, p.css, b, corners))
     }
-    "$head,\"width\":${numeral(w)},\"height\":${numeral(h)},\"sides\":[${std.text.join(out, ",")}]}"
+    .Some(BoxQuads { width: w, height: h, sides })
+}
+
+/// Where an element is in the view, as JSON: its `name` and size, and the corners of what its margin, its border, its padding and its content reach to.
+/// One on several lines has only the corners of each `piece`, and one that nobody sees has none.
+pub fn place_told(mut p: page.Page, n: dom.NodeId) -> str {
+    let at = if p.dom.is_element(n) { n } else { p.dom.parent_element(n) }
+    if at.is_none() { return "{}" }
+    let head = "{\"name\":${json(name_of(p, at))}"
+    let .Some(q) = box_quads(mut p, at) else { return "$head}" }
+    if !q.pieces.is_empty() {
+        let seen = p.shows()
+        let all = if seen.x != 0.0 || seen.y != 0.0 {
+            [points_told([(pt.0 - seen.x, pt.1 - seen.y) for pt in pts]) for pts in q.pieces]
+        } else {
+            [points_told(pts) for pts in q.pieces]
+        }
+        return "$head,\"width\":${numeral(q.width)},\"height\":${numeral(q.height)},\"pieces\":[${std.text.join(all, ",")}]}"
+    }
+    let out = [points_told(pts) for pts in q.sides]
+    "$head,\"width\":${numeral(q.width)},\"height\":${numeral(q.height)},\"sides\":[${std.text.join(out, ",")}]}"
 }
 
 /// Where the view of a frame has its corner, and where a step to the right and one down lead from there.

@@ -309,6 +309,10 @@ fn Page.awaits_film(mut p: Page) -> bool {
 
 /// Before a picture of the page: whether the film below it can still be there, and where.
 fn Page.settle_below(mut p: Page) -> Option<Hole> {
+    if p.tools.overlay.active {
+        p.raise_below()
+        return .None
+    }
     p.films.below.frame = dom.NONE
     if !p.films.below.shows { return if p.children.all.find_index({ c => c.shine is .Through(_) }) is .Some(i) { p.hole_in(i) } else { .None } }
     let at = p.films.of(p.films.below.node)

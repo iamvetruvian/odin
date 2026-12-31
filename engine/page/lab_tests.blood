@@ -51,6 +51,8 @@ struct Lab {
     pointer: str = ""
     /// `Out.Tools`
     tools: Vec<(u32, str)> = []
+    /// Raw byte replies from `Out.Tools` (`.Bytes`).
+    tools_bytes: Vec<(u32, Vec<u8>)> = []
     /// `Out.Cast`
     given: Vec<CastPart> = []
     /// Frames of the same origin come into this process.
@@ -547,7 +549,10 @@ fn Lab.hear(mut l: Lab) {
                 .Dirty(bits) => l.tools.push((id, "dirty:$bits"))
                 .Ok => l.tools.push((id, "{}"))
                 .Err(e) => l.tools.push((id, "{\"error\":${std.json.Value.Str(e).encode()}}"))
-                .Bytes(b) => l.tools.push((id, "bytes:${b.len()}"))
+                .Bytes(b) => {
+                    l.tools_bytes.push((id, b.clone()))
+                    l.tools.push((id, "bytes:${b.len()}"))
+                }
             }
             .Took { ask, used } => l.said.push("took $ask ${if used is .Some(x) { "$x" } else { "soon" }}")
             .Cursor { look, own, at } => l.pointer = "${css.Cursor.name(look.to_u64())} ${own.across}x${if own.across == 0 { 0 } else { own.pixels.len() / own.across.to_u64() }} at ${at.0} ${at.1}"

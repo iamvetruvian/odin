@@ -181,7 +181,7 @@ priv fn Css.may_go_on(c: Css, name: str) -> bool { name.starts_with("--") || c.f
 priv fn Cascade.gained(mut k: Cascade, mut c: Css, d: dom.Dom, n: dom.NodeId, pseudo: Pseudo, rank: u64, b: Block) -> Gained {
     let (number, x) = (rank & (1 << ATTRIBUTE | ORDER_MASK), Cx.new(Style.initial(), k.scratch.view))
     x.quirks = k.scratch.quirks
-    if rank >> ATTRIBUTE & 1 == 1 {
+    if rank >> ATTRIBUTE & 1 == 1 && b.sheet == ATTRS {
         // What isn't valid in there is only in its text.
         let (s, text) = (Sheet.new(c.base), k.sheets[ATTRS].texts[b.text].clone())
         let own = x.read_decls(mut c, mut s, text)
@@ -196,7 +196,8 @@ priv fn Cascade.gained(mut k: Cascade, mut c: Css, d: dom.Dom, n: dom.NodeId, ps
     if !fits.any({ x => x }) { fits = Vec.filled(fits.len(), true) }
     let (at, bytes) = (k.sheets[b.sheet].written_in(r.to_u32()), k.sheets[b.sheet].bytes_of(r.to_u32()))
     let (decls, claims) = k.sheets[b.sheet].claims_in(mut c, mut x, b.text, at, b.decls, bytes)
-    Gained { block: number, rank: plain_rank(rank), decls, it: Applied { by: if rank >> LEVEL is BROWSER | BROWSER_IMPORTANT { .Browser } else { .Rule }, sheet: b.sheet, rule: r.to_u32(), fits, claims } }
+    let sort_rank = if k.hide_sheet != 0 && b.sheet == k.hide_sheet { std.u64.MAX - 1 } else { plain_rank(rank) }
+    Gained { block: number, rank: sort_rank, decls, it: Applied { by: if rank >> LEVEL is BROWSER | BROWSER_IMPORTANT { .Browser } else { .Rule }, sheet: b.sheet, rule: r.to_u32(), fits, claims } }
 }
 
 /// The rank that the declarations of the same block have which aren't important.

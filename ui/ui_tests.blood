@@ -1306,24 +1306,25 @@ priv fn devtools_told(news: [str], keys: [str] = [], extra_answers: [(str, str)]
     (asked, loaded, wrong, shows)
 }
 
-test "about:devtools core stays under 35 KB JS, lazy-loads modules, and handles commands, crash banner, and shortcuts" {
+test "about:devtools core stays under 35 KB JS, elements under 28 KB JS, lazy-loads modules, and handles commands, crash banner, and shortcuts" {
     assert odin.devtools.core_js_len() > 0 && odin.devtools.core_js_len() <= 35 * 1024
-    // Attaching Elements loads only `elements`.
+    assert odin.devtools.elements_js_len() > 0 && odin.devtools.elements_js_len() <= 28 * 1024
+    // Attaching Elements loads `elements` and its `styles` sub-pane.
     let attach = "{\"name\":\"tools.attach\",\"data\":{\"tab\":4,\"panel\":\"elements\",\"dock\":\"right\"}}"
     let (_, loaded_el, wrong_el, _) = devtools_told([attach.clone()])
-    assert wrong_el == "" && loaded_el == ["elements"]
+    assert wrong_el == "" && loaded_el == ["elements", "styles"]
     // Pressing Esc opens the Split Console drawer and lazy-loads `console`.
     let (_, loaded_con, wrong_con, _) = devtools_told([attach.clone()], ["Esc"])
-    assert wrong_con == "" && loaded_con == ["elements", "console"]
+    assert wrong_con == "" && loaded_con == ["elements", "styles", "console"]
     // Pressing F1 opens Settings modal and lazy-loads `settings`.
     let (_, loaded_set, wrong_set, _) = devtools_told([attach.clone()], ["F1"])
-    assert wrong_set == "" && loaded_set == ["elements", "settings"]
+    assert wrong_set == "" && loaded_set == ["elements", "styles", "settings"]
     // Opening Network loads only `network`.
     let (_, loaded_net, wrong_net, _) = devtools_told(["{\"name\":\"tools.attach\",\"data\":{\"tab\":4,\"panel\":\"network\",\"dock\":\"bottom\"}}"])
     assert wrong_net == "" && loaded_net == ["network"]
     // Command Menu `?` shows help and Esc closes the modal without opening the drawer.
     let (_, loaded_cmd, wrong_cmd, shows_cmd) = devtools_told([attach.clone()], ["Ctrl+Shift+P", "?", "Esc"])
-    assert wrong_cmd == "" && loaded_cmd == ["elements"] && !shows_cmd.contains("Close drawer")
+    assert wrong_cmd == "" && loaded_cmd == ["elements", "styles"] && !shows_cmd.contains("Close drawer")
     // Dirty counter update and tab crash banner render via textContent.
     let (_, _, wrong_dirty, shows_dirty) = devtools_told([attach.clone(), "{\"name\":\"tools.dirty\",\"data\":{\"tab\":4,\"bits\":2,\"errors\":3,\"warnings\":2,\"issues\":1}}"])
     assert wrong_dirty == "" && shows_dirty.contains("3") && shows_dirty.contains("2")
@@ -1339,12 +1340,44 @@ test "about:devtools core stays under 35 KB JS, lazy-loads modules, and handles 
     }
 }
 
-test "the interface delegates Inspect to ui.tools.inspect and forwards passive #glass events" {
+test "the interface delegates Inspect to ui.tools.inspect, retires legacy #marks, and forwards #glass pick and Shift-drag events" {
+    assert !INTERFACE.contains("id=\"marks\"") && !INTERFACE.contains("set_marks") && !INTERFACE.contains("tools_mark")
     let t = odin.Tab { id: 4, page: 1, live: 1, url: "https://a.example/", title: "A", session: Map.new(), told: Set.new() }
     let state = "{\"name\":\"state\",\"data\":${describe(0, [t], [], 4, false, false, false, [])}}"
-    let (asked, wrong, _) = interface_told([state, "{\"name\":\"tools_glass\",\"data\":{\"on\":true,\"tab\":4}}"], [], [], 1000.0, "", 1, .Some((120.0, 200.0)))
+    let (asked, wrong, _) = interface_told([state.clone(), "{\"name\":\"tools_glass\",\"data\":{\"on\":true,\"tab\":4}}"], [], [], 1000.0, "", 1, .Some((120.0, 200.0)))
     assert wrong == "" && asked.any({ x => x.contains("ui.tools.glass_event") })
     assert INTERFACE.contains("ui.tools.inspect") && !INTERFACE.contains("open_tools")
+    // Area drag mode emits drag_move and drag_end with x0, y0, x, y.
+    let (drag_asked, drag_wrong, _) = interface_told([state, "{\"name\":\"tools_glass\",\"data\":{\"on\":true,\"tab\":4,\"mode\":\"area\"}}"], [], [(10.0, 20.0), (80.0, 90.0)], 500.0)
+    assert drag_wrong == "" && drag_asked.any({ x => x.contains("\"drag_move\"") && x.contains("\"x0\":10") }) && drag_asked.any({ x => x.contains("\"drag_end\"") && x.contains("\"x\":80") })
+}
+
+test "Elements Pro UI renders adorners, breadcrumbs, Copy submenu, search, hide, undo/redo, store global, and glass overlay RPCs" {
+    let rows_reply = quote("{\"version\":\"1.0\",\"url\":\"https://a.example/\",\"count\":2,\"from\":0,\"picked\":0,\"frames\":[],\"rows\":[{\"node\":\"2.0\",\"depth\":0,\"kind\":\"element\",\"name\":\"div\",\"attrs\":[[\"id\",\"box\",false]],\"hides\":false,\"opens\":false,\"open\":false,\"adorners\":[{\"kind\":\"grid\"},{\"kind\":\"ad\",\"url\":\"https://1rx.io/a.js\"}]},{\"node\":\"3.0\",\"depth\":0,\"kind\":\"element\",\"name\":\"p\",\"attrs\":[],\"hides\":false,\"opens\":false,\"open\":false}]}")
+    let pick_reply = quote("{\"node\":\"2.0\",\"row\":0,\"breadcrumbs\":[{\"node\":\"1.0\",\"label\":\"body\",\"kind\":\"element\"},{\"node\":\"2.0\",\"label\":\"div#box\",\"kind\":\"element\"}]}")
+    let find_reply = quote("{\"total\":1,\"matches\":[{\"frame\":\"\",\"node\":\"3.0\"}]}")
+    let store_reply = quote("{\"name\":\"temp1\",\"text\":\"div#box\"}")
+    let attach = "{\"name\":\"tools.attach\",\"data\":{\"tab\":4,\"panel\":\"elements\",\"dock\":\"right\"}}"
+    let (asked, loaded, wrong, shows) = devtools_told(
+        [attach, "{\"name\":\"tools.glass\",\"data\":{\"kind\":\"move\",\"tab\":4,\"x\":10,\"y\":12}}", "{\"name\":\"tools.glass\",\"data\":{\"kind\":\"drag_move\",\"tab\":4,\"x0\":5,\"y0\":6,\"x\":45,\"y\":56}}"],
+        [],
+        [
+            ("\"tools.dom.rows\"", rows_reply),
+            ("\"tools.dom.pick\"", pick_reply),
+            ("\"tools.dom.find_all\"", find_reply),
+            ("\"tools.dom.store_global\"", store_reply),
+            ("\"tools.dom.at\"", quote("{\"node\":\"2.0\"}")),
+            ("\"tools.overlay.hover\"", quote("{\"bounds\":null,\"hud\":null}")),
+        ],
+    )
+    assert wrong == "" && loaded.contains("elements") && loaded.contains("styles")
+    assert shows.contains("grid") && shows.contains("ad") && shows.contains("div#box")
+    assert asked.any({ x => x.contains("\"tools.overlay.hover\"") })
+    assert asked.any({ x => x.contains("\"tools.overlay.area\"") })
+    assert odin.devtools.part_source("elements") is .Some(el_src)
+        && el_src.contains("Copy ▸") && el_src.contains("Store as global variable")
+        && el_src.contains("op:'undo'") && el_src.contains("op:'redo'") && el_src.contains("op:'remove'")
+        && el_src.contains("ask('hide'") && el_src.contains("find_all") && el_src.contains("setPointerCapture")
 }
 
 test "an agent comes in by a click on the question, but not by one that came for something else, and nobody loses the keyboard" {

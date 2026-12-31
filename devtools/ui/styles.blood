@@ -1,0 +1,166 @@
+/// Lazy Styles, Computed, and Box Model sub-pane split out of `elements.blood` (`SPEC-02` / `SPEC-03`).
+/// Auto-loaded when Elements mounts; strictly `textContent`-only with native Blood overlay hover.
+namespace odin.devtools
+
+const PART_STYLES: str = r##"
+const { make, rpc, overlay } = ctx
+const parseJson = txt => { try { return typeof txt === 'string' ? JSON.parse(txt) : txt } catch { return {} } }
+const askStyles = (tab, method, frame, params = {}) => rpc(`tools.styles.${method}`, { tab, frame, ...params }).then(parseJson)
+const COLOR = /#(?:[0-9a-f]{8}|[0-9a-f]{6}|[0-9a-f]{3,4})\b|\b(?:rgb|hsl|hwb|lab|lch|oklab|oklch|color)a?\([^()]*\)/gi
+const textOf = c => c.name ? `${c.name}: ${c.value}${c.important ? ' !important' : ''}` : ''
+
+const css = document.createElement('style')
+css.textContent = `
+.el-looks { padding: 0; font-family: var(--code); user-select: text; }
+.el-rule { padding: 6px 10px; border-bottom: 1px solid var(--line); }
+.el-rule .from { float: right; max-width: 55%; margin-left: 8px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--soft); }
+.el-claim { position: relative; padding-left: 26px; text-indent: -12px; }
+.el-claim input[type=checkbox] { position: absolute; left: 0; top: 3px; width: 11px; height: 11px; margin: 0; accent-color: var(--soft); }
+.el-claim .key { color: var(--key); }
+.el-claim.lost > span, .el-claim.off > span { text-decoration: line-through; opacity: .65; }
+.el-rule .add { margin-left: 6px; color: var(--soft); }
+.el-box { display: grid; place-items: center; width: fit-content; margin: 10px auto; color: #1d1d1d; text-align: center; }
+.el-box div { position: relative; padding: 18px 30px; border: 1px dashed rgba(0,0,0,.35); }
+.el-box .margin { background: #f0c79a; } .el-box .border { background: #f1dd9b; }
+.el-box .padding { background: #bcd9ae; } .el-box .content { min-width: 80px; padding: 4px 8px; background: #a9c9ea; }
+.el-box b, .el-box i { position: absolute; font: 10px/13px var(--code); }
+.el-box b { left: 4px; top: 2px; opacity: .7; }
+.el-box i:nth-of-type(1) { top: 2px; left: 0; right: 0; } .el-box i:nth-of-type(3) { bottom: 2px; left: 0; right: 0; }
+.el-box i:nth-of-type(2), .el-box i:nth-of-type(4) { top: calc(50% - 6px); width: 28px; }
+.el-box i:nth-of-type(2) { right: 1px; } .el-box i:nth-of-type(4) { left: 1px; }
+.el-computed { padding: 2px 10px; } .el-computed .key { color: var(--key); }
+`
+document.head.append(css)
+
+let looksEl = null, filterEl = null, allBtn = null, rulesBtn = null, compBtn = null
+let state = { tab: 0, picked: null, looks: null, looksText: '', looksPart: 'rules', allLooks: false }
+let onPickNode = null, writes = null
+
+function writeOver(old, label, text, [from, to], onDone) {
+  const e = make(text.includes('\n') ? 'textarea' : 'input', { className: 'el-writes', value: text, ariaLabel: label, spellcheck: false, autocomplete: 'off' })
+  const end = val => { if (writes === e) { writes = null; ctx.registerCancelEdit(null); onDone(val) } }
+  e.oninput = () => { if (!text.includes('\n')) e.style.width = `calc(${e.value.length + 1}ch + 8px)` }
+  e.onblur = () => end(e.value)
+  e.onkeydown = ev => {
+    ev.stopPropagation()
+    if (ev.key === 'Enter' && (!text.includes('\n') || ev.ctrlKey || ev.metaKey) || ev.key === 'Tab') { end(e.value); ev.preventDefault() }
+    else if (ev.key === 'Escape') { end(null); ev.preventDefault() }
+    else if (/^Arrow(Up|Down)$/.test(ev.key)) {
+      for (const m of e.value.matchAll(/(?<![\w#.])-?(?:\d*\.)?\d+/g)) {
+        if (m.index > e.selectionStart || m.index + m[0].length < e.selectionStart) continue
+        e.setRangeText(`${+(+m[0] + (ev.shiftKey ? 10 : ev.altKey ? 0.1 : 1) * (ev.key === 'ArrowUp' ? 1 : -1)).toFixed(4)}`, m.index, m.index + m[0].length, 'select')
+        e.oninput(); break
+      }
+      ev.preventDefault()
+    }
+  }
+  writes = e
+  ctx.registerCancelEdit(() => { if (writes === e) { end(null); return true } return false })
+  old.replaceWith(e)
+  if (!text.includes('\n')) e.style.width = `calc(${text.length + 1}ch + 8px)`
+  e.focus(); e.setSelectionRange(from, to)
+}
+
+function valueView(value) {
+  const e = make('span', {}), pts = value.split(COLOR), cols = value.match(COLOR) || []
+  pts.forEach((t, i) => {
+    e.append(t)
+    if (cols[i]) e.append(make('i', { className: 'swatch', style: `background-color:${cols[i]}` }), cols[i])
+  })
+  return e
+}
+
+async function readLooks(tabId, picked) {
+  if (!picked?.node || !looksEl || ctx.isWorker) return
+  state.tab = tabId; state.picked = picked
+  const txt = await rpc('tools.styles.get', { tab: tabId, frame: picked.frame, node: picked.node }).catch(() => '{}')
+  if (tabId !== ctx.activeTab || state.picked?.node !== picked.node || state.picked?.frame !== picked.frame || txt === state.looksText) return
+  state.looksText = txt; state.looks = parseJson(txt); draw()
+}
+
+function draw() {
+  if (!looksEl || writes) return
+  const d = state.looks, words = (filterEl?.value || '').trim().toLowerCase()
+  if (allBtn) allBtn.hidden = state.looksPart !== 'computed'
+  if (rulesBtn) rulesBtn.setAttribute('aria-pressed', state.looksPart === 'rules')
+  if (compBtn) compBtn.setAttribute('aria-pressed', state.looksPart === 'computed')
+  if (!d?.own || !state.picked) { looksEl.replaceChildren(); return }
+  const out = []
+  if (state.looksPart === 'computed') {
+    if (!words && d.box) {
+      const b = d.box
+      const side = (n, s, inner) => make('div', { className: n }, make('b', { textContent: n }), ...s.map(x => make('i', { textContent: x || '–' })), inner)
+      const box = make('div', { className: 'el-box' }, side('margin', b.margin, side('border', b.border, side('padding', b.padding, make('div', { className: 'content', textContent: `${b.width} × ${b.height}` })))))
+      box.onmouseenter = () => overlay('hover', { frame: state.picked.frame, node: state.picked.node })
+      box.onmouseleave = () => overlay('clear', {})
+      out.push(box)
+    } else if (!words) out.push(make('div', { className: 'el-computed soft', textContent: `No box: ${d.why}` }))
+    for (const [k, v, u] of d.computed || []) if (words ? `${k}: ${v}`.toLowerCase().includes(words) : state.allLooks || !u) out.push(make('div', { className: 'el-computed' }, make('span', { className: 'key', textContent: k }), ': ', valueView(v)))
+  } else {
+    const addRule = (r, node) => {
+      const claims = (r.claims || []).filter(c => !words || `${c.name}: ${c.value}`.toLowerCase().includes(words))
+      if (!claims.length && (words || !r.key)) return
+      const e = make('div', { className: 'el-rule' }), head = make('div', {})
+      if (r.url) head.append(make('span', { className: 'from', textContent: `${r.url.split('/').pop() || r.url}:${r.line}` }))
+      for (const a of r.around || []) e.append(make('div', { className: 'soft', textContent: a }))
+      if (r.by === 'style') head.append('style attribute')
+      else if (r.by === 'attributes') head.append('attributes')
+      else (r.selectors || []).filter(s => s[1] || r.by !== 'browser').forEach(([s, ok], i) => head.append(i ? ', ' : '', make('span', { className: ok ? '' : 'soft', textContent: s })))
+      head.append(' {'); e.append(head)
+      for (const c of claims) {
+        const line = make('div', { className: `el-claim${c.fate === 'counts' ? '' : c.fate === 'off' ? ' off' : ' lost'}` },
+          make('span', {}, make('span', { className: 'key', textContent: c.name }), ': ', valueView(c.value), c.important ? ' !important' : '', ';'))
+        if (r.key && c.whole) {
+          const tab = ctx.activeTab, frame = state.picked.frame
+          const tick = make('input', { type: 'checkbox', checked: c.fate !== 'off', ariaLabel: textOf(c) })
+          tick.onchange = () => askStyles(tab, 'declare', frame, { node, key: r.key, from: c.from, to: c.to, text: textOf(c), off: !tick.checked }).then(() => readLooks(tab, state.picked))
+          line.prepend(tick)
+          line.lastChild.onclick = () => writeOver(line.lastChild, c.name, textOf(c), [c.name.length + 2, textOf(c).length], val => {
+            if (val !== null && val !== textOf(c)) askStyles(tab, 'declare', frame, { node, key: r.key, from: c.from, to: c.to, text: val, off: false }).then(() => readLooks(tab, state.picked))
+            else draw()
+          })
+        }
+        e.append(line)
+      }
+      const end = make('div', { className: 'soft', textContent: '}' })
+      if (r.key && !words) {
+        const at = r.claims?.at(-1)?.to ?? 0
+        end.append(make('button', { type: 'button', className: 'add', textContent: '+ Add', onclick: () => {
+          const slot = make('span', { textContent: '' }); end.before(make('div', { className: 'el-claim' }, slot))
+          writeOver(slot, 'New declaration', '', [0, 0], val => {
+            if (val?.trim()) askStyles(ctx.activeTab, 'declare', state.picked.frame, { node, key: r.key, from: at, to: at, text: val, off: false }).then(() => readLooks(ctx.activeTab, state.picked))
+            else draw()
+          })
+        } }))
+      }
+      e.append(end); out.push(e)
+    }
+    for (const r of d.own) addRule(r, d.node)
+    for (const [name, rs] of d.parts || []) { out.push(make('h3', { textContent: name })); for (const r of rs) addRule(r, d.node) }
+    for (const [node, name, rs] of d.from || []) {
+      out.push(make('h3', {}, 'Inherited from ', make('button', { type: 'button', textContent: name, style: 'color:var(--tag)', onclick: () => onPickNode?.(state.picked.frame, node, true) })))
+      for (const r of rs) addRule(r, node)
+    }
+  }
+  looksEl.replaceChildren(...(out.length ? out : [make('div', { className: 'el-computed soft', textContent: 'No rules' })]))
+}
+
+function mount(container, opts = {}) {
+  onPickNode = opts.onPickNode || null
+  looksEl = make('div', { className: 'tools-shows el-looks', tabIndex: 0 })
+  filterEl = make('input', { placeholder: 'Filter styles', ariaLabel: 'Filter styles', spellcheck: false, autocomplete: 'off' })
+  filterEl.oninput = draw
+  allBtn = make('button', { type: 'button', textContent: 'All', 'aria-pressed': state.allLooks, hidden: state.looksPart !== 'computed', onclick: () => { state.allLooks = !state.allLooks; allBtn.setAttribute('aria-pressed', state.allLooks); draw() } })
+  rulesBtn = make('button', { type: 'button', textContent: 'Rules', 'aria-pressed': state.looksPart === 'rules', onclick: () => { state.looksPart = 'rules'; draw() } })
+  compBtn = make('button', { type: 'button', textContent: 'Computed', 'aria-pressed': state.looksPart === 'computed', onclick: () => { state.looksPart = 'computed'; draw() } })
+  container.replaceChildren(make('div', { className: 'tools-line' }, rulesBtn, compBtn, allBtn, make('span', { className: 'gap' }), filterEl), looksEl)
+  draw()
+}
+
+return {
+  mount,
+  update: (tab, picked) => readLooks(tab, picked),
+  refresh: tab => { if (state.picked) { state.looksText = ''; readLooks(tab, state.picked) } },
+  clear: () => { state.picked = null; state.looks = null; state.looksText = ''; if (looksEl) looksEl.replaceChildren() },
+}
+"##

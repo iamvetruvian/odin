@@ -68,6 +68,8 @@ pub struct Tab {
     tools_issues: u32 = 0
     /// The page or the frame in which the user picked something there last, or 0.
     picked_in: u32 = 0
+    /// The page or OOPIF currently holding a transient native Blood overlay for this tab, or 0.
+    tools_overlay_page: u32 = 0
     /// Where places in scripts that messages name come from: `page.Out.Traced`.
     traces: Map<str, str> = Map.new()
     /// Dialogs, refusals and crashes that whoever gives commands hasn't heard of yet.

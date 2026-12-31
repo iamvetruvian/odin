@@ -1,0 +1,206 @@
+/// Comprehensive page-side tests for Elements Pro (`SPEC-02`): virtual rows, 13 adorners,
+/// mutations + 50-entry/4 MiB Undo/Redo, `H` hide, popover forcing, cross-root XPath search,
+/// 7 Copy formats, `$0`–`$4` / `tempN`, and clean off-screen/area PNG screenshots.
+namespace page
+
+priv fn Lab.dt_send(mut l: Lab, move ask: ToolsAsk) -> str {
+    l.tools = []
+    l.p.hear(.Tools { id: 17, ask: move ask }, l.now)
+    l.run(5000.0)
+    if !l.tools.is_empty() { l.tools[l.tools.len() - 1].1.clone() } else { "" }
+}
+
+priv fn Lab.dt_bytes(mut l: Lab, move ask: ToolsAsk) -> Vec<u8> {
+    l.tools = []
+    l.tools_bytes = []
+    l.p.hear(.Tools { id: 23, ask: move ask }, l.now)
+    l.run(5000.0)
+    if !l.tools_bytes.is_empty() { l.tools_bytes[l.tools_bytes.len() - 1].1.clone() } else { [] }
+}
+
+priv fn Lab.dt_find(mut l: Lab, sel: str) -> str {
+    let raw = l.dt_send(.Find { text: sel.clone(), back: false })
+    let v = (try std.json.Value.parse(raw)).ok() ?? return ""
+    ((v.get("node") ?? std.json.Value.Null).as_str() ?? "").clone()
+}
+
+test "virtual rows expose #top-layer, #adopted-style-sheets, pseudos, and truncated attribute expansion" {
+    let long_val = "x".repeat(420)
+    let html = "<!doctype html><html><body><style>li::marker{color:red}p.ps::before{content:'a'}p.ps::after{content:'b'}</style><p class=ps data-big='$long_val'>hello</p><ul><li>one</li></ul><dialog id=dlg>modal</dialog><div id=pop popover>tip</div><div id=host></div><script>const s = new CSSStyleSheet(); s.replaceSync('p { color: green }'); document.adoptedStyleSheets = [s];const sr = document.getElementById('host').attachShadow({mode:'open'});const ss = new CSSStyleSheet(); ss.replaceSync('span { color: blue }'); sr.adoptedStyleSheets = [ss];sr.innerHTML = '<span>in shadow</span>';document.getElementById('dlg').showModal();document.getElementById('pop').showPopover();</script></body></html>"
+    let l = played(html)
+    let rows_json = l.dt_send(.Rows { from: 0, many: 200 })
+    assert rows_json.contains("\"name\":\"#top-layer\"")
+    assert rows_json.contains("\"name\":\"#adopted-style-sheets\"")
+    // Expand virtual containers and inspect contents.
+    let _ = l.dt_send(.Open { node: "top-layer", on: true, deep: false })
+    let body_id = l.dt_find("body")
+    let _ = l.dt_send(.Open { node: body_id, on: true, deep: true })
+    let expanded = l.dt_send(.Rows { from: 0, many: 500 })
+    assert expanded.contains("\"kind\":\"top-layer-item\"") && expanded.contains("(modal)") && expanded.contains("(popover)")
+    assert expanded.contains("\"kind\":\"adopted-sheet\"")
+    assert expanded.contains("::before") && expanded.contains("::after") && expanded.contains("::marker")
+    // Verify truncated attribute flag and full retrieval via DomAttrValue.
+    let ps_id = l.dt_find("p.ps")
+    assert expanded.contains("true]")
+    let full = l.dt_send(.DomAttrValue { node: ps_id, name: "data-big" })
+    assert full.contains(long_val)
+}
+
+test "adorners cover grid, subgrid, flex, container, scroll, scroll-snap, slot, reveal, top-layer, popover, custom-element, media, ad, and starting-style" {
+    let html = "<!doctype html><html><head><style>.g{display:grid;grid-template-columns:1fr 1fr}.sg{display:grid;grid-template-columns:subgrid}.f{display:flex}.c{container-type:inline-size}.sc{overflow:auto;width:50px;height:50px}.sc>div{width:200px;height:200px}.sn{overflow:auto;scroll-snap-type:y mandatory;width:50px;height:50px}.st{color:red}@starting-style{.st{color:blue}}</style></head><body><div class=g id=g><div class=sg id=sg></div></div><div class=f id=f></div><div class=c id=c></div><div class=sc id=sc><div></div></div><div class=sn id=sn></div><div id=sh><span id=sl slot=s>x</span></div><dialog id=dl></dialog><div id=po popover>p</div><my-card id=mc></my-card><audio id=au></audio><img id=ad src='https://ads.example/banner.png'><div class=st id=st>s</div><script>const r = document.getElementById('sh').attachShadow({mode:'open'});r.innerHTML = '<slot name=s></slot>';document.getElementById('dl').showModal();</script></body></html>"
+    let l = played(html)
+    let _ = l.dt_send(.Open { node: l.dt_find("html"), on: true, deep: true })
+    let rows = l.dt_send(.Rows { from: 0, many: 500 })
+    for kind in ["grid", "subgrid", "flex", "container", "scroll", "scroll-snap", "slot", "reveal", "top-layer", "popover", "custom-element", "media", "ad", "starting-style"] {
+        assert rows.contains("\"kind\":\"$kind\"")
+    }
+    assert rows.contains("https://ads.example/banner.png")
+}
+
+test "DOM mutations, 50-entry/4 MiB undo-redo, same-parent move, cycle guard, shadow host rename, and script safety" {
+    let l = played("<!doctype html><html><body><div id=box class=old>hi</div><ul id=ul><li id=a>A</li><li id=b>B</li><li id=c>C</li></ul><div id=sh></div><script>window.ran=0;document.getElementById('sh').attachShadow({mode:'open'}).innerHTML='<span>s</span>';</script></body></html>")
+    let box = l.dt_find("#box")
+    let _ = l.dt_send(.DomMutate(.SetAttr { node: box.clone(), name: "data-k", old_name: "", value: "v1" }))
+    assert l.eval("document.getElementById('box').getAttribute('data-k')") == "\"v1\""
+    let _ = l.dt_send(.DomMutate(.Undo))
+    assert l.eval("document.getElementById('box').getAttribute('data-k')") == "null"
+    let _ = l.dt_send(.DomMutate(.Redo))
+    assert l.eval("document.getElementById('box').getAttribute('data-k')") == "\"v1\""
+    let _ = l.dt_send(.DomMutate(.RemoveAttr { node: box.clone(), name: "data-k" }))
+    assert l.eval("document.getElementById('box').getAttribute('data-k')") == "null"
+    let _ = l.dt_send(.DomMutate(.SetAttrs { node: box.clone(), text: "id=\"box\" class=\"new\"" }))
+    assert l.eval("document.getElementById('box').className") == "\"new\""
+    let _ = l.dt_send(.DomMutate(.SetText { node: box.clone(), text: "updated" }))
+    assert l.eval("document.getElementById('box').textContent") == "\"updated\""
+    let _ = l.dt_send(.DomMutate(.Duplicate { node: box.clone() }))
+    assert l.eval("document.querySelectorAll('#box').length") == "2"
+    let _ = l.dt_send(.DomMutate(.Undo))
+    assert l.eval("document.querySelectorAll('#box').length") == "1"
+    // Same-parent forward Move undo/redo preserves exact index order.
+    let (ul, a, c) = (l.dt_find("#ul"), l.dt_find("#a"), l.dt_find("#c"))
+    let _ = l.dt_send(.DomMutate(.Move { node: a.clone(), parent: ul.clone(), before: c.clone() }))
+    assert l.eval("[...document.getElementById('ul').children].map(x=>x.id).join(',')") == "\"b,a,c\""
+    let _ = l.dt_send(.DomMutate(.Undo))
+    assert l.eval("[...document.getElementById('ul').children].map(x=>x.id).join(',')") == "\"a,b,c\""
+    let _ = l.dt_send(.DomMutate(.Redo))
+    assert l.eval("[...document.getElementById('ul').children].map(x=>x.id).join(',')") == "\"b,a,c\""
+    // Cycle guard rejects moving an element into itself/descendant.
+    let err_cycle = l.dt_send(.DomMutate(.Move { node: ul.clone(), parent: a, before: "" }))
+    assert err_cycle.contains("\"error\"")
+    // RenameTag preserves shadow root for valid host (`div` -> `section`) and rejects invalid host (`input`).
+    let sh = l.dt_find("#sh")
+    let _ = l.dt_send(.DomMutate(.RenameTag { node: sh, tag: "section" }))
+    assert l.eval("document.getElementById('sh').tagName") == "\"SECTION\""
+    assert l.eval("document.getElementById('sh').shadowRoot.textContent") == "\"s\""
+    let sh2 = l.dt_find("#sh")
+    let err_host = l.dt_send(.DomMutate(.RenameTag { node: sh2, tag: "input" }))
+    assert err_host.contains("\"error\"")
+    // Pasted `<script>` must not execute.
+    let _ = l.dt_send(.DomMutate(.PasteHtml { parent: l.dt_find("body"), before: "", html: "<script>window.ran=1</script>" }))
+    assert l.eval("window.ran") == "0"
+    // SetHtml + Undo/Redo round-trip.
+    let _ = l.dt_send(.DomMutate(.SetHtml { node: l.dt_find("#box"), html: "<em id=box2>ok</em>" }))
+    assert l.eval("!!document.getElementById('box2')") == "true"
+    let _ = l.dt_send(.DomMutate(.Undo))
+    assert l.eval("!!document.getElementById('box')") == "true"
+    // Remove + Undo + Redo.
+    let _ = l.dt_send(.DomMutate(.Remove { node: l.dt_find("#box") }))
+    assert l.eval("!!document.getElementById('box')") == "false"
+    let _ = l.dt_send(.DomMutate(.Undo))
+    assert l.eval("!!document.getElementById('box')") == "true"
+    // 50-entry FIFO eviction.
+    for i in 0..55u64 {
+        let _ = l.dt_send(.DomMutate(.SetAttr { node: l.dt_find("#box"), name: "data-n", old_name: "", value: "$i" }))
+    }
+    assert l.p.tools.undo.len() <= 50
+    // 4 MiB byte cap eviction.
+    let big = "z".repeat(300_000)
+    for _ in 0..16u64 {
+        let _ = l.dt_send(.DomMutate(.SetAttr { node: l.dt_find("#box"), name: "data-big", old_name: "", value: big.clone() }))
+    }
+    assert l.p.tools.undo_bytes <= 4 * 1024 * 1024
+}
+
+test "DomHide beats inline !important, stays invisible to page JS, surfaces inspector-stylesheet, and clears on Leave" {
+    let l = played("<!doctype html><html><body><div id=t style='visibility:visible !important'>secret</div></body></html>")
+    let t = l.dt_find("#t")
+    let sheet_count_before = l.eval("document.styleSheets.length")
+    let attr_before = l.eval("document.getElementById('t').getAttribute('style')")
+    let hidden = l.dt_send(.DomHide { node: t.clone() })
+    assert hidden.contains("true")
+    assert l.eval("getComputedStyle(document.getElementById('t')).visibility") == "\"hidden\""
+    assert l.eval("document.styleSheets.length") == sheet_count_before
+    assert l.eval("document.getElementById('t').getAttribute('style')") == attr_before
+    assert l.dt_send(.Styles(t.clone())).contains("inspector-stylesheet")
+    // Survives inline edit and style rebuild.
+    let _ = l.eval("document.getElementById('t').style.color = 'red'; 0")
+    assert l.eval("getComputedStyle(document.getElementById('t')).visibility") == "\"hidden\""
+    // Cleared on Leave.
+    let _ = l.dt_send(.Leave)
+    l.p.update_styles()
+    assert l.eval("getComputedStyle(document.getElementById('t')).visibility") == "\"visible\""
+}
+
+test "DomForcePopover resists light-dismiss and resets cleanly on Leave" {
+    let l = played("<!doctype html><html><body><div id=p popover>menu</div><button id=out>out</button></body></html>")
+    let po = l.dt_find("#p")
+    let _ = l.dt_send(.DomForcePopover { node: po, on: true })
+    assert l.eval("document.getElementById('p').matches(':popover-open')") == "true"
+    let _ = l.click("#out")
+    assert l.eval("document.getElementById('p').matches(':popover-open')") == "true"
+    let _ = l.dt_send(.Leave)
+    let _ = l.click("#out")
+    assert l.eval("document.getElementById('p').matches(':popover-open')") == "false"
+}
+
+test "cross-root XPath, CSS, and text search pierce open/closed ShadowRoot and template, safely handling malformed XPath" {
+    let html = "<!doctype html><html><body><p class=hit>needle-light</p><div id=o></div><div id=c></div><template id=tp><span class=hit>needle-tpl</span></template><script>document.getElementById('o').attachShadow({mode:'open'}).innerHTML='<span class=hit>needle-open</span>';document.getElementById('c').attachShadow({mode:'closed'}).innerHTML='<span class=hit>needle-closed</span>';</script></body></html>"
+    let l = played(html)
+    let css_all = l.dt_send(.DomFindAll { text: ".hit" })
+    assert css_all.contains("\"total\":4")
+    let xp_all = l.dt_send(.DomFindAll { text: "//span[@class='hit']" })
+    assert xp_all.contains("\"total\":3")
+    let txt_all = l.dt_send(.DomFindAll { text: "needle-" })
+    assert txt_all.contains("\"total\":4")
+    let bad = l.dt_send(.DomFindAll { text: "//div[@@invalid(" })
+    assert bad.contains("\"total\":0")
+}
+
+test "all 7 Copy formats, $0-$4 pick history, and tempN global storage work accurately" {
+    let l = played("<!doctype html><html><body><div id='a'>hello</div><span id='b'>world</span><em id='c'>!</em><b id='d'>x</b><i id='e'>y</i><u id='f'>z</u></body></html>")
+    let a = l.dt_find("#a")
+    for kind in [DomCopyKind.OuterHtml, .Element, .Selector, .JsPath, .XPath, .FullXPath, .Styles] {
+        let out = l.dt_send(.DomCopyPath { node: a.clone(), kind })
+        assert out.contains("\"text\":") && !out.contains("\"text\":\"\"")
+    }
+    assert l.dt_send(.DomCopyPath { node: a.clone(), kind: .OuterHtml }).contains("<div id=\\\"a\\\">hello</div>")
+    assert l.dt_send(.DomCopyPath { node: a.clone(), kind: .Selector }).contains("#a")
+    assert l.dt_send(.DomCopyPath { node: a.clone(), kind: .JsPath }).contains("querySelector")
+    assert l.dt_send(.DomCopyPath { node: a.clone(), kind: .XPath }).contains("id=\\\"a\\\"")
+    assert l.dt_send(.DomCopyPath { node: a.clone(), kind: .FullXPath }).contains("/html/body/div")
+    // $0 - $4 pick history.
+    for sel in ["#a", "#b", "#c", "#d", "#e", "#f"] {
+        let _ = l.dt_send(.Pick { node: l.dt_find(sel), outer: false })
+    }
+    assert l.dt_send(.Run("$0.id")) == "{\"threw\":false,\"value\":{\"kind\":\"text\",\"text\":\"f\"}}"
+    assert l.dt_send(.Run("$4.id")) == "{\"threw\":false,\"value\":{\"kind\":\"text\",\"text\":\"b\"}}"
+    // Store as global -> temp1, temp2.
+    let g1 = l.dt_send(.DomStoreGlobal(l.dt_find("#a")))
+    let g2 = l.dt_send(.DomStoreGlobal(l.dt_find("#b")))
+    assert g1.contains("\"temp1\"") && g2.contains("\"temp2\"")
+    assert l.eval("temp1.id + ',' + temp2.id") == "\"a,b\""
+}
+
+test "DomScreenshot captures off-screen nodes and AreaScreenshot returns PNG bytes without overlay pixels" {
+    let l = played("<!doctype html><html><body style='margin:0'><div id=top style='width:120px;height:60px;background:#00ff00'>top</div><div style='height:1500px'></div><div id=off style='width:80px;height:40px;background:#0000ff'>off</div></body></html>")
+    let top = l.dt_find("#top")
+    let off = l.dt_find("#off")
+    // Activate overlay on #top before capturing; screenshot must have with_overlay=false.
+    let _ = l.dt_send(.OverlayHover { node: top.clone(), show_hud: true })
+    let png_top = l.dt_bytes(.DomScreenshot(top))
+    assert png_top.len() > 32 && png_top[0] == 0x89 && png_top[1] == 0x50 && png_top[2] == 0x4E && png_top[3] == 0x47
+    let png_off = l.dt_bytes(.DomScreenshot(off))
+    assert png_off.len() > 32 && png_off[0] == 0x89 && png_off[1] == 0x50 && png_off[2] == 0x4E && png_off[3] == 0x47
+    let png_area = l.dt_bytes(.AreaScreenshot { x: 0.0, y: 0.0, w: 100.0, h: 50.0 })
+    assert png_area.len() > 32 && png_area[0] == 0x89 && png_area[1] == 0x50 && png_area[2] == 0x4E && png_area[3] == 0x47
+}

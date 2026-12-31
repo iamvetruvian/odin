@@ -384,8 +384,15 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
     session: id => getSession(id ?? activeTab),
     savePrefs,
     setCounters: (id, c) => { if (sessions.has(id)) { getSession(id).counters = { ...getSession(id).counters, ...c }; if (id === activeTab) renderCounters() } },
-    setPick: on => { picking = !!on; $('btn-pick').setAttribute('aria-pressed', picking); if (picking) loadPart('elements').catch(() => {}); rpc('ui.tools.pick', { tab: activeTab, on: picking }) },
-    mark: data => rpc('ui.tools.mark', { tab: activeTab, data }),
+    setPick: (on, mode = 'pick') => { picking = !!on; $('btn-pick').setAttribute('aria-pressed', picking); if (picking) loadPart('elements').catch(() => {}); rpc('ui.tools.pick', { tab: activeTab, on: picking, mode }) },
+    overlay: (method, params = {}) => rpc(`tools.overlay.${method}`, { tab: activeTab, ...params }),
+    startAreaShot: () => { picking = true; $('btn-pick').setAttribute('aria-pressed', true); loadPart('elements').catch(() => {}); rpc('ui.tools.pick', { tab: activeTab, on: true, mode: 'area' }) },
+    logTempGlobal: async (name, text) => {
+      announce(`Stored as ${name}`)
+      const mod = await loadPart('console').catch(() => null)
+      mod?.logLocal?.(activeTab, name, text)
+      if (activePanel !== 'console') await openDrawer('drawer-console')
+    },
     copy: text => rpc('ui.tools.copy', { text }),
     selectPanel: id => selectPanel(id),
     openDrawer: id => openDrawer(id),
@@ -538,6 +545,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
       { title: 'DevTools: Reset Zoom', sub: 'Ctrl+0', run: () => rpc('ui.tools.zoom', { dir: 'reset' }) },
       { title: 'Tab: Reload Inspected Tab', sub: 'Ctrl+R', run: () => rpc('ui.tools.reload', { tab: activeTab, hard: false }) },
       { title: 'Tab: Hard Reload Inspected Tab', sub: 'Ctrl+Shift+R', run: () => rpc('ui.tools.reload', { tab: activeTab, hard: true }) },
+      { title: 'Elements: Capture area screenshot', sub: '', run: () => ctx.startAreaShot() },
+      { title: 'Elements: Capture node screenshot', sub: '', run: () => selectPanel('elements').then(() => parts.get('elements')?.captureNode?.()) },
+      { title: 'Elements: Focus DOM search', sub: 'Ctrl+F', run: () => selectPanel('elements').then(() => parts.get('elements')?.focusSearch?.()) },
       { title: 'DevTools: Close', sub: 'F12', run: () => rpc('ui.tools.close', { tab: activeTab }) },
     ]
     return out
@@ -741,9 +751,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
     for (const m of parts.values()) m.onPage?.(d.tab, d.url || '')
   })
   odin.on('tools.glass', async d => {
-    if (d?.kind === 'cancel') ctx.setPick(false)
+    if (d?.kind === 'cancel' || d?.kind === 'drag_end') { picking = false; $('btn-pick').setAttribute('aria-pressed', false) }
     if (d?.kind === 'click' && !parts.has('elements')) await selectPanel('elements')
-    else if (d?.kind === 'move' && !parts.has('elements')) await loadPart('elements').catch(() => {})
+    else if ((d?.kind === 'move' || d?.kind === 'drag_move' || d?.kind === 'drag_end') && !parts.has('elements')) await loadPart('elements').catch(() => {})
     parts.get('elements')?.onGlass?.(d)
   })
   odin.on('tools.inspect', d => {

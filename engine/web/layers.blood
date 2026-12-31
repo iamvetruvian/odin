@@ -201,7 +201,7 @@ priv fn layer_help(mut p: page.Page, f: LayerHelper, a: js.Args) -> js.Value fai
             let around = chain(p.dom, n)
             around.append_copy(chain(p.dom, other))
             let out = dom.NONE
-            for x in closing_popovers(p.dom) { if x != n && around.contains(x) { out = x } }
+            for x in closing_popovers(p.dom, p.tools.forced_popovers) { if x != n && around.contains(x) { out = x } }
             wrap(mut p, out)
         }
         .ClickedPopover => {
@@ -411,15 +411,38 @@ priv fn can_pop(mut p: page.Page, n: dom.NodeId, showing: bool) -> bool fails { 
     true
 }
 
+/// Forces a popover element open or closed in `Dom.top` and pins it against light-dismiss while forced.
+pub fn force_popover(mut p: page.Page, n: dom.NodeId, on: bool) -> bool {
+    if n.is_none() || !p.dom.is_element(n) || !p.dom.has_attr(n, "popover") { return false }
+    if on {
+        if !p.dom.is_connected(n) || p.dom.is_modal(n) || p.dom.is_full(n) { return false }
+        if !p.dom.is_popover_open(n) {
+            let kind: dom.TopKind = match dom.popover_kind(true, p.dom.attr_or_empty(n, "popover")) {
+                "manual" => .Manual
+                "hint" => .Hint
+                _ => .Auto
+            }
+            add_top(mut p, dom.Top { node: n, kind, back: dom.NONE, source: dom.NONE })
+        }
+        let _ = p.tools.forced_popovers.insert(n.i)
+        true
+    } else {
+        let _ = p.tools.forced_popovers.remove(n.i)
+        if p.dom.is_popover_open(n) { let _ = drop_top(mut p, n) }
+        false
+    }
+}
+
 /// The open popovers that close by themselves, in the order they opened, hints last.
-priv fn closing_popovers(d: dom.Dom) -> Vec<dom.NodeId> {
-    let out = [t.node for t in d.top if t.kind == .Auto]
-    for t in d.top { if t.kind == .Hint { out.push(t.node) } }
+/// Nodes pinned by DevTools `force_popover` are skipped so they resist light-dismiss.
+priv fn closing_popovers(d: dom.Dom, forced: Set<u32>) -> Vec<dom.NodeId> {
+    let out = [t.node for t in d.top if t.kind == .Auto && !forced.contains(t.node.i)]
+    for t in d.top { if t.kind == .Hint && !forced.contains(t.node.i) { out.push(t.node) } }
     out
 }
 
 priv fn clicked_popover(mut p: page.Page, n: dom.NodeId) -> dom.NodeId {
-    let all = closing_popovers(p.dom)
+    let all = closing_popovers(p.dom, p.tools.forced_popovers)
     let around = chain(p.dom, n)
     let place: u64 = 0
     for x in around {

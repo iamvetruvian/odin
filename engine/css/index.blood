@@ -84,6 +84,7 @@ pub fn Cascade.build(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fon
     k.uses_has = false
     k.beside_has = []
     k.blocks = []
+    k.hide_block = .None
     k.containers.rules.truncate(1)
     k.containers.styled = false
     k.containers.counts = false

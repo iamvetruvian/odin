@@ -688,8 +688,8 @@ fn Page.show(mut p: Page) {
     // A picture of another size has no room beyond the view.
     if is_resized && p.realm == 0 { p.near.wants_spare = 0 }
     let all = p.screen.prints.area()
-    // What only scrolled needn't be sent again.
-    let moves = !whole && (right, down) != (0, 0) && right > -all.x1 && right < all.x1 && down > -all.y1 && down < all.y1
+    // What only scrolled needn't be sent again. Suppress scroll-shift while native overlays are active so HUD/guides never smear.
+    let moves = !p.tools.overlay.active && !whole && (right, down) != (0, 0) && right > -all.x1 && right < all.x1 && down > -all.y1 && down < all.y1
     let elsewhere: Option<(u32, u32)> = if has_pane { .Some((pane.0.to_u32(), pane.1.to_u32())) } else { .None }
     if has_pane && !moves {
         p.screen.prints = Prints.new(width, height)
@@ -697,7 +697,7 @@ fn Page.show(mut p: Page) {
         p.say_shift(home, 0, 0, [], elsewhere)
     }
     // Further than one view, but there are painted rows all the way: those stay, and only the view is painted anew.
-    let leaps = !whole && !moves && right == 0 && p.screen.beyond.reaches(down, all.y1)
+    let leaps = !p.tools.overlay.active && !whole && !moves && right == 0 && p.screen.beyond.reaches(down, all.y1)
     if leaps { p.screen.prints = Prints.new(width, height) }
     if !moves && (right, down) != (0, 0) || whole {
         p.screen.changed = true
@@ -774,7 +774,7 @@ fn Page.show_alone(mut p: Page, parts: Option<Vec<paint.Area>>, left: f32, top: 
         for a in areas {
             canvas.save()
             canvas.clip_rect(a.rect())
-            p.draw(mut canvas, left, top, p.view.scale, caret, false, [], p.shown_belt())
+            p.draw(mut canvas, left, top, p.view.scale, caret, false, [], p.shown_belt(), false, true)
             canvas.restore()
             // What is large is a film, or something else that is new each time. To know it is more work than to send it once too often.
             if pixels_in(a) * 3 > pixels_in(all) { p.screen.prints.forget(a) } else { p.screen.prints.note(canvas.bitmap, a) }
@@ -785,9 +785,9 @@ fn Page.show_alone(mut p: Page, parts: Option<Vec<paint.Area>>, left: f32, top: 
         p.screen.rough = p.goes_nearer() && (p.screen.rough || p.screen.paints > p.frame_time())
         if p.screen.rough {
             let small = paint.Canvas.new((width + 1) / 2, (height + 1) / 2)
-            p.draw(mut small, left, top, p.view.scale / 2.0, caret, false, [], p.shown_belt())
+            p.draw(mut small, left, top, p.view.scale / 2.0, caret, false, [], p.shown_belt(), false, true)
             canvas.bitmap.grow_from(small.bitmap)
-        } else { p.draw(mut canvas, left, top, p.view.scale, caret, false, [], p.shown_belt()) }
+        } else { p.draw(mut canvas, left, top, p.view.scale, caret, false, [], p.shown_belt(), false, true) }
         // Then nothing stays as it was, either.
         if p.goes_nearer() {
             p.screen.prints = Prints.new(width, height)
@@ -859,7 +859,7 @@ pub fn Page.grid(p: Page) -> paint.Grid { paint.Grid { scale: p.view.scale, shar
 
 /// Paints the page as it is now, with the point `(x, y)` of the view at the top left. `alone`: nothing is behind it, and it isn't for the screen. `without`: as if
 /// these boxes weren't there. `belt`: without what scrolls in that, or only that.
-fn Page.draw(mut p: Page, mut canvas: paint.Canvas, x: f32, y: f32, scale: f32, caret: bool, alone: bool, without: [layout.BoxId] = [], belt: Option<layout.Belt> = .None, on_belt: bool = false) {
+fn Page.draw(mut p: Page, mut canvas: paint.Canvas, x: f32, y: f32, scale: f32, caret: bool, alone: bool, without: [layout.BoxId] = [], belt: Option<layout.Belt> = .None, on_belt: bool = false, with_overlay: bool = false) {
     canvas.save()
     canvas.transform(paint.Matrix { a: scale, b: 0.0, c: 0.0, d: scale, e: -x * scale, f: -y * scale })
     let state = p.begin_paint(caret, p.is_clear() && !alone, if alone { paint.Grid {} } else { paint.Grid { scale, ..p.grid() } }, alone)
@@ -876,6 +876,7 @@ fn Page.draw(mut p: Page, mut canvas: paint.Canvas, x: f32, y: f32, scale: f32, 
     }
     p.screen.lit = std.mem.replace(mut state.lit, layout.Lights {})
     for (n, size) in std.mem.take(mut canvas.films) { if p.films.of(n) is .Some(i) { p.films.players[i].size = size } }
+    if with_overlay && p.tools.overlay.active { p.paint_overlay(mut canvas, scale) }
     canvas.restore()
 }
 

@@ -199,6 +199,7 @@ fn Page.block_on(mut p: Page, n: dom.NodeId) {
 fn Page.script_came(mut p: Page, n: dom.NodeId, terms: u32, l: Load, move read: Option<(js.Script, str)>) {
     let type = essence(l.type())
     let bad = l.problem.is_some() || type.starts_with("image/") || type.starts_with("audio/") || type.starts_with("video/") || type == "text/csv"
+    if l.problem == .Some(LEFT_OUT) { p.loader.left_out_urls.insert(n.i, l.asked.clone()) } else { let _ = p.loader.left_out_urls.remove(n.i) }
     if l.head is .Some(h) && h.visibility == .Opaque { p.web.api.muted.insert(l.url.clone()) }
     let otherwise = p.encoding_for(n)
     p.loader.sources.insert(n.i, if bad {

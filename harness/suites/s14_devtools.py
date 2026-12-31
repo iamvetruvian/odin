@@ -12,6 +12,7 @@ import time
 from harness.registry import BugRecord, RunContext, SuiteResult, SuiteSpec
 
 CORE_JS_BUDGET_BYTES = 35 * 1024       # 35,840 B
+ELEMENTS_JS_BUDGET_BYTES = 28 * 1024   # 28,672 B
 RESIDENT_JS_BUDGET_BYTES = 150 * 1024  # 153,600 B
 COLD_OPEN_BUDGET_MS = 35.0
 WARM_OPEN_BUDGET_MS = 15.0
@@ -24,11 +25,13 @@ REQUIRED_FILES = (
     "devtools/ui/parts.blood",
     "devtools/ui/settings.blood",
     "devtools/ui/elements.blood",
+    "devtools/ui/styles.blood",
     "devtools/ui/console.blood",
     "devtools/ui/network.blood",
     "engine/page/devtools/router.blood",
     "engine/page/devtools/dom.blood",
     "engine/page/devtools/styles.blood",
+    "engine/page/devtools/overlay.blood",
 )
 RETIRED_FILES = (
     "ui/tools.blood",
@@ -97,6 +100,7 @@ def evaluate_devtools_static(repo_root: pathlib.Path) -> tuple[bool, list[str], 
 
     # 3. Payload budgets & 4. Forbidden DOM/XSS sinks across devtools/ui/*.blood
     core_js_bytes = 0
+    elements_js_bytes = 0
     resident_js_bytes = 0
     ui_dir = repo_root / "devtools/ui"
     if ui_dir.is_dir():
@@ -108,7 +112,10 @@ def evaluate_devtools_static(repo_root: pathlib.Path) -> tuple[bool, list[str], 
             if rel == "devtools/ui/core.blood":
                 core_js_bytes = pbytes
                 resident_js_bytes += pbytes
-            elif rel in ("devtools/ui/elements.blood", "devtools/ui/console.blood", "devtools/ui/network.blood"):
+            elif rel == "devtools/ui/elements.blood":
+                elements_js_bytes = pbytes
+                resident_js_bytes += pbytes
+            elif rel in ("devtools/ui/styles.blood", "devtools/ui/console.blood", "devtools/ui/network.blood"):
                 resident_js_bytes += pbytes
             for sink_name, pat in FORBIDDEN_SINKS:
                 if pat.search(payload):
@@ -122,8 +129,23 @@ def evaluate_devtools_static(repo_root: pathlib.Path) -> tuple[bool, list[str], 
 
     if core_js_bytes == 0 or core_js_bytes > CORE_JS_BUDGET_BYTES:
         fail("DT-CORE-BUDGET", "Core shell JS exceeds 35 KB budget", "devtools/ui/core.blood", f"{core_js_bytes} B", f"1..={CORE_JS_BUDGET_BYTES} B")
+    if elements_js_bytes == 0 or elements_js_bytes > ELEMENTS_JS_BUDGET_BYTES:
+        fail("DT-ELEMENTS-BUDGET", "Elements module JS exceeds 28 KB budget", "devtools/ui/elements.blood", f"{elements_js_bytes} B", f"1..={ELEMENTS_JS_BUDGET_BYTES} B")
     if resident_js_bytes > RESIDENT_JS_BUDGET_BYTES:
         fail("DT-RESIDENT-BUDGET", "Everyday resident JS exceeds 150 KB budget", "devtools/ui/", f"{resident_js_bytes} B", f"<= {RESIDENT_JS_BUDGET_BYTES} B")
+
+    # 4b. Legacy #marks / ToolsMark overlay path must stay retired
+    iface_path = repo_root / "ui/interface.blood"
+    if iface_path.is_file():
+        iface_txt = iface_path.read_text(encoding="utf-8", errors="replace")
+        for tok in ("tools_mark", "set_marks"):
+            if tok in iface_txt:
+                fail("DT-LEGACY-MARKS", f"Legacy overlay token `{tok}` found in ui/interface.blood", "ui/interface.blood", tok, "removed")
+    shell_path = repo_root / "ui/shell.blood"
+    if shell_path.is_file():
+        shell_txt = shell_path.read_text(encoding="utf-8", errors="replace")
+        if "ToolsMark" in shell_txt:
+            fail("DT-LEGACY-MARKS", "Legacy overlay event `ToolsMark` found in ui/shell.blood", "ui/shell.blood", "ToolsMark", "removed")
 
     # 5. Version constants declared & matched
     proto_path = repo_root / "engine/page/protocol.blood"
@@ -150,11 +172,12 @@ def evaluate_devtools_static(repo_root: pathlib.Path) -> tuple[bool, list[str], 
         if not km or int(km.group(1)) != dt_fmt:
             fail("DT-FMT-KEPT", "DEVTOOLS_FORMAT mismatch or missing in profile/kept_tests.blood", "profile/kept_tests.blood", km.group(1) if km else "missing", f"DEVTOOLS_FORMAT == {dt_fmt}")
 
-    details.append(f"core_js_bytes={core_js_bytes}/{CORE_JS_BUDGET_BYTES}, resident_js_bytes={resident_js_bytes}/{RESIDENT_JS_BUDGET_BYTES}")
+    details.append(f"core_js_bytes={core_js_bytes}/{CORE_JS_BUDGET_BYTES}, elements_js_bytes={elements_js_bytes}/{ELEMENTS_JS_BUDGET_BYTES}, resident_js_bytes={resident_js_bytes}/{RESIDENT_JS_BUDGET_BYTES}")
     details.append(f"TOOLS_PROTO_VER={proto_ver}, DEVTOOLS_FORMAT={dt_fmt}")
     details.extend(errors)
     metrics = {
         "core_js_bytes": core_js_bytes,
+        "elements_js_bytes": elements_js_bytes,
         "resident_js_bytes": resident_js_bytes,
         "tools_proto_ver": proto_ver,
         "devtools_format": dt_fmt,
@@ -197,7 +220,7 @@ def _run_xvfb_lifecycle(ctx: RunContext) -> tuple[bool, list[str], list[BugRecor
                 timeout=30,
             )
             stderr = proc.stderr or ""
-            for step in ("closed", "cold_open", "closed_after", "warm_open", "teardown_done"):
+            for step in ("closed", "cold_open", "closed_after", "warm_open", "overlay_paint", "overlay_clear", "teardown_done"):
                 if f"devtools_selftest={step}" not in stderr:
                     bugs.append(BugRecord(
                         id=f"DT-SELFTEST-{step.upper()}",
@@ -263,6 +286,7 @@ def run(ctx: RunContext) -> SuiteResult:
     dur = time.monotonic() - t0
     summary = (
         f"core={metrics.get('core_js_bytes', 0)}B, "
+        f"elements={metrics.get('elements_js_bytes', 0)}B, "
         f"resident={metrics.get('resident_js_bytes', 0)}B, "
         f"{len(bugs)} issue(s)"
     )
