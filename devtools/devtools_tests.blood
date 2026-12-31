@@ -362,3 +362,27 @@ test "capability manifest hides unimplemented specs and prefs resist malformed o
     let clamped = (DevToolsPrefs { last_docked: .Undocked, zoom: 0.0 / 0.0, tab_size: 3, right_width: 10, left_width: 99999 }).clamped()
     assert clamped.last_docked == .Right && clamped.zoom == 1.0 && clamped.tab_size == 2 && clamped.right_width == 240 && clamped.left_width == 2400
 }
+
+test "tools.core.ready queues pre-script messages in FIFO order and flushes them on ready" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (id, _) = b.pretend_tab("https://a.example/")
+            b.open_tools(id, true)
+            let ud = b.add_devtools_front(id, (960.0, 680.0))
+            b.set_tools_undocked(id, ud)
+            // Queue before the undocked Role.Tools process is even spawned.
+            b.tell_tools_window(ud, "{\"name\":\"tools.attach\",\"data\":{\"tab\":$id,\"panel\":\"elements\",\"dock\":\"undocked\"}}")
+            b.tell_tools_window(ud, "{\"name\":\"tools.inspect\",\"data\":{\"tab\":$id,\"x\":1,\"y\":2}}")
+            assert b.has_pending_tools(ud)
+            let tools = b.pretend(.Tools(ud), 0, "about:devtools")
+            if b.fronts.find_index({ f => f.id == ud }) is .Some(fk) { b.fronts[fk].tools_ready = false }
+            let _ = b.sent(tools)
+            assert b.told_to(tools) == ""
+            let lines = b.tools_rpc(tools, "tools.core.ready", "").lines()
+            assert !b.has_pending_tools(ud)
+            assert lines.len() == 3 && lines[0].contains("\"ok\":true") && lines[1].contains("\"tools.attach\"") && lines[2].contains("\"tools.inspect\"")
+            b.tell_tools_window(ud, "{\"name\":\"tools.ping\"}")
+            assert b.told_to(tools) == "{\"name\":\"tools.ping\"}"
+        }
+    } }
+}

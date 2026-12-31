@@ -39,6 +39,10 @@ struct Front {
     wants_beat: bool = false
     beats: u64 = 1
     beat_at: f64 = 0.0
+    /// Whether `about:devtools` in this window has executed its script and sent `tools.core.ready`.
+    tools_ready: bool = false
+    /// Outbound `tools.*` notifications queued until `tools.core.ready` arrives.
+    tools_queue: Vec<str> = []
 }
 
 /// How large a window is while it doesn't have all the room of the screen, in CSS pixels, and whether it has that. `at`: where it is then, in pixels of the

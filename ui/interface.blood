@@ -1004,7 +1004,7 @@ body:has(:is(#passkey, #crash):not([hidden])) #dialog.wish, body:has(#dialog:not
 <div id="pull" role="separator" aria-orientation="vertical" aria-label="How wide the side is" tabindex="0"></div>
 <div id="verge"></div>
 <div id="panes"></div>
-<div id="glass" style="position:fixed;inset:0;cursor:crosshair;z-index:8" hidden></div>
+<div id="glass" style="position:fixed;inset:var(--top) var(--end) var(--edge) var(--left);cursor:crosshair;z-index:8" hidden></div>
 <div id="marks" style="position:fixed;inset:0;pointer-events:none;z-index:7" hidden></div>
 <div id="zone" hidden></div>
 <section class="sheet" id="visitor" role="alert" hidden>

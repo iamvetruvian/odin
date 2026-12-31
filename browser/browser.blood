@@ -1222,6 +1222,7 @@ pub fn Browser.open_tools_page(mut b: Browser, window: u32, html: str, view: pag
         b.start_page(.Tools(window), view, .Frames) ?? return 0
     }
     let i = b.page(number) ?? return 0
+    if b.fronts.find_index({ f => f.id == window }) is .Some(fk) { b.fronts[fk].tools_ready = false }
     b.pages[i].is_open = true
     b.pages[i].url = "about:devtools"
     b.pages[i].send(.Open(page.Opening {
@@ -1242,7 +1243,37 @@ pub fn Browser.resize_tools(mut b: Browser, window: u32, view: page.View) {
 
 /// Sends news (`{"name": .., "data": ..}`) to the `about:devtools` page of `window`.
 pub fn Browser.tell_tools_window(mut b: Browser, window: u32, text: str) {
+    let .Some(fk) = b.fronts.find_index({ f => f.id == window }) else { return }
+    if !b.fronts[fk].tools_ready {
+        if (b.fronts[fk].devtools_of != 0 || b.pages.any({ p => p.role == .Tools(window) })) && b.fronts[fk].tools_queue.len() < 64 {
+            b.fronts[fk].tools_queue.push(text.clone())
+        }
+        return
+    }
     for p in mut b.pages { if p.role == .Tools(window) { p.send(.Told { id: 0, text: text.clone() }) } }
+}
+
+/// Marks `about:devtools` in `window` ready and flushes all queued `tools.*` notifications in FIFO order.
+pub fn Browser.flush_tools_window(mut b: Browser, window: u32) {
+    let .Some(fk) = b.fronts.find_index({ f => f.id == window }) else { return }
+    b.fronts[fk].tools_ready = true
+    let queued = std.mem.take(mut b.fronts[fk].tools_queue)
+    for text in move queued {
+        for p in mut b.pages { if p.role == .Tools(window) { p.send(.Told { id: 0, text: text.clone() }) } }
+    }
+}
+
+/// Whether `window` already has queued `tools.*` notifications waiting for `tools.core.ready`.
+pub fn Browser.has_pending_tools(b: Browser, window: u32) -> bool {
+    if b.fronts.find_index({ f => f.id == window }) is .Some(fk) { !b.fronts[fk].tools_queue.is_empty() } else { false }
+}
+
+/// Resets `tools_ready` and drops queued notifications when `Role.Tools(window)` exits.
+fn Browser.reset_tools_window(mut b: Browser, window: u32) {
+    if b.fronts.find_index({ f => f.id == window }) is .Some(fk) {
+        b.fronts[fk].tools_ready = false
+        b.fronts[fk].tools_queue.clear()
+    }
 }
 
 /// Answers a binary RPC (`odin.runBinary`) from `about:devtools`, enforcing `MAX_RPC_BYTES`.
@@ -1445,7 +1476,10 @@ priv fn Browser.lose_one(mut b: Browser, number: u32, why: str) needs { Machine 
     b.asks.retain({ a => a.1 != number })
     if role is .Spare { b.spares_fail = true }
     if role is .Interface(window) { b.news.push(.FaceGone { window, why: why.clone() }) }
-    if role is .Tools(window) { b.news.push(.ToolsGone { window, why: why.clone() }) }
+    if role is .Tools(window) {
+        b.reset_tools_window(window)
+        b.news.push(.ToolsGone { window, why: why.clone() })
+    }
     if role is .Plugin { b.lose_plugin(number, why) }
     b.fail_runs(number, "The page crashed: $why")
     if role is .Child(_) {

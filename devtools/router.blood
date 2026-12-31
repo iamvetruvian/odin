@@ -38,6 +38,7 @@ priv fn Browser.host_has_tools(b: Browser, host: u32) -> bool {
 priv fn Browser.drop_idle_tools_process(mut b: Browser, host: u32) needs { Machine } {
     if b.host_has_tools(host) { return }
     for n in [p.number for p in b.pages if p.role == .Tools(host)] { b.drop_page(n) }
+    b.reset_tools_window(host)
 }
 
 /// Opens or closes DevTools for tab `id`. Kills the shared `Role.Tools` process immediately
@@ -151,6 +152,11 @@ priv fn in_quotes(text: str) -> str { std.json.Value.Str(text.clone()).encode() 
 priv fn Browser.ask_tools_rpc(mut b: Browser, run: u32, window: u32, name: str, p: Params) needs { Machine } fails { Wrong } {
     match name {
         "tools.core.manifest" => return b.told(run, "{\"result\":${b.devtools_capabilities().to_json()}}")
+        "tools.core.ready" => {
+            b.told(run, "{\"result\":{\"ok\":true}}")
+            b.flush_tools_window(window)
+            return
+        }
         "tools.core.part" => {
             let part = p.text("name") ?? ""
             let src = devtools.part_source(part) ?? fail Wrong { why: "Unknown module: $part" }

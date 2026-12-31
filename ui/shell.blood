@@ -691,19 +691,22 @@ priv fn open_devtools_shell(mut d: Desktop, mut b: odin.Browser, id: u32, target
     d.display.set_min_size(w, (360.0 * scale).to_u32(), (240.0 * scale).to_u32())
     d.display.set_icon(w, icon())
     let s = Shell {
-        w, id, mode: .DevTools(target_tab), focus_target: .Tools,
+        w, id, mode: .DevTools(target_tab), focus_target: .Tools, over_tools: true,
         tools_dock: .Undocked, tools_last_docked: prefs.last_docked,
         tools_zoom: prefs.zoom, width, height, top: 0.0,
         whole_by: std.sys.Clock.now(), look: d.look(), icons: Map.new(),
         mouse_at: (0.0, 0.0), went: (0.0, 0.0), lock_from: (0.0, 0.0), pressed_at: (0.0, 0.0),
         access: if std.os.linux() { odin.access.Access.open() } else { odin.access.Access.of_window(w.id) },
     }
+    s.find_method(d)
     let is_warm = b.pages.any({ p => p.role is .Spare && !p.is_open && p.url == "" })
     s.tools_opened_at = std.sys.Clock.now()
     s.tools_open_kind = if is_warm { "warm" } else { "cold" }
     s.tools_page = b.open_tools_page(id, odin.devtools.CORE_HTML, s.tools_view(d))
     b.set_tools_undocked(target_tab, id)
-    b.tell_tools_window(id, "{\"name\":\"tools.attach\",\"data\":{\"tab\":$target_tab,\"panel\":\"\",\"dock\":\"undocked\"}}")
+    if !b.has_pending_tools(id) {
+        b.tell_tools_window(id, "{\"name\":\"tools.attach\",\"data\":{\"tab\":$target_tab,\"panel\":\"\",\"dock\":\"undocked\"}}")
+    }
     s.tell_focus(mut d, mut b)
     s.soil_all()
     s
@@ -809,6 +812,16 @@ priv const ONE_LINE: str = """
 /// Takes a window away, and whatever tabs it still has.
 priv fn Shell.close(move s: Shell, mut d: Desktop, mut b: odin.Browser) needs { Desk } {
     s.unlock(mut d, mut b)
+    if s.mode is .DevTools(_) {
+        let scale = s.scale(d)
+        let (uw, uh) = ((s.width.to_f32() / scale).round().to_u32(), (s.height.to_f32() / scale).round().to_u32())
+        if uw >= 240 && uh >= 120 {
+            let prefs = b.devtools_prefs()
+            prefs.undocked_width = uw
+            prefs.undocked_height = uh
+            b.save_devtools_prefs(prefs)
+        }
+    }
     if s.little == .Some(.Film) {
         let (scale, place) = (s.scale(d), d.display.place_of(s.w))
         let before: Option<(i32, i32)> = if d.little is .Some(last) { last.at } else { .None }
@@ -848,9 +861,13 @@ priv fn Shell.work(mut s: Shell, mut d: Desktop, mut b: odin.Browser) needs { De
     if s.mode is .DevTools(target) {
         let alive = b.tab(target) is .Some(t) && b.tabs[t].has_tools && b.tabs[t].tools_undocked == s.id
         if !alive { s.done = true; return }
+        if s.asked_at != 0 && now >= s.asked_at + NO_BEAT { s.beat(mut b, 0) }
         s.access.work(mut b, if s.access.is_on() { s.sight(d, b) } else { odin.access.Sight {} })
         d.display.say(std.mem.take(mut s.access.orders))
         s.draw(mut d, mut b)
+        if (b.wants_beat(s.id) || b.springs(s.id)) && s.asked_at == 0 {
+            if d.display.next_beat(s.w) { s.asked_at = now } else { b.beat(s.id, 0) }
+        }
         return
     }
     // Keep docked `tools_page` handle cleared once the router killed the idle process.
@@ -1290,6 +1307,17 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: odin.Browser, move n: od
 
 /// The tabs changed: shows the page that belongs there now, and tells the interface.
 priv fn Shell.follow(mut s: Shell, mut d: Desktop, mut b: odin.Browser) needs { Desk } {
+    if s.mode is .DevTools(target) {
+        let title = if b.tab(target) is .Some(t) {
+            let name = b.tabs[t].name()
+            if name == "" || name == "about:blank" { "DevTools — Odin" } else { "DevTools — $name — Odin" }
+        } else { "DevTools — Odin" }
+        if title != s.title {
+            d.display.set_title(s.w, title)
+            s.title = title
+        }
+        return
+    }
     let active = b.active_in(s.id)
     let .Some(i) = b.tabs.find_index({ t => t.id == active }) else {
         if s.little.is_some() {
@@ -1686,7 +1714,9 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: odin.Browser, name: str
             b.save_devtools_prefs(prefs.clone())
             if dock == .Undocked {
                 if s.mode is .Browser {
-                    let _ = b.add_devtools_front(target, (prefs.undocked_width.to_f32(), prefs.undocked_height.to_f32()))
+                    let ud = b.add_devtools_front(target, (prefs.undocked_width.to_f32(), prefs.undocked_height.to_f32()))
+                    b.set_tools_undocked(target, ud)
+                    b.tell_tools_window(ud, "{\"name\":\"tools.attach\",\"data\":{\"tab\":$target,\"panel\":${quote(word(p, "panel"))},\"dock\":\"undocked\"}}")
                     if !b.tabs.any({ t => t.has_tools && t.tools_undocked == 0 && t.window == s.id && t.id != target }) {
                         s.tools_page = 0
                     }
@@ -1741,10 +1771,11 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: odin.Browser, name: str
         "ui.tools.copy" => d.display.offer(page.Clip { text: word(p, "text") }, .Clipboard)
         "ui.tools.pick" => {
             let tab = number(p.get_view("tab")).to_u32()
+            let target = if s.mode is .DevTools(bound) { bound } else if tab != 0 { tab } else { b.active_in(s.id) }
             let on = is_on(p, "on")
-            s.pick_active_tab = if on { tab } else { 0 }
-            if b.tab(tab) is .Some(t) {
-                b.tell(b.tabs[t].window, "{\"name\":\"tools_glass\",\"data\":{\"on\":$on,\"tab\":$tab}}")
+            s.pick_active_tab = if on { target } else { 0 }
+            if b.tab(target) is .Some(t) {
+                b.tell(b.tabs[t].window, "{\"name\":\"tools_glass\",\"data\":{\"on\":$on,\"tab\":$target}}")
             }
         }
         "ui.tools.glass_event" => {
@@ -2420,6 +2451,29 @@ priv fn Shell.import_stars(mut s: Shell, mut b: odin.Browser, from: str, path: s
 /// Does what a shortcut or a menu says.
 priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: odin.Browser, what: str) needs { Desk } {
     if what == "menu" { return d.display.press_menu(s.raw) }
+    if s.mode is .DevTools(bound) {
+        match what {
+            "tools dock" => {
+                let prefs = b.devtools_prefs()
+                let next = if prefs.last_docked == .Undocked { odin.DockSide.Right } else { prefs.last_docked }
+                b.tell_tools_window(s.id, "{\"name\":\"tools.shortcut\",\"data\":{\"tab\":$bound,\"action\":\"dock\",\"dock\":\"${odin.dock_side_name(next)}\"}}")
+            }
+            "tools device" | "tools command" | "tools next" | "tools prev" => {
+                b.tell_tools_window(s.id, "{\"name\":\"tools.shortcut\",\"data\":{\"tab\":$bound,\"action\":\"${what[6..].trim()}\"}}")
+            }
+            "close" | "close window" => s.leave(d, mut b)
+            "quit" => s.quit(mut b)
+            "cut" => s.press(mut d, mut b, "x", "KeyX")
+            "copy" => s.press(mut d, mut b, "c", "KeyC")
+            "paste" => s.press(mut d, mut b, "v", "KeyV")
+            "undo" => s.press(mut d, mut b, "z", "KeyZ")
+            "redo" => s.press(mut d, mut b, "Z", "KeyZ", page.SHIFT)
+            "paste plain" => s.press(mut d, mut b, "V", "KeyV", page.SHIFT)
+            "select all" => s.press(mut d, mut b, "a", "KeyA")
+            _ => {}
+        }
+        return
+    }
     // A menu shows how large the page is as that changes. What else it says may not be so any more.
     if s.is_typing && what != "more" && !what.starts_with("zoom") { s.tell(mut b, "acts", "null") }
     let tab = b.active_in(s.id)
@@ -2592,6 +2646,11 @@ priv fn place_of(what: str) -> str { match what { "website" => "https://github.c
 
 /// Closes the window, once no page objects or the user agrees to leave those that do. The last one ends the browser, but for a Mac.
 priv fn Shell.leave(mut s: Shell, d: Desktop, mut b: odin.Browser) needs { Desk } {
+    if s.mode is .DevTools(bound) {
+        b.open_tools(bound, false)
+        s.done = true
+        return
+    }
     if s.little.is_some() { b.close_tab(b.active_in(s.id)) } else if d.stays || b.windows() > 1 { b.ask_to_end(s.id) } else { s.quit(mut b) }
 }
 
@@ -2900,8 +2959,9 @@ priv fn Shell.follow_mouse(mut s: Shell, mut d: Desktop, mut b: odin.Browser, x:
         s.over_tools = true
         return
     }
-    let over = s.covers(x, y)
-    let on_tools = !over && s.in_tools_box(d, x, y).is_some()
+    let on_covered = are_at(s.covered, x, y)
+    let on_tools = !on_covered && s.in_tools_box(d, x, y).is_some()
+    let over = on_covered || !on_tools && are_at(s.glass, x, y)
     let tab = if over || on_tools { 0u32 } else { s.tab_at(x) }
     if over == s.over_face && on_tools == s.over_tools && (over || on_tools || tab == s.over) { return }
     b.send(s.under(), .MouseLeft)
@@ -3437,13 +3497,14 @@ priv fn Shell.take_key(mut s: Shell, mut d: Desktop, mut b: odin.Browser, k: pag
         if s.page_full { b.leave_full(b.active_in(s.id)) }
         return
     }
-    if k.down && k.key == "Escape" && k.mods == 0 && s.pick_active_tab != 0 {
-        let tab = std.mem.replace(mut s.pick_active_tab, 0)
+    let pick_tab = if s.pick_active_tab != 0 { s.pick_active_tab } else if !s.glass.is_empty() { b.active_in(s.id) } else { 0 }
+    if k.down && k.key == "Escape" && k.mods == 0 && pick_tab != 0 {
+        s.pick_active_tab = 0
         s.swallowed.push(k.code.clone())
-        if b.tab(tab) is .Some(t) {
-            b.tell(b.tabs[t].window, "{\"name\":\"tools_glass\",\"data\":{\"on\":false,\"tab\":$tab}}")
+        if b.tab(pick_tab) is .Some(t) {
+            b.tell(b.tabs[t].window, "{\"name\":\"tools_glass\",\"data\":{\"on\":false,\"tab\":$pick_tab}}")
             let host = if b.tabs[t].tools_undocked != 0 { b.tabs[t].tools_undocked } else { b.tabs[t].window }
-            b.tell_tools_window(host, "{\"name\":\"tools.glass\",\"data\":{\"kind\":\"cancel\",\"tab\":$tab,\"x\":0,\"y\":0}}")
+            b.tell_tools_window(host, "{\"name\":\"tools.glass\",\"data\":{\"kind\":\"cancel\",\"tab\":$pick_tab,\"x\":0,\"y\":0}}")
         }
         return
     }
@@ -3961,13 +4022,16 @@ priv fn Shell.open_or_focus_tools(mut s: Shell, mut d: Desktop, mut b: odin.Brow
     if prefs.dock == .Undocked {
         let already = if b.tab(tab) is .Some(t) { b.tabs[t].tools_undocked } else { 0 }
         if already == 0 {
-            let _ = b.add_devtools_front(tab, (prefs.undocked_width.to_f32(), prefs.undocked_height.to_f32()))
+            let ud = b.add_devtools_front(tab, (prefs.undocked_width.to_f32(), prefs.undocked_height.to_f32()))
+            b.set_tools_undocked(tab, ud)
+            b.tell_tools_window(ud, "{\"name\":\"tools.attach\",\"data\":{\"tab\":$tab,\"panel\":${quote(panel)},\"dock\":\"undocked\"}}")
         } else {
             b.tell_tools_window(already, "{\"name\":\"tools.attach\",\"data\":{\"tab\":$tab,\"panel\":${quote(panel)},\"dock\":\"undocked\"}}")
         }
         return
     }
-    if s.tools_page == 0 || !b.has_page(s.tools_page) {
+    let spawned = s.tools_page == 0 || !b.has_page(s.tools_page)
+    if spawned {
         let is_warm = b.pages.any({ p => p.role is .Spare && !p.is_open && p.url == "" })
         s.tools_opened_at = std.sys.Clock.now()
         s.tools_open_kind = if is_warm { "warm" } else { "cold" }
@@ -3975,7 +4039,7 @@ priv fn Shell.open_or_focus_tools(mut s: Shell, mut d: Desktop, mut b: odin.Brow
     }
     s.tools_visible = tab == b.active_in(s.id)
     s.sync_tools_insets(d, mut b)
-    if !was_open || panel != "" {
+    if spawned || !was_open || panel != "" {
         b.tell_tools_window(s.id, "{\"name\":\"tools.attach\",\"data\":{\"tab\":$tab,\"panel\":${quote(panel)},\"dock\":\"${odin.dock_side_name(s.tools_dock)}\"}}")
     }
     s.focus_tools(mut d, mut b)
@@ -4178,14 +4242,10 @@ priv fn Shell.page_spot(s: Shell, d: Desktop, b: odin.Browser) -> Option<(u32, P
 
 /// Draws what changed, unless the display is still busy with the last time.
 priv fn Shell.draw(mut s: Shell, mut d: Desktop, mut b: odin.Browser) needs { Desk } {
-    let is_late = s.lacks_page(d, b)
-    let is_unseen = d.display.is_hidden(s.w) || !is_late && s.waits_for_rest(d, b)
-    // A page may wait for that, so it hears of it also if nobody draws, but only after this: `Shell.work`.
-    if is_unseen || !d.display.busy(s.w) { b.was_drawn(s.shown) }
-    if is_unseen { return s.let_paint(mut b) }
-    if d.display.busy(s.w) { return }
     let (free, round) = (s.free_edges(d), s.round(d))
     if s.mode is .DevTools(_) {
+        if d.display.is_hidden(s.w) { return s.let_paint(mut b) }
+        if d.display.busy(s.w) { return }
         let ground = if s.look.forced is .Some(f) { 0xFF00_0000 | f.canvas } else if s.look.dark { GROUND[1] } else { GROUND[0] }
         let parts = std.mem.take(mut s.soiled)
         if s.tools_page != 0 {
@@ -4203,6 +4263,12 @@ priv fn Shell.draw(mut s: Shell, mut d: Desktop, mut b: odin.Browser) needs { De
         }
         return s.let_paint(mut b)
     }
+    let is_late = s.lacks_page(d, b)
+    let is_unseen = d.display.is_hidden(s.w) || !is_late && s.waits_for_rest(d, b)
+    // A page may wait for that, so it hears of it also if nobody draws, but only after this: `Shell.work`.
+    if is_unseen || !d.display.busy(s.w) { b.was_drawn(s.shown) }
+    if is_unseen { return s.let_paint(mut b) }
+    if d.display.busy(s.w) { return }
     let tsheet_opt = s.tools_sheet(d)
     let (film, through) = if is_late { (s.film, s.through) } else { (s.film_spot(d, b), s.page_spot(d, b)) }
     let film_veil = film is .Some((_, spot)) && (!d.display.shows_below() || hits_corner(spot.seen, s.width, s.height, free, round))

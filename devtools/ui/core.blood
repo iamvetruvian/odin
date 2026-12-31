@@ -750,7 +750,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
     if (!d?.tab) return
     attachTab(d.tab, 'elements', '').then(() => parts.get('elements')?.inspect?.(d.tab, d.x, d.y))
   })
-  odin.on('tools.shortcut', d => {
+  odin.on('tools.shortcut', async d => {
+    await ready
+    if (d?.tab && !activeTab) activeTab = d.tab
     const a = d?.action
     if (a === 'pick') ctx.setPick(!picking)
     else if (a === 'command') openPalette('>')
@@ -771,6 +773,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
     } catch {}
     applyTheme(); applyDockUI(); renderTabs(); renderDrawerTabs()
   })()
+  ready.then(() => rpc('tools.core.ready').catch(() => {}))
 })()
 </script>
 </body>
