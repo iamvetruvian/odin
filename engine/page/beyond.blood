@@ -209,7 +209,7 @@ fn Page.spare(p: Page) -> u32 { if p.realm == 0 { p.near.spare } else { 0 } }
 /// copies of all that memory, so there is no such room before that, and none after it, and one for no more than another view until the first turn.
 priv fn Page.wanted_spare(p: Page) -> u32 {
     let ms = if p.near.wants_spare > 0 { LETS_GO } else { GOES_ON }
-    if p.realm != 0 || p.opening.kind != .Page || p.screen.picture != .Frames || p.is_unseen() { return 0 }
+    if p.opening.trusted || p.realm != 0 || p.opening.kind != .Page || p.screen.picture != .Frames || p.is_unseen() { return 0 }
     if p.has_film_below() { return p.near.wants_spare }
     if !web.rolls_page(p, ms) && !web.may_roll(p, ms) { return 0 }
     let most = std.num.min(MOST_BEYOND, (MOST_SPARE / std.num.max(p.screen.prints.width, 1).to_u64()).to_u32())

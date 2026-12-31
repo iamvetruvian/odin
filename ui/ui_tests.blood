@@ -1504,6 +1504,24 @@ test "what can do nothing is grey in the menu bar of a Mac" {
     assert dimmed(t, true) == ["back", "forward", "save", "share"]
 }
 
+test "developer tools are disabled on internal pages and history sets internal sheet flag" {
+    let web_tab = odin.Tab { id: 1, page: 1, live: 1, url: "https://a.example/", title: "A", session: Map.new(), told: Set.new() }
+    let web_state = "{\"name\":\"state\",\"data\":${describe(0, [web_tab], [], 1, false, false, false, [])}}"
+    let (web_asked, web_wrong, _) = interface_told([web_state.clone(), "{\"name\":\"more\",\"data\":null}"], [], [], 1000.0, "↑↑↑\n")
+    assert web_wrong == "" && web_asked.any({ x => x.contains("\"ui.key\"") && x.contains("\"tools\"") })
+    for (old, new) in [("\"fresh\":false", "\"fresh\":true"), ("\"settings\":false", "\"settings\":true"), ("\"downloads\":false", "\"downloads\":true")] {
+        let state = web_state.replace(old, new)
+        let (asked, wrong, _) = interface_told([state, "{\"name\":\"more\",\"data\":null}"], [], [], 1000.0, "↑↑↑\n")
+        assert wrong == "" && !asked.any({ x => x.contains("\"ui.key\"") && x.contains("\"tools\"") })
+    }
+    let print_tab = odin.Tab { id: 2, page: 2, live: 2, url: "file:///a.pdf", title: "A", print: .Some(odin.Print { from: 1, title: "A" }), session: Map.new(), told: Set.new() }
+    let print_state = "{\"name\":\"state\",\"data\":${describe(0, [print_tab], [], 2, false, false, false, [])}}"
+    let (print_asked, print_wrong, _) = interface_told([print_state, "{\"name\":\"more\",\"data\":null}"], [], [], 1000.0, "↑↑↑\n")
+    assert print_wrong == "" && !print_asked.any({ x => x.contains("\"ui.key\"") && x.contains("\"tools\"") })
+    let (hist_asked, hist_wrong, _) = interface_told([web_state, "{\"name\":\"history\",\"data\":null}"], [("ui.history", "[]")], [])
+    assert hist_wrong == "" && hist_asked.any({ x => x.contains("ui.cover") && x.contains("\"internal\":true") })
+}
+
 test "the bar for finding begins below the print controls" {
     let t = odin.Tab { id: 2, page: 2, live: 2, url: "file:///a.pdf", title: "A", print: .Some(odin.Print { from: 1, title: "A" }), session: Map.new(), told: Set.new() }
     let state = "{\"name\":\"state\",\"data\":${describe(0, [t], [], 2, false, false, false, [])}}"

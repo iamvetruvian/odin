@@ -382,6 +382,10 @@ priv fn Browser.serve_trusted(mut b: Browser, number: u32, move x: Letter) needs
     match move message {
         .Shift { x, y, but, .. } => b.shift(number, Slid { x, y, but }, lies)
         .Frame { x, y, width, height } => b.paint(number, x, y, width, height, pixels, lies)
+        .Coast(c) => if b.page(number) is .Some(i) { b.pages[i].coast.coming = .Some(move c) }
+        .Beyond { y, rows, above, below } => if b.page(number) is .Some(i) { b.pages[i].hear_beyond(y, rows, above, below) }
+        .Under(all) => if b.page(number) is .Some(i) { b.pages[i].hear_under(move all) }
+        .Belt(what) => if b.page(number) is .Some(i) { b.pages[i].hear_belt(what) }
         .Painted => b.show_picture(number)
         .Caret(at) => b.hear_caret(number, at)
         .Cursor { look, own, at } => b.news.push(.Cursor { page: number, look: Look.checked(look, move own, at) })

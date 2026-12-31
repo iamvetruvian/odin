@@ -100,6 +100,7 @@ priv struct Shell {
     over_tools: bool = false
     tools_drag: bool = false
     tools_edge_hover: bool = false
+    internal_sheet: bool = false
     pick_active_tab: u32 = 0
     tools_opened_at: u64 = 0
     tools_open_kind: str = ""
@@ -1120,9 +1121,11 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: odin.Browser, move n: od
                     s.tools_opened_at = 0
                 }
                 if s.mode is .DevTools(_) {
-                    for (x0, y0, x1, y1) in parts { s.soil(Part { x0, y0, x1, y1 }) }
+                    if slid.is_some() { s.soil_all() }
+                    else { for (x0, y0, x1, y1) in parts { s.soil(Part { x0, y0, x1, y1 }) } }
                 } else if s.tools_sheet(d) is .Some(ts) {
-                    for (x0, y0, x1, y1) in parts { if (Part { x0, y0, x1, y1 }).on(ts) is .Some(p) { s.soil(p) } }
+                    if slid.is_some() { s.soil(ts) }
+                    else { for (x0, y0, x1, y1) in parts { if (Part { x0, y0, x1, y1 }).on(ts) is .Some(p) { s.soil(p) } } }
                 }
             } else if page == s.face {
                 s.lacks_bar = false
@@ -1473,7 +1476,7 @@ priv fn describe_wish(w: Option<odin.KeySheet>, tab: u32) -> str {
 
 /// The entries of the menu bar that can do nothing with this tab in front.
 priv fn dimmed(t: odin.Tab, can_reopen: bool) -> Vec<str> {
-    let out: Vec<str> = if t.is_drawn() { ["reload", "picture", "print", "bookmark", "find", "find selected", "find next", "find before"] } else { [] }
+    let out: Vec<str> = if t.is_drawn() { ["reload", "picture", "print", "bookmark", "find", "find selected", "find next", "find before", "tools", "tools console", "tools pick"] } else { [] }
     let is_web = odin.scheme_of(t.url) is "http" | "https"
     for (what, can) in [("back", t.can_back()), ("forward", t.can_forward()), ("reopen", can_reopen), ("stop", t.loading), ("save", is_web), ("share", is_web)] { if !can { out.push(what.clone()) } }
     out
@@ -1677,6 +1680,7 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: odin.Browser, name: str
         "ui.cover" => {
             s.covered = places(p, "rects")
             s.glass = places(p, "glass")
+            s.internal_sheet = is_on(p, "internal")
             if s.move_page(d, b, number(p.get_view("left")), number(p.get_view("top")), number(p.get_view("edge"))) {
                 s.note_filled(d, b, 0, s.height)
                 s.lacks_bar = true
@@ -1687,7 +1691,12 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: odin.Browser, name: str
         }
         "ui.tools.open" => {
             let tab = number(p.get_view("tab")).to_u32()
-            s.open_or_focus_tools(mut d, mut b, if tab != 0 { tab } else { b.active_in(s.id) }, word(p, "panel"))
+            let target = if tab != 0 { tab } else { b.active_in(s.id) }
+            if s.is_internal_page(b, target) {
+                s.tell(mut b, "notice", quote("Developer tools are not supported on this page"))
+                return "{}"
+            }
+            s.open_or_focus_tools(mut d, mut b, target, word(p, "panel"))
         }
         "ui.tools.close" => {
             let tab = number(p.get_view("tab")).to_u32()
@@ -1801,6 +1810,10 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: odin.Browser, name: str
         "ui.tools.inspect" => {
             let tab = number(p.get_view("tab")).to_u32()
             let target = if tab != 0 { tab } else { b.active_in(s.id) }
+            if s.is_internal_page(b, target) {
+                s.tell(mut b, "notice", quote("Developer tools are not supported on this page"))
+                return "{}"
+            }
             let (px, py) = s.in_page(b, target, number(p.get_view("x")), number(p.get_view("y")))
             s.open_or_focus_tools(mut d, mut b, target, "elements")
             if b.tab(target) is .Some(t) {
@@ -2543,7 +2556,9 @@ priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: odin.Browser, what: str) 
         "bar" => s.tell(mut b, "bar", "null")
         "tools" | "tools console" | "tools pick" => {
             let sub = what[5..].trim()
-            if sub == "" && b.tabs[i].has_tools && s.mode is .Browser {
+            if s.internal_sheet {
+                s.tell(mut b, "notice", quote("Developer tools are not supported on this page"))
+            } else if sub == "" && b.tabs[i].has_tools && s.mode is .Browser {
                 b.open_tools(tab, false)
                 if !b.tabs.any({ t => t.has_tools && t.tools_undocked == 0 && t.window == s.id }) { s.tools_page = 0 }
                 s.tools_visible = false
@@ -2551,6 +2566,8 @@ priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: odin.Browser, what: str) 
                 if s.focus_target == .Tools { s.focus(mut d, mut b, false) }
                 s.sync_tools_insets(d, mut b)
                 s.soil_all()
+            } else if s.is_internal_page(b, tab) {
+                s.tell(mut b, "notice", quote("Developer tools are not supported on this page"))
             } else {
                 let panel = if sub == "console" { "console" } else { "elements" }
                 s.open_or_focus_tools(mut d, mut b, tab, panel)
@@ -4008,6 +4025,15 @@ priv fn Shell.sync_tools_insets(mut s: Shell, d: Desktop, mut b: odin.Browser) {
     for x in s.beside { b.leave_room(x.tab, tl, tr, tb) }
     if s.tools_page != 0 { b.resize_tools(s.id, s.tools_view(d)) }
     let _ = s.line_up(d, b)
+}
+
+/// Whether `tab` is a browser-drawn internal page (New Tab, Settings, Downloads, Print Preview)
+/// or covered by an internal modal sheet (History, Bookmarks, Passwords, Clear).
+priv fn Shell.is_internal_page(s: Shell, b: odin.Browser, tab: u32) -> bool {
+    if s.internal_sheet { return true }
+    let .Some(t) = b.tab(tab) else { return true }
+    let x: view odin.Tab = b.tabs[t]
+    x.is_settings() || x.is_downloads() || x.print.is_some() || (!b.is_driven && x.is_fresh())
 }
 
 priv fn Shell.open_or_focus_tools(mut s: Shell, mut d: Desktop, mut b: odin.Browser, tab: u32, panel: str) needs { Desk } {

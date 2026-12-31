@@ -62,7 +62,7 @@ fn Page.shown_belt(p: Page) -> Option<layout.Belt> { if p.belt.node.is_some() { 
 
 /// The element whose content shall be one now, or `NONE`: the box that the user scrolls, or may scroll next.
 priv fn Page.wants_belt(p: Page) -> dom.NodeId {
-    let is_simple = p.near.belts.1 > 0 && p.realm == 0 && p.opening.kind == .Page && p.screen.picture == .Frames && p.view.zoomed == 1.0 && !p.view.night && !p.view.paper && p.films.below.hole.is_none() && !p.web.cast.shows && !p.is_unseen()
+    let is_simple = !p.opening.trusted && p.near.belts.1 > 0 && p.realm == 0 && p.opening.kind == .Page && p.screen.picture == .Frames && p.view.zoomed == 1.0 && !p.view.night && !p.view.paper && p.films.below.hole.is_none() && !p.web.cast.shows && !p.is_unseen()
     if !is_simple { return dom.NONE }
     let (n, at) = web.box_under(p)
     if n.is_none() || p.now >= at + LETS_GO || n == p.belt.refused && p.belt.node.is_none() && (p.belt.refused_at == p.screen.placed || p.now < p.belt.again) { dom.NONE } else { n }

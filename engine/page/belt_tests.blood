@@ -269,3 +269,12 @@ test "what goes from around something in a box goes from the rows that are paint
         }
     } }
 }
+
+test "trusted pages never create a scroll belt even when promoted from a spare with belt memory" {
+    let l = lab_of([("about:devtools", "<!DOCTYPE html><style>body { margin: 0 } #s { height: 200px; overflow: auto; background: #fff } p { height: 60px; margin: 20px }</style><div id=s>${std.text.join(["<p>$i</p>" for i in 0..30u32], "")}</div>")], Opening { trusted: true, ..Opening.blank() })
+    l.p.near.belts = (0, 4_000_000)
+    l.run(5000.0)
+    l.aim(90.0, 90.0)
+    l.run(1000.0)
+    assert l.p.belt.node.is_none() && l.p.near.wants_spare == 0
+}

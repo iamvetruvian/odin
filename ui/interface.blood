@@ -1527,7 +1527,7 @@ function cover() {
     // Whoever clicks right after a question came or moved means what was below the mouse until then.
     const boxes = JSON.stringify(places(['visitor', 'offer', 'plea', 'passkey', 'dialog']))
     if (boxes !== stood) stood = boxes, asked_at = performance.now()
-    const next = { left, top, edge, tab: state.active, rects, glass: places(['glass']) }, text = JSON.stringify(next)
+    const next = { left, top, edge, tab: state.active, rects, glass: places(['glass']), internal: open === 'history' || open === 'passwords' || open === 'clear' }, text = JSON.stringify(next)
     for (const [name, size] of [['--left', begins], ['--end', end], ['--edge', edge], ['--right', end], ['--below', edge], ['--first', left]]) root.style.setProperty(name, size + 'px')
     if (text !== covered) covered = text, run('ui.cover', next)
 }
@@ -3018,7 +3018,7 @@ function entries(quiet) {
         ['Print', 'Ctrl+P', !is_drawn(tab()) && press('print')],
         ['Save a picture of the page', 'Ctrl+Alt+S', !is_drawn(tab()) && press('picture')],
         null,
-        ['Developer tools', 'Ctrl+Shift+I', press('tools')],
+        ['Developer tools', 'Ctrl+Shift+I', is_page(tab()) && press('tools')],
         null,
         ...newer ? [newer] : [],
         ['Settings', 'Ctrl+,', press('settings')],
