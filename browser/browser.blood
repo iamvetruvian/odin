@@ -1440,7 +1440,8 @@ fn Browser.lose_page(mut b: Browser, wrong: u32, why: str) needs { Machine } {
 priv fn Browser.lose_one(mut b: Browser, number: u32, why: str) needs { Machine } {
     let i = b.page(number) ?? return
     let role = b.pages[i].role
-    for a in b.asks { if a.1 == number { let _ = b.tools_asks_binary.remove(a.0) } }
+    let dropped_asks = [a.0 for a in b.asks if a.1 == number]
+    for id in dropped_asks { let _ = b.tools_asks_binary.remove(id) }
     b.asks.retain({ a => a.1 != number })
     if role is .Spare { b.spares_fail = true }
     if role is .Interface(window) { b.news.push(.FaceGone { window, why: why.clone() }) }
