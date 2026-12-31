@@ -118,7 +118,7 @@ test "the developer tools hear of each request what went out, what came back, an
 }
 
 test "body metadata describes text, images, and untrusted media types without base64 JSON" {
-    assert body_meta("text/html; charset=utf-8", .Some(b"<b>\"\xff".to_vec())) == "{\"binary\":true,\"text\":true,\"mime\":\"text/html\",\"size\":6}"
+    assert body_meta("text/html; charset=utf-8", .Some(b"<b>\"\xff".to_vec())) == "{\"binary\":true,\"text\":true,\"mime\":\"text/html\",\"size\":5}"
     assert body_meta("application/ld+json", .Some(b"1".to_vec())) == "{\"binary\":true,\"text\":true,\"mime\":\"application/ld+json\",\"size\":1}"
     assert body_meta("image/png", .Some(b"ab".to_vec())) == "{\"binary\":true,\"image\":true,\"mime\":\"image/png\",\"size\":2}"
     assert body_meta("font/woff2", .Some(b"ab".to_vec())).contains("2 B of font/woff2")
@@ -284,6 +284,7 @@ test "worker target enumeration includes SharedWorker across tabs via b.circle a
             let start = page.Child { id: 5, kind: .Worker, url: "https://a.example/s.js", source: .None, module: false, sandbox: .None, name: "sw", view: DEFAULT_VIEW, shared: true }
             b.say(one, .Child(start.clone()))
             let worker = b.shared[0].page
+            if b.page(worker) is .Some(wk) { b.pages[wk].is_open = true; b.pages[wk].origin = "https://a.example" }
             b.say(two, .Child(page.Child { id: 9, ..start }))
             b.open_tools(tab2, true)
             let list = b.tools_rpc(tools, "tools.core.targets", "\"tab\":$tab2")

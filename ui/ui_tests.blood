@@ -1329,11 +1329,11 @@ test "about:devtools core stays under 35 KB JS, lazy-loads modules, and handles 
     assert wrong_dirty == "" && shows_dirty.contains("3") && shows_dirty.contains("2")
     let (_, _, wrong_crash, shows_crash) = devtools_told([attach, "{\"name\":\"tools.tab_crashed\",\"data\":{\"tab\":4,\"why\":\"boom\"}}"])
     assert wrong_crash == "" && shows_crash.contains("Reload tab")
-    // New DevTools shortcuts in keys.blood.
+    // DevTools shortcuts in keys.blood; Ctrl+Shift+D/P stay scoped to DevTools focus in shell.blood so web editors keep them.
     if !std.os.macos() {
-        assert shortcut(page.KeyPress { down: true, key: "D", code: "KeyD", text: "", mods: page.CONTROL | page.SHIFT, repeat: false }) == "tools dock"
+        assert shortcut(page.KeyPress { down: true, key: "D", code: "KeyD", text: "", mods: page.CONTROL | page.SHIFT, repeat: false }) == ""
         assert shortcut(page.KeyPress { down: true, key: "M", code: "KeyM", text: "", mods: page.CONTROL | page.SHIFT, repeat: false }) == "tools device"
-        assert shortcut(page.KeyPress { down: true, key: "P", code: "KeyP", text: "", mods: page.CONTROL | page.SHIFT, repeat: false }) == "tools command"
+        assert shortcut(page.KeyPress { down: true, key: "P", code: "KeyP", text: "", mods: page.CONTROL | page.SHIFT, repeat: false }) == ""
         assert shortcut(page.KeyPress { down: true, key: "]", code: "BracketRight", text: "", mods: page.CONTROL, repeat: false }) == "tools next"
         assert shortcut(page.KeyPress { down: true, key: "[", code: "BracketLeft", text: "", mods: page.CONTROL, repeat: false }) == "tools prev"
     }

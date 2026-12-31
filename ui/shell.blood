@@ -3408,8 +3408,13 @@ priv fn Shell.take_key(mut s: Shell, mut d: Desktop, mut b: odin.Browser, k: pag
         if s.little.is_some() && !(what is "close" | "close window" | "quit" | "cut" | "copy" | "paste" | "undo" | "redo" | "paste plain" | "select all") { what = "" }
         // In the address bar these arrows go to the ends of the line, and in a page it says so itself.
         if std.os.macos() && s.is_typing && k.key.starts_with("Arrow") && (what is "back" | "forward") { what = "" }
+        let in_tools = s.focus_target == .Tools || s.mode is .DevTools(_)
+        if in_tools && what == "" && k.mods == (COMMAND | page.SHIFT) {
+            let key = page.shortcut_key(k.key, k.code).lower()
+            if key == "d" { what = "tools dock" }
+            else if key == "p" { what = "tools command" }
+        }
         if what != "" {
-            let in_tools = s.focus_target == .Tools || s.mode is .DevTools(_)
             if in_tools && what is "zoom in" | "zoom out" | "zoom reset" {
                 s.zoom_tools(d, mut b, if what == "zoom in" { "in" } else if what == "zoom out" { "out" } else { "reset" })
                 if !s.swallowed.contains(k.code) { s.swallowed.push(k.code.clone()) }

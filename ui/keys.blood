@@ -119,13 +119,13 @@ priv fn other_shortcut(k: page.KeyPress) -> str {
         "0" if !shift => "zoom reset"
         "s" => if shift { "side" } else { "save" }
         "o" => if shift { "bookmarks" } else { "open file" }
-        "p" => if shift { "tools command" } else { "print" }
+        "p" => if shift { "" } else { "print" }
         // On Windows nobody expects it, and it lies between those that close and change tabs. Firefox has it with Shift there.
         "q" => if shift || !std.os.windows() { "quit" } else { "" }
         "j" => if shift { "tools console" } else { "downloads" }
         "i" => if shift { "tools" } else { "" }
         "c" => if shift { "tools pick" } else { "" }
-        "d" => if shift { "tools dock" } else { "bookmark" }
+        "d" => if shift { "" } else { "bookmark" }
         "m" => if shift { "tools device" } else { "" }
         "]" if !shift => "tools next"
         "[" if !shift => "tools prev"
