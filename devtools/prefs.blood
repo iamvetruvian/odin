@@ -39,8 +39,8 @@ pub struct DevToolsPrefs {
     pub format: u8 = DEVTOOLS_FORMAT
     pub dock: DockSide = .Right
     pub last_docked: DockSide = .Right
-    pub right_width: u32 = 420
-    pub left_width: u32 = 420
+    pub right_width: u32 = 540
+    pub left_width: u32 = 540
     pub bottom_height: u32 = 280
     pub undocked_width: u32 = 960
     pub undocked_height: u32 = 680

@@ -93,11 +93,13 @@ priv struct Shell {
     tools_visible: bool = false
     tools_dock: odin.DockSide = .Right
     tools_last_docked: odin.DockSide = .Right
-    tools_size: f32 = 420.0
+    tools_size: f32 = 540.0
     tools_zoom: f32 = 1.0
     tools_cursor: css.Cursor = .Default
     tools_lost: Vec<u64> = []
     over_tools: bool = false
+    tools_drag: bool = false
+    tools_edge_hover: bool = false
     pick_active_tab: u32 = 0
     tools_opened_at: u64 = 0
     tools_open_kind: str = ""
@@ -734,6 +736,7 @@ priv fn Shell.edge_at(s: Shell, d: Desktop, x: f32, y: f32) -> u32 {
 /// The desktop has the mouse from now on, and tells nobody when its button goes up.
 priv fn Shell.let_mouse_go(mut s: Shell, mut b: odin.Browser) needs { Desk } {
     s.is_held = false
+    s.tools_drag = false
     b.send(s.under(), .Mouse(page.Mouse { kind: .Up, x: s.mouse_at.0, y: s.mouse_at.1, button: 0, buttons: 0, clicks: 1, mods: 0 }))
 }
 
@@ -2937,7 +2940,7 @@ priv fn places(p: std.json.Value, name: str) -> Vec<paint.Rect> {
 priv fn Shell.place(s: Shell, d: Desktop, b: odin.Browser, x: f32, y: f32) -> (f32, f32) {
     if s.mode is .DevTools(_) { return (x / s.tools_zoom, y / s.tools_zoom) }
     if s.over_face { return (x, y) }
-    if s.in_tools_box(d, x, y) is .Some((tx, ty)) { return ((x - tx) / s.tools_zoom, (y - ty) / s.tools_zoom) }
+    if s.over_tools && s.tools_box(d) is .Some((tx, ty, _, _)) { return ((x - tx) / s.tools_zoom, (y - ty) / s.tools_zoom) }
     s.in_page(b, s.over, x, y)
 }
 
@@ -3251,6 +3254,64 @@ priv fn Shell.move_mouse(mut s: Shell, mut d: Desktop, mut b: odin.Browser, m: p
     if edge != 0 {
         d.display.set_cursor(s.w, match edge { 1 | 2 => .NsResize, 4 | 8 => .EwResize, 5 | 10 => .NwseResize, _ => .NeswResize })
         return if m.kind == .Down { d.display.pull_edge(s.w, edge) }
+    }
+    if s.tools_drag {
+        if s.tools_box(d) is .Some(_) {
+            let is_end = m.kind is .Up | .Gone || (m.kind == .Move && m.buttons == 0)
+            if m.kind != .Gone {
+                let v = s.view(d)
+                let (avail_w, avail_h) = ((v.width - s.start_at - s.edge).max(1.0), (v.height - s.top - s.edge).max(1.0))
+                let next = match s.tools_dock {
+                    .Right => if avail_w >= 480.0 { (avail_w - (m.x - s.start_at)).clamp(240.0, avail_w - 240.0) } else { s.tools_size }
+                    .Left => if avail_w >= 480.0 { (m.x - s.start_at).clamp(240.0, avail_w - 240.0) } else { s.tools_size }
+                    .Bottom => if avail_h >= 240.0 { (avail_h - (m.y - s.top)).clamp(120.0, avail_h - 120.0) } else { s.tools_size }
+                    .Undocked => s.tools_size
+                }
+                if (next - s.tools_size).abs() >= 0.5 {
+                    s.tools_size = next
+                    s.sync_tools_insets(d, mut b)
+                    s.soil_all()
+                }
+            }
+            if is_end {
+                s.tools_drag = false
+                s.is_held = false
+                let prefs = b.devtools_prefs()
+                match s.tools_dock {
+                    .Left => prefs.left_width = s.tools_size.round().to_u32()
+                    .Bottom => prefs.bottom_height = s.tools_size.round().to_u32()
+                    _ => prefs.right_width = s.tools_size.round().to_u32()
+                }
+                b.save_devtools_prefs(prefs)
+                s.tools_edge_hover = s.on_tools_edge(d, m.x, m.y)
+                if s.tools_edge_hover {
+                    d.display.set_cursor(s.w, if s.tools_dock == .Bottom { .NsResize } else { .EwResize })
+                } else {
+                    s.follow_mouse(mut d, mut b, m.x, m.y)
+                    s.point(mut d)
+                }
+            } else {
+                d.display.set_cursor(s.w, if s.tools_dock == .Bottom { .NsResize } else { .EwResize })
+            }
+            return
+        }
+        s.tools_drag = false
+        s.is_held = false
+        s.tools_edge_hover = false
+    }
+    if !s.is_held && !s.covers(m.x, m.y) && s.mode is .Browser && s.on_tools_edge(d, m.x, m.y) {
+        s.tools_edge_hover = true
+        d.display.set_cursor(s.w, if s.tools_dock == .Bottom { .NsResize } else { .EwResize })
+        if m.kind == .Down && m.button == 0 {
+            s.tools_drag = true
+            s.is_held = true
+            s.note_hint(mut b, "")
+            return
+        }
+        if m.kind == .Move && m.buttons == 0 { return }
+    } else if s.tools_edge_hover {
+        s.tools_edge_hover = false
+        s.point(mut d)
     }
     if s.little == .Some(.Film) { s.point(mut d) }
     s.follow_mouse(mut d, mut b, m.x, m.y)
@@ -3840,6 +3901,17 @@ priv fn Shell.tools_box(s: Shell, d: Desktop) -> Option<(f32, f32, f32, f32)> {
 priv fn Shell.in_tools_box(s: Shell, d: Desktop, x: f32, y: f32) -> Option<(f32, f32)> {
     let (tx, ty, tw, th) = s.tools_box(d)?
     if x >= tx && x < tx + tw && y >= ty && y < ty + th { .Some((tx, ty)) } else { .None }
+}
+
+/// Whether the mouse is on the draggable inner edge between the page and docked DevTools.
+priv fn Shell.on_tools_edge(s: Shell, d: Desktop, x: f32, y: f32) -> bool {
+    let (tx, ty, tw, th) = s.tools_box(d) ?? return false
+    match s.tools_dock {
+        .Right => x >= tx - 3.0 && x < tx + 5.0 && y >= ty && y < ty + th
+        .Left => x >= tx + tw - 5.0 && x < tx + tw + 3.0 && y >= ty && y < ty + th
+        .Bottom => y >= ty - 3.0 && y < ty + 5.0 && x >= tx && x < tx + tw
+        .Undocked => false
+    }
 }
 
 priv fn Shell.tools_insets(s: Shell, d: Desktop) -> (f32, f32, f32) {

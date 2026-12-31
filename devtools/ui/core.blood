@@ -54,9 +54,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 [hidden] { display: none !important; }
 #shell { position: relative; display: flex; flex-direction: column; height: 100%; width: 100%; overflow: hidden; }
 #dock-edge { position: absolute; z-index: 5; touch-action: none; }
-#shell[data-dock="right"] #dock-edge { left: 0; top: 0; bottom: 0; width: 4px; cursor: col-resize; }
-#shell[data-dock="left"] #dock-edge { right: 0; top: 0; bottom: 0; width: 4px; cursor: col-resize; }
-#shell[data-dock="bottom"] #dock-edge { left: 0; right: 0; top: 0; height: 4px; cursor: row-resize; }
+#shell[data-dock="right"] #dock-edge { left: 0; top: 0; bottom: 0; width: 6px; cursor: col-resize; }
+#shell[data-dock="left"] #dock-edge { right: 0; top: 0; bottom: 0; width: 6px; cursor: col-resize; }
+#shell[data-dock="bottom"] #dock-edge { left: 0; right: 0; top: 0; height: 6px; cursor: row-resize; }
 #shell[data-dock="undocked"] #dock-edge { display: none; }
 #dock-edge:hover, #dock-edge:focus-visible { background: var(--press); }
 #topbar { flex: none; display: flex; align-items: center; gap: 2px; height: 32px; padding: 0 4px; background: var(--bar); border-bottom: 1px solid var(--line); user-select: none; }
@@ -218,7 +218,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   const announce = msg => { $('live').textContent = ''; setTimeout(() => $('live').textContent = msg, 10) }
 
   let manifest = { protoVer: 1, isPrivate: false, panels: [] }
-  let prefs = { dock: 'right', lastDocked: 'right', rightWidth: 420, leftWidth: 420, bottomHeight: 280, drawerOpen: false, drawerPanel: 'drawer-console', drawerSize: 220, drawerOrient: 'horizontal', panelOrder: [], theme: 'system', zoom: 1, tabSize: 2, wordWrap: false, preserveConsole: false, preserveNetwork: false, shortcutPreset: 'default', customShortcuts: {}, ignorePatterns: [], ignoreThirdParty: false, ignoreAnonymous: false, allowPasting: false }
+  let prefs = { dock: 'right', lastDocked: 'right', rightWidth: 540, leftWidth: 540, bottomHeight: 280, drawerOpen: false, drawerPanel: 'drawer-console', drawerSize: 220, drawerOrient: 'horizontal', panelOrder: [], theme: 'system', zoom: 1, tabSize: 2, wordWrap: false, preserveConsole: false, preserveNetwork: false, shortcutPreset: 'default', customShortcuts: {}, ignorePatterns: [], ignoreThirdParty: false, ignoreAnonymous: false, allowPasting: false }
   let activeTab = 0, activePanel = 'elements', dock = 'right', picking = false
   let activeTarget = 'top', targets = [], lastFocusBeforeModal = null
   const sessions = new Map(), parts = new Map(), partPromises = new Map(), panelHosts = new Map()
@@ -637,7 +637,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
     const r = $('tab-more').getBoundingClientRect()
     openMenu(overflowPanels.map(id => { const p = mainPanels().find(x => x.id === id); return { label: p?.title || id, run: () => selectPanel(id) } }), r.left - 60, r.bottom + 4)
   }
-  $('tablist').ondblclick = () => rpc('ui.tools.resize', { tab: activeTab, size: dock === 'bottom' ? 280 : 420 })
+  $('tablist').ondblclick = () => rpc('ui.tools.resize', { tab: activeTab, size: dock === 'bottom' ? 280 : 540 })
   $('cnt-err').onclick = () => selectPanel('console').then(() => parts.get('console')?.setLevel?.('error'))
   $('cnt-warn').onclick = () => selectPanel('console').then(() => parts.get('console')?.setLevel?.('warning'))
   $('cnt-iss').onclick = () => openDrawer()
@@ -650,18 +650,15 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
     $('body').classList.toggle('vertical', next === 'vertical')
   }
 
-  // Dock & drawer edge resize
+  // Dock edge pointer drag is handled natively in Shell; keep mouse selection suppressed and keyboard resize here.
   const dockEdge = $('dock-edge')
-  dockEdge.onpointerdown = e => dockEdge.setPointerCapture(e.pointerId)
-  dockEdge.onpointermove = e => {
-    if (!dockEdge.hasPointerCapture(e.pointerId)) return
-    const delta = dock === 'left' ? e.clientX : dock === 'right' ? innerWidth - e.clientX : innerHeight - e.clientY
-    if (delta > 120) rpc('ui.tools.resize', { tab: activeTab, size: Math.round(delta) })
-  }
+  dockEdge.onmousedown = e => e.preventDefault()
   dockEdge.onkeydown = e => {
-    const step = { ArrowLeft: dock === 'left' ? -24 : 24, ArrowRight: dock === 'left' ? 24 : -24, ArrowUp: 24, ArrowDown: -24 }[e.key]
+    const step = dock === 'bottom'
+      ? ({ ArrowUp: 24, ArrowDown: -24 }[e.key] || 0)
+      : ({ ArrowLeft: dock === 'left' ? -24 : 24, ArrowRight: dock === 'left' ? 24 : -24 }[e.key] || 0)
     if (!step) return
-    const cur = dock === 'left' ? prefs.leftWidth : dock === 'bottom' ? prefs.bottomHeight : prefs.rightWidth
+    const cur = Math.round((dock === 'bottom' ? innerHeight : innerWidth) * (prefs.zoom || 1))
     rpc('ui.tools.resize', { tab: activeTab, size: Math.max(120, cur + step) }); e.preventDefault()
   }
   const drawerEdge = $('drawer-edge')
