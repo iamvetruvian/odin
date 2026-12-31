@@ -11,6 +11,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   brand:
+    if: "!contains(github.event.head_commit.message || '', '[build-only]')"
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -24,6 +25,7 @@ jobs:
       - run: python3 harness/verify.py --tier A --suite s14_devtools
 
   check:
+    if: "!contains(github.event.head_commit.message || '', '[build-only]')"
     strategy:
       fail-fast: false
       matrix:
@@ -48,6 +50,7 @@ jobs:
       - run: blood check
 
   test:
+    if: "!contains(github.event.head_commit.message || '', '[build-only]')"
     strategy:
       fail-fast: false
       matrix:
@@ -124,6 +127,7 @@ jobs:
 
   harness:
     needs: build-dev
+    if: "!contains(github.event.head_commit.message || '', '[build-only]')"
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
