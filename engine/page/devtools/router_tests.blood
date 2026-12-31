@@ -69,6 +69,7 @@ test "Ping replies Ok, Dirty(DIRTY_TREE) fires once until Rows re-arms, and Leav
     let _ = l.eval("document.body.append(document.createElement('i')); 0")
     assert l.tools == [(0u32, "dirty:${DIRTY_TREE}")]
     l.p.hear(.Tools { id: 0, ask: .Leave }, l.now)
+    l.run(5000.0)
     assert l.p.tools.kept.is_empty() && l.p.tools.open.is_empty() && l.p.tools.rows.is_empty() && !l.p.tools.waits
     assert l.p.picked().is_some()
 }
