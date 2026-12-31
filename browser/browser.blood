@@ -53,6 +53,8 @@ pub struct Options {
     again: bool = false
     calm: bool = false
     restart: Restart = Restart {}
+    /// Open DevTools immediately when the initial browser window becomes ready (`--open-devtools`).
+    pub open_devtools: bool = false
     /// Who gives the commands, if this browser is a session of `odin driver`.
     driver: Option<driver.Driver> = .None
 }
@@ -115,8 +117,10 @@ pub struct Browser {
     spares_fail: bool = false
     /// Runs that a page asked for with `odin.run`: the run, the page, and its number for it.
     asks: Vec<(u32, u32, u32)> = []
+    tools_asks_binary: Set<u32> = Set.new()
     tools_asked: Vec<ToolsQuestion> = []
     traced: Vec<TracedRequest> = []
+    devtools_prefs_cache: Option<DevToolsPrefs> = .None
     plugins: Vec<Plugin> = []
     plugin_commands: Vec<PluginCommand> = []
     judged: Vec<Judged> = []
@@ -224,6 +228,12 @@ pub enum News {
     Guessed { text: str, words: Vec<str> }
     /// The process of this window's interface is gone, by a mistake of ours, and why. `open_interface` brings another one.
     FaceGone { window: u32, why: str }
+    /// The `about:devtools` process of this window crashed.
+    ToolsGone { window: u32, why: str }
+    /// Ensures DevTools is attached to `tab` in browser `window` (used for redocking and Inspect).
+    ToolsAttach { window: u32, tab: u32, panel: str }
+    /// Forwards a temporary `#marks` overlay payload (page coordinates) to `tab`'s host window.
+    ToolsMark { window: u32, tab: u32, data: str }
     /// Something in `tabs` changed.
     Tabs
     /// The picture of a page may have moved. Then these parts of it changed: from x and y, up to x and y. `painted` says that all that is on
@@ -625,6 +635,8 @@ enum Role {
     Tab(u32)
     /// The toolbar of a window and what belongs to it. It is ours, but it runs like any page.
     Interface(u32)
+    /// The shared `about:devtools` process for a docked or undocked window.
+    Tools(u32)
     /// The `main.js` of a plugin.
     Plugin
     /// A frame or a Worker of the page with this number.
@@ -1002,7 +1014,7 @@ fn Page.fd(p: Page) -> i32 { if p.process is .Some(c) { c.fd } else { -1 } }
 /// Has room for two pictures more than it shows, so that one with another size fits beside the last one, wherever that lies, and in a tab for rows beyond the
 /// view of each. Only what is written to takes memory.
 fn Page.make_room(mut p: Page) needs { Paper } {
-    let (all, is_ours) = (area_of(p.view), p.role is .Interface(_))
+    let (all, is_ours) = (area_of(p.view), p.role is .Interface(_) | .Tools(_))
     let need = 3 * (all + if is_ours { 0 } else { page.MOST_SPARE / 4 * 5 })
     // One box scrolls by itself at the most. A process that waits for its page has this already.
     let belts = std.num.max(if is_ours { 0u64 } else { all + page.MOST_ON_BELT }, p.sheet.belts)
@@ -1092,7 +1104,7 @@ fn Browser.give_process(mut b: Browser, number: u32, picture: page.Picture) -> b
     // Where there are windows, a page that nobody sees may come into one. Until then its sheet has no room.
     if picture != .None || (b.options.window || b.options.may_show) && b.top_of(number).is_some() {
         b.pages[i].sheet = Sheet.new()
-        if (b.options.below || b.options.mixes) && picture != .Clear { b.pages[i].trays = Sheet.of_trays(b.options.mixes) }
+        if (b.options.below || b.options.mixes) && picture != .Clear && !(b.pages[i].role is .Tools(_)) { b.pages[i].trays = Sheet.of_trays(b.options.mixes) }
     }
     b.pages[i].sees = picture
     // Nothing else of the environment: what the user keeps there is none of a page's business. It has threads for films and WebGL, and five for calls, of which one
@@ -1193,6 +1205,59 @@ fn Browser.open_trusted(mut b: Browser, role: Role, view: page.View, address: st
     }))
     b.pages[i].send(.Head(text_head(address, "text/html;charset=utf-8")))
     number
+}
+
+/// Starts (or promotes a strictly fresh `Role.Spare` into) the `about:devtools` process for `window`.
+pub fn Browser.open_tools_page(mut b: Browser, window: u32, html: str, view: page.View) -> u32 needs { Machine } {
+    // Only promote a spare that has never opened any document or touched web content.
+    let ready = b.pages.find_index({ p => p.role is .Spare && !p.is_open && p.url == "" })
+    let number = if ready is .Some(k) {
+        let n = b.pages[k].number
+        b.pages[k].role = .Tools(window)
+        b.pages[k].see(.Frames)
+        b.pages[k].begun = std.sys.Clock.now()
+        b.pages[k].fit(view)
+        n
+    } else {
+        b.start_page(.Tools(window), view, .Frames) ?? return 0
+    }
+    let i = b.page(number) ?? return 0
+    b.pages[i].is_open = true
+    b.pages[i].url = "about:devtools"
+    b.pages[i].send(.Open(page.Opening {
+        url: "about:devtools", referrer: "", cookies: page.SeenCookies {}, local: [], session: [], history_length: 1, state: .None, scroll_y: 0.0,
+        user_agent: USER_AGENT, languages: b.languages.clone(), zone_offset: zone_minutes(), zone_name: b.zone_name.clone(), scripts: [], trusted: true,
+    }))
+    b.pages[i].send(.Head(text_head("about:devtools", "text/html;charset=utf-8")))
+    b.pages[i].send(.Body { id: 0, data: std.bytes.of_str(html), done: true })
+    b.pages[i].send(.Shown(true))
+    b.keep_spare()
+    number
+}
+
+/// Resizes the `about:devtools` page of `window`.
+pub fn Browser.resize_tools(mut b: Browser, window: u32, view: page.View) {
+    for p in mut b.pages { if p.role == .Tools(window) { p.fit(view) } }
+}
+
+/// Sends news (`{"name": .., "data": ..}`) to the `about:devtools` page of `window`.
+pub fn Browser.tell_tools_window(mut b: Browser, window: u32, text: str) {
+    for p in mut b.pages { if p.role == .Tools(window) { p.send(.Told { id: 0, text: text.clone() }) } }
+}
+
+/// Answers a binary RPC (`odin.runBinary`) from `about:devtools`, enforcing `MAX_RPC_BYTES`.
+pub fn Browser.told_bytes(mut b: Browser, id: u32, move data: Vec<u8>, error: str) {
+    let _ = b.tools_asks_binary.remove(id)
+    let k = b.asks.find_index({ a => a.0 == id }) ?? return
+    let (_, number, ask) = b.asks[k]
+    let _ = b.asks.try_remove(k)
+    if b.page(number) is .Some(i) {
+        if data.len() > MAX_RPC_BYTES {
+            b.pages[i].send(.ToldBytes { id: ask, data: [], error: "Binary reply exceeds 16 MiB" })
+        } else {
+            b.pages[i].send(.ToldBytes { id: ask, data: move data, error: error.clone() })
+        }
+    }
 }
 
 /// Changes the size of the interface of a window, or how it looks.
@@ -1375,9 +1440,11 @@ fn Browser.lose_page(mut b: Browser, wrong: u32, why: str) needs { Machine } {
 priv fn Browser.lose_one(mut b: Browser, number: u32, why: str) needs { Machine } {
     let i = b.page(number) ?? return
     let role = b.pages[i].role
+    for a in b.asks { if a.1 == number { let _ = b.tools_asks_binary.remove(a.0) } }
     b.asks.retain({ a => a.1 != number })
     if role is .Spare { b.spares_fail = true }
     if role is .Interface(window) { b.news.push(.FaceGone { window, why: why.clone() }) }
+    if role is .Tools(window) { b.news.push(.ToolsGone { window, why: why.clone() }) }
     if role is .Plugin { b.lose_plugin(number, why) }
     b.fail_runs(number, "The page crashed: $why")
     if role is .Child(_) {
@@ -1409,6 +1476,10 @@ priv fn Browser.lose_one(mut b: Browser, number: u32, why: str) needs { Machine 
     b.tabs[t].dialog = .None
     b.tabs[t].loading = false
     b.tabs[t].crashed = why.clone()
+    if b.tabs[t].has_tools {
+        let host = b.tools_target_window(t)
+        b.tell_tools_window(host, "{\"name\":\"tools.tab_crashed\",\"data\":{\"tab\":$id,\"why\":${in_quotes(why)}}}")
+    }
     b.news.push(.Tabs)
 }
 
@@ -1599,6 +1670,10 @@ pub fn Browser.ask_to_close(mut b: Browser, id: u32) needs { Machine } { if b.ta
 
 pub fn Browser.close_tab(mut b: Browser, id: u32) needs { Machine } {
     let t = b.tab(id) ?? return
+    if b.tabs[t].has_tools {
+        b.open_tools(id, false)
+        t = b.tab(id) ?? return
+    }
     if b.fronts[b.front_at(b.tabs[t].window)].came_alone && b.tabs[t].opener is .Some((by, _)) && b.page(by) is .Some(i) { b.pages[i].stays_put = true }
     b.note_past(t)
     b.end_print(t)
@@ -1701,12 +1776,12 @@ fn Browser.view_of(b: Browser, id: u32) -> page.View {
     }
     if v.outer.is_none() { v.outer = .Some((v.width, v.height)) }
     if b.tab(id) is .Some(t) && b.tabs[t].full == 0 {
+        // Reserve docked DevTools room before dividing any side-by-side split-tab row.
+        v = page.View { width: (v.width - b.tabs[t].tools_left - b.tabs[t].tools_right).max(1.0), height: (v.height - b.tabs[t].tools_below).max(1.0), ..v }
         if b.tabs[t].row != 0 {
             let row = b.places_in_row(t, v.width)
             for (x, _, wide) in row { if x == id { v = page.View { width: wide, beside: row.len() > 1, ..v } } }
         }
-        // The developer tools are beside the page or below it.
-        v = page.View { width: (v.width - b.tabs[t].right).max(1.0), height: (v.height - b.tabs[t].below).max(1.0), ..v }
     }
     page.View { width: v.width / zoom, height: v.height / zoom, scale: v.scale * zoom, zoom, fine: std.os.linux() && v.scale > 1.0, ..v }
 }

@@ -12,6 +12,8 @@ const MOST_LINE: u64 = 300
 /// What such scripts see and the page doesn't: `$0` is the element that the user picked, `$(selector)` finds the first element, and `$$(selector)` an
 /// array of all. A page that calls something so keeps its own.
 pub fn typed_scope(mut p: page.Page) -> js.Object {
+    // Only documents (`Page` and `Frame`) have a DOM for `$0`, `$`, and `$$`.
+    if p.opening.kind == .Worker { return js.scope_of(mut p, []) }
     let names: Vec<(str, js.Value)> = []
     for name in [r"$0", r"$", r"$$"] {
         let key = p.vm.key(name)

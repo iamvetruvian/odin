@@ -1,0 +1,327 @@
+/// Versioned DevTools preferences stored at `${profile}/devtools.bin`.
+/// Private windows read-only inherit safe UI preferences from the parent profile
+/// and never write to disk or inherit ignore lists / history / paste overrides.
+namespace odin
+
+const DEVTOOLS_FORMAT: u8 = 1
+const DEVTOOLS_FILE: str = "devtools.bin"
+const LEGACY_TOOLS_FILE: str = "tools"
+
+@derive(Copy, Eq, bind.Pack)
+pub enum DockSide {
+    Right
+    Bottom
+    Left
+    Undocked
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub enum ToolsTheme {
+    System
+    Light
+    Dark
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub enum DrawerOrientation {
+    Horizontal
+    Vertical
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub enum ShortcutPreset {
+    Default
+    VsCode
+}
+
+@derive(bind.Pack)
+pub struct DevToolsPrefs {
+    pub format: u8 = DEVTOOLS_FORMAT
+    pub dock: DockSide = .Right
+    pub last_docked: DockSide = .Right
+    pub right_width: u32 = 420
+    pub left_width: u32 = 420
+    pub bottom_height: u32 = 280
+    pub undocked_width: u32 = 960
+    pub undocked_height: u32 = 680
+    pub drawer_open: bool = false
+    pub drawer_panel: str = "drawer-console"
+    pub drawer_size: u32 = 220
+    pub drawer_orient: DrawerOrientation = .Horizontal
+    pub panel_order: Vec<str> = []
+    pub theme: ToolsTheme = .System
+    pub zoom: f32 = 1.0
+    pub tab_size: u8 = 2
+    pub word_wrap: bool = false
+    pub preserve_console: bool = false
+    pub preserve_network: bool = false
+    pub shortcut_preset: ShortcutPreset = .Default
+    pub custom_shortcuts: Vec<(str, str)> = []
+    pub ignore_patterns: Vec<str> = []
+    pub ignore_third_party: bool = false
+    pub ignore_anonymous: bool = false
+    pub allow_pasting: bool = false
+}
+
+priv fn clamp_u32(v: u32, lo: u32, hi: u32) -> u32 { if v < lo { lo } else if v > hi { hi } else { v } }
+
+priv fn trim_str(move s: str, limit: u64) -> str {
+    if s.len() <= limit { return s }
+    let end = limit
+    while end > 0 && !s.is_char_boundary(end) { end -= 1 }
+    s[..end].clone()
+}
+
+/// Normalizes untrusted preference values loaded from disk or RPC.
+pub fn DevToolsPrefs.clamped(move p: DevToolsPrefs) -> DevToolsPrefs {
+    let last_docked = if p.last_docked == .Undocked { DockSide.Right } else { p.last_docked }
+    let zoom = if p.zoom.is_finite() { p.zoom.clamp(0.5, 3.0) } else { 1.0 }
+    let tab_size = if p.tab_size is 2 | 4 | 8 { p.tab_size } else { 2 }
+    let drawer_panel = if p.drawer_panel == "" || p.drawer_panel.len() > 64 { "drawer-console" } else { p.drawer_panel }
+    let order: Vec<str> = []
+    for x in move p.panel_order {
+        if order.len() >= 64 { break }
+        if x != "" && x.len() <= 64 { order.push(x) }
+    }
+    let shortcuts: Vec<(str, str)> = []
+    for pair in move p.custom_shortcuts {
+        if shortcuts.len() >= 128 { break }
+        if pair.0 != "" && pair.0.len() <= 64 && pair.1.len() <= 64 { shortcuts.push(pair) }
+    }
+    let ignores: Vec<str> = []
+    for pat in move p.ignore_patterns {
+        if ignores.len() >= 256 { break }
+        if pat != "" && pat.len() <= 256 { ignores.push(pat) }
+    }
+    DevToolsPrefs {
+        format: DEVTOOLS_FORMAT,
+        dock: p.dock,
+        last_docked,
+        right_width: clamp_u32(p.right_width, 240, 2400),
+        left_width: clamp_u32(p.left_width, 240, 2400),
+        bottom_height: clamp_u32(p.bottom_height, 120, 1800),
+        undocked_width: clamp_u32(p.undocked_width, 240, 2400),
+        undocked_height: clamp_u32(p.undocked_height, 120, 1800),
+        drawer_open: p.drawer_open,
+        drawer_panel,
+        drawer_size: clamp_u32(p.drawer_size, 80, 1200),
+        drawer_orient: p.drawer_orient,
+        panel_order: order,
+        theme: p.theme,
+        zoom,
+        tab_size,
+        word_wrap: p.word_wrap,
+        preserve_console: p.preserve_console,
+        preserve_network: p.preserve_network,
+        shortcut_preset: p.shortcut_preset,
+        custom_shortcuts: shortcuts,
+        ignore_patterns: ignores,
+        ignore_third_party: p.ignore_third_party,
+        ignore_anonymous: p.ignore_anonymous,
+        allow_pasting: p.allow_pasting,
+    }
+}
+
+/// Keeps only harmless UI preferences for Private windows.
+pub fn DevToolsPrefs.private_copy(move p: DevToolsPrefs) -> DevToolsPrefs {
+    let c = p.clamped()
+    DevToolsPrefs {
+        format: DEVTOOLS_FORMAT,
+        dock: c.dock,
+        last_docked: c.last_docked,
+        right_width: c.right_width,
+        left_width: c.left_width,
+        bottom_height: c.bottom_height,
+        undocked_width: c.undocked_width,
+        undocked_height: c.undocked_height,
+        drawer_open: false,
+        drawer_panel: "drawer-console",
+        drawer_size: c.drawer_size,
+        drawer_orient: c.drawer_orient,
+        panel_order: [],
+        theme: c.theme,
+        zoom: c.zoom,
+        tab_size: c.tab_size,
+        word_wrap: c.word_wrap,
+        preserve_console: false,
+        preserve_network: false,
+        shortcut_preset: c.shortcut_preset,
+        custom_shortcuts: c.custom_shortcuts,
+        ignore_patterns: [],
+        ignore_third_party: false,
+        ignore_anonymous: false,
+        allow_pasting: false,
+    }
+}
+
+/// Parses versioned `${profile}/devtools.bin` bytes.
+pub fn devtools_prefs_in(bytes: [u8]) -> Option<DevToolsPrefs> {
+    if bytes.is_empty() || bytes[0] != DEVTOOLS_FORMAT { return .None }
+    let x = (try unpack<DevToolsPrefs>(bytes)).ok()?
+    .Some(x.clamped())
+}
+
+/// Imports the legacy plain-text `${profile}/tools` string (`"right 500 200"` or `"below 500 200"`).
+pub fn legacy_tools_place_in(text: str) -> Option<DevToolsPrefs> {
+    let parts = text.trim().split_whitespace()
+    if parts.is_empty() { return .None }
+    let side = parts[0]
+    if side != "right" && side != "below" { return .None }
+    let p = DevToolsPrefs {}
+    if side == "below" {
+        p.dock = .Bottom
+        p.last_docked = .Bottom
+    }
+    if parts.len() >= 2 {
+        if (try std.num.parse_u64(parts[1])).ok() is .Some(w) { p.right_width = clamp_u32(std.num.min(w, 2400).to_u32(), 240, 2400) }
+    }
+    if parts.len() >= 3 {
+        if (try std.num.parse_u64(parts[2])).ok() is .Some(h) { p.bottom_height = clamp_u32(std.num.min(h, 1800).to_u32(), 120, 1800) }
+    }
+    .Some(p.clamped())
+}
+
+/// Loads (and caches) DevTools preferences. Never writes to disk in Private mode.
+pub fn Browser.devtools_prefs(mut b: Browser) -> DevToolsPrefs needs { std.sys.Fs } {
+    if b.devtools_prefs_cache is .Some(cached) { return cached.clone() }
+    let loaded: DevToolsPrefs = if b.is_private() {
+        let own = b.profile.own.clone()
+        let raw: Option<DevToolsPrefs> = if own == "" { .None } else {
+            match try std.sys.Fs.read_regular_bounded("$own/$DEVTOOLS_FILE", MAX_MESSAGE) {
+                .Ok(bytes) => devtools_prefs_in(bytes)
+                .Err(_) => .None
+            }
+        }
+        (raw ?? DevToolsPrefs {}).private_copy()
+    } else {
+        match b.profile.read_from(DEVTOOLS_FILE, { data => devtools_prefs_in(data) }) {
+            .Some(p) => p
+            .None => {
+                let own = b.profile.own.clone()
+                if own == "" { DevToolsPrefs {} } else {
+                    legacy_tools_place_in(std.sys.Fs.read_text("$own/$LEGACY_TOOLS_FILE") ?? "") ?? DevToolsPrefs {}
+                }
+            }
+        }
+    }
+    b.devtools_prefs_cache = .Some(loaded.clone())
+    loaded
+}
+
+/// Updates cached DevTools preferences and persists only for non-Private disk profiles.
+pub fn Browser.save_devtools_prefs(mut b: Browser, move prefs: DevToolsPrefs) needs { Machine } {
+    let clean = if b.is_private() { prefs.private_copy() } else { prefs.clamped() }
+    if !b.is_private() && b.profile.folder != "" {
+        let bytes = pack(clean)
+        b.keep("${b.profile.folder}/$DEVTOOLS_FILE", move bytes)
+    }
+    b.devtools_prefs_cache = .Some(clean)
+}
+
+pub fn dock_side_name(d: DockSide) -> str {
+    match d { .Right => "right", .Bottom => "bottom", .Left => "left", .Undocked => "undocked" }
+}
+
+pub fn parse_dock_side(s: str) -> Option<DockSide> {
+    match s {
+        "right" => .Some(.Right)
+        "bottom" | "below" => .Some(.Bottom)
+        "left" => .Some(.Left)
+        "undocked" => .Some(.Undocked)
+        _ => .None
+    }
+}
+
+priv fn theme_name(t: ToolsTheme) -> str {
+    match t { .System => "system", .Light => "light", .Dark => "dark" }
+}
+
+priv fn orient_name(o: DrawerOrientation) -> str {
+    match o { .Horizontal => "horizontal", .Vertical => "vertical" }
+}
+
+priv fn preset_name(s: ShortcutPreset) -> str {
+    match s { .Default => "default", .VsCode => "vscode" }
+}
+
+pub fn DevToolsPrefs.to_json(p: DevToolsPrefs) -> str {
+    let order = [std.json.Value.Str(x.clone()).encode() for x in p.panel_order]
+    let ignores = [std.json.Value.Str(x.clone()).encode() for x in p.ignore_patterns]
+    let cuts = ["\"${escape_key(x.0)}\":${std.json.Value.Str(x.1.clone()).encode()}" for x in p.custom_shortcuts]
+    let zoom_pct = (p.zoom * 100.0).round() / 100.0
+    "{\"dock\":\"${dock_side_name(p.dock)}\",\"lastDocked\":\"${dock_side_name(p.last_docked)}\",\"rightWidth\":${p.right_width},\"leftWidth\":${p.left_width},\"bottomHeight\":${p.bottom_height},\"undockedWidth\":${p.undocked_width},\"undockedHeight\":${p.undocked_height},\"drawerOpen\":${p.drawer_open},\"drawerPanel\":${std.json.Value.Str(p.drawer_panel.clone()).encode()},\"drawerSize\":${p.drawer_size},\"drawerOrient\":\"${orient_name(p.drawer_orient)}\",\"panelOrder\":[${std.text.join(order, ",")}],\"theme\":\"${theme_name(p.theme)}\",\"zoom\":$zoom_pct,\"tabSize\":${p.tab_size},\"wordWrap\":${p.word_wrap},\"preserveConsole\":${p.preserve_console},\"preserveNetwork\":${p.preserve_network},\"shortcutPreset\":\"${preset_name(p.shortcut_preset)}\",\"customShortcuts\":{${std.text.join(cuts, ",")}},\"ignorePatterns\":[${std.text.join(ignores, ",")}],\"ignoreThirdParty\":${p.ignore_third_party},\"ignoreAnonymous\":${p.ignore_anonymous},\"allowPasting\":${p.allow_pasting}}"
+}
+
+priv fn escape_key(s: str) -> str {
+    let enc = std.json.Value.Str(s.clone()).encode()
+    if enc.len() >= 2 { enc[1..enc.len() - 1].clone() } else { "" }
+}
+
+/// Applies a JSON patch object onto `p`, then clamps all fields.
+pub fn DevToolsPrefs.apply_json(move p: DevToolsPrefs, patch: std.json.Value) -> DevToolsPrefs {
+    if patch.get_view("dock") is .Some(v) && v.as_str() is .Some(s) {
+        if parse_dock_side(s) is .Some(d) {
+            p.dock = d
+            if d != .Undocked { p.last_docked = d }
+        }
+    }
+    if patch.get_view("lastDocked") is .Some(v) && v.as_str() is .Some(s) {
+        if parse_dock_side(s) is .Some(d) && d != .Undocked { p.last_docked = d }
+    }
+    if patch.get_view("rightWidth") is .Some(v) && v.as_u64() is .Some(n) { p.right_width = std.num.min(n, 2400).to_u32() }
+    if patch.get_view("leftWidth") is .Some(v) && v.as_u64() is .Some(n) { p.left_width = std.num.min(n, 2400).to_u32() }
+    if patch.get_view("bottomHeight") is .Some(v) && v.as_u64() is .Some(n) { p.bottom_height = std.num.min(n, 1800).to_u32() }
+    if patch.get_view("undockedWidth") is .Some(v) && v.as_u64() is .Some(n) { p.undocked_width = std.num.min(n, 2400).to_u32() }
+    if patch.get_view("undockedHeight") is .Some(v) && v.as_u64() is .Some(n) { p.undocked_height = std.num.min(n, 1800).to_u32() }
+    if patch.get_view("drawerOpen") is .Some(v) && v.as_bool() is .Some(b) { p.drawer_open = b }
+    if patch.get_view("drawerPanel") is .Some(v) && v.as_str() is .Some(s) { p.drawer_panel = trim_str(s.clone(), 64) }
+    if patch.get_view("drawerSize") is .Some(v) && v.as_u64() is .Some(n) { p.drawer_size = std.num.min(n, 1200).to_u32() }
+    if patch.get_view("drawerOrient") is .Some(v) && v.as_str() is .Some(s) {
+        if s == "horizontal" { p.drawer_orient = .Horizontal }
+        else if s == "vertical" { p.drawer_orient = .Vertical }
+    }
+    if patch.get_view("panelOrder") is .Some(v) && v.is_array() {
+        let next: Vec<str> = []
+        for i in 0..std.num.min(v.len(), 64) {
+            if v.at_view(i) is .Some(item) && item.as_str() is .Some(s) { next.push(trim_str(s.clone(), 64)) }
+        }
+        p.panel_order = next
+    }
+    if patch.get_view("theme") is .Some(v) && v.as_str() is .Some(s) {
+        match s {
+            "system" => p.theme = .System
+            "light" => p.theme = .Light
+            "dark" => p.theme = .Dark
+            _ => {}
+        }
+    }
+    if patch.get_view("zoom") is .Some(v) && v.as_f64() is .Some(z) { p.zoom = z.to_f32() }
+    if patch.get_view("tabSize") is .Some(v) && v.as_u64() is .Some(n) {
+        if n is 2 | 4 | 8 { p.tab_size = n.to_u8() }
+    }
+    if patch.get_view("wordWrap") is .Some(v) && v.as_bool() is .Some(b) { p.word_wrap = b }
+    if patch.get_view("preserveConsole") is .Some(v) && v.as_bool() is .Some(b) { p.preserve_console = b }
+    if patch.get_view("preserveNetwork") is .Some(v) && v.as_bool() is .Some(b) { p.preserve_network = b }
+    if patch.get_view("shortcutPreset") is .Some(v) && v.as_str() is .Some(s) {
+        if s == "default" { p.shortcut_preset = .Default }
+        else if s == "vscode" { p.shortcut_preset = .VsCode }
+    }
+    if patch.get_view("customShortcuts") is .Some(v) && v is .Object { keys, values } {
+        let next: Vec<(str, str)> = []
+        for i in 0..std.num.min(keys.len(), 128) {
+            if values[i].as_str() is .Some(s) { next.push((trim_str(keys[i].clone(), 64), trim_str(s.clone(), 64))) }
+        }
+        p.custom_shortcuts = next
+    }
+    if patch.get_view("ignorePatterns") is .Some(v) && v.is_array() {
+        let next: Vec<str> = []
+        for i in 0..std.num.min(v.len(), 256) {
+            if v.at_view(i) is .Some(item) && item.as_str() is .Some(s) { next.push(trim_str(s.clone(), 256)) }
+        }
+        p.ignore_patterns = next
+    }
+    if patch.get_view("ignoreThirdParty") is .Some(v) && v.as_bool() is .Some(b) { p.ignore_third_party = b }
+    if patch.get_view("ignoreAnonymous") is .Some(v) && v.as_bool() is .Some(b) { p.ignore_anonymous = b }
+    if patch.get_view("allowPasting") is .Some(v) && v.as_bool() is .Some(b) { p.allow_pasting = b }
+    p.clamped()
+}

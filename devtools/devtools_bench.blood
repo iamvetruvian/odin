@@ -1,0 +1,37 @@
+/// Native Blood microbenchmarks for DevTools manifest filtering, prefs packing, and part lookup.
+namespace odin
+
+pub fn bench_devtools_manifest(mut b: std.perf.Bencher) -> u64 {
+    let caps = Capabilities {
+        proto_ver: page.TOOLS_PROTO_VER,
+        domains: [("core", 1), ("dom", 1), ("styles", 1), ("console", 1), ("network", 1)],
+        is_private: false,
+    }
+    for c in [Cap.Core, Cap.Dom, Cap.Css, Cap.Console, Cap.Network] { caps.set(c) }
+    let n: u64 = 0
+    while b.step() {
+        n += manifest_domains_json(caps).len()
+    }
+    n
+}
+
+pub fn bench_devtools_prefs_pack(mut b: std.perf.Bencher) -> u64 {
+    let p = DevToolsPrefs {}
+    let n: u64 = 0
+    while b.step() {
+        let bytes = pack(p)
+        n += bytes.len()
+        if devtools_prefs_in(bytes) is .Some(d) { n += d.right_width.to_u64() }
+    }
+    n
+}
+
+pub fn bench_devtools_part_lookup(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 0
+    while b.step() {
+        for name in ["elements", "console", "network", "settings"] {
+            if devtools.part_source(name) is .Some(s) { n += s.len() }
+        }
+    }
+    n
+}

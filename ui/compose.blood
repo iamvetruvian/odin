@@ -92,6 +92,39 @@ priv fn compose(mut row: [u32], x: u32, y: u32, known: (u64, u64), face: [u32], 
     lay(mut row, x, face, sheet.x1, std.u32.MAX, false)
 }
 
+/// Single-pass row compositor when docked `about:devtools` is open beside or below the active tab.
+/// `page_sheet` and `tools_sheet` are strictly disjoint; `face` (menus/dialogs) still layers over both,
+/// and video `Hole` alpha handling is preserved strictly inside `page_sheet`.
+priv fn compose_with_tools(mut row: [u32], x: u32, y: u32, page_known: (u64, u64), tools_known: (u64, u64), face: [u32], filled: [(u32, u32)], page_sheet: Part, tools_sheet: Part, ground: u32, is_open: bool = false) {
+    let has_page = page_known.0 < page_known.1
+    let has_tools = tools_known.0 < tools_known.1
+    for i in 0..row.len {
+        let in_p = has_page && i >= page_known.0 && i < page_known.1
+        let in_t = has_tools && i >= tools_known.0 && i < tools_known.1
+        if !in_p && !in_t { row[i] = ground }
+        else if in_t { row[i] |= 0xFF00_0000 }
+    }
+    let x_end = x.saturating_add(row.len.to_u32())
+    let p_in_y = y >= page_sheet.y0 && y < page_sheet.y1 && page_sheet.x0 < page_sheet.x1
+    let t_in_y = y >= tools_sheet.y0 && y < tools_sheet.y1 && tools_sheet.x0 < tools_sheet.x1
+    if !p_in_y && !t_in_y { return lay(mut row, x, face, 0, std.u32.MAX, false) }
+    // Collect up to 2 disjoint covered horizontal spans sorted left-to-right.
+    let (s0a, s0b, s0_open, s1a, s1b, s1_open) = if p_in_y && t_in_y {
+        if page_sheet.x0 < tools_sheet.x0 { (page_sheet.x0, page_sheet.x1, is_open, tools_sheet.x0, tools_sheet.x1, false) }
+        else { (tools_sheet.x0, tools_sheet.x1, false, page_sheet.x0, page_sheet.x1, is_open) }
+    } else if p_in_y {
+        (page_sheet.x0, page_sheet.x1, is_open, x_end, x_end, false)
+    } else {
+        (tools_sheet.x0, tools_sheet.x1, false, x_end, x_end, false)
+    }
+    let (fa, fb) = if y.to_u64() < filled.len { filled[y] } else { (0u32, 0u32) }
+    lay(mut row, x, face, 0, s0a, false)
+    if s0a < s0b { lay(mut row, x, face, std.num.max(fa, s0a), std.num.min(fb, s0b), s0_open) }
+    if s0b < s1a { lay(mut row, x, face, s0b, s1a, false) }
+    if s1a < s1b { lay(mut row, x, face, std.num.max(fa, s1a), std.num.min(fb, s1b), s1_open) }
+    lay(mut row, x, face, std.num.max(s0b, s1b), std.u32.MAX, false)
+}
+
 /// Lays what the interface has from column `a` up to `b` over pixels of a row. Both begin with column `x`.
 priv fn lay(mut row: [u32], x: u32, face: [u32], a: u32, b: u32, is_open: bool) {
     let (from, to, solid) = (a.saturating_sub(x).to_u64(), std.num.min(b.saturating_sub(x).to_u64(), std.num.min(row.len, face.len)), if is_open { 0u32 } else { 0xFF00_0000 })

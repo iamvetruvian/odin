@@ -1,0 +1,363 @@
+/// Unit, integration, security, docking, Worker, Private-mode, and prefs fuzz tests for DevTools.
+namespace odin
+
+/// Sends a JSON RPC (`tools.*` or other) from an `about:devtools` (or spoofed) page.
+priv fn Browser.tools_rpc(mut b: Browser, face: u32, name: str, params: str, id: u32 = 9) -> str needs { Machine } {
+    let _ = b.sent(face)
+    let body = if params == "" { "{}" } else { "{$params}" }
+    b.say(face, .Ask { id, text: "{\"name\":\"$name\",\"params\":$body}" })
+    b.told_to(face)
+}
+
+/// Sends a binary RPC (`odin.runBinary`) from a page.
+priv fn Browser.tools_bin(mut b: Browser, face: u32, name: str, params: str, id: u32 = 11) -> (Vec<u8>, str) needs { Machine } {
+    let _ = b.sent(face)
+    let body = if params == "" { "{}" } else { "{$params}" }
+    b.say(face, .AskBinary { id, text: "{\"name\":\"$name\",\"params\":$body}" })
+    for m in b.sent(face) {
+        if m is .ToldBytes { data, error, .. } { return (data.clone(), error.clone()) }
+    }
+    ([], "")
+}
+
+/// All text replies sent to `face` since the last check.
+priv fn Browser.told_to(mut b: Browser, face: u32) -> str {
+    let out: Vec<str> = []
+    for m in b.sent(face) { if m is .Told { text, .. } { out.push(text.clone()) } }
+    std.text.join(out, "\n")
+}
+
+/// Pretends an already-attached `about:devtools` page bound to `window`.
+priv fn Browser.pretend_tools(mut b: Browser, window: u32) -> u32 needs { Machine } {
+    b.pretend(.Tools(window), 0, "about:devtools")
+}
+
+test "the developer tools hear once that there is something new, and only the page that was asked may answer them" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (id, top) = b.pretend_tab("https://a.example/")
+            let win = b.tabs[0].window
+            let frame = b.pretend(.Child(top), 3, "https://b.example/")
+            let tools = b.pretend_tools(win)
+            let hello = page.Out.Console(page.Message { level: .Log, text: "\"hello\"", url: "https://a.example/x.js", line: 1, column: 2 })
+            b.say(top, hello)
+            // Before somebody opens them nobody gets anything, and a plugin only gets agent output.
+            assert b.told_to(tools) == "" && b.tools_rpc(tools, "tools.console.list", "\"tab\":$id,\"from\":0") == "{\"error\":\"The tools are closed\"}"
+            b.open_tools(id, true)
+            let plugin = b.pretend(.Plugin, 0, "plugin:x")
+            b.say(plugin, .Ask { id: 5, text: "{\"name\":\"console\",\"params\":{\"tab\":$id,\"from\":0}}" })
+            assert b.told_to(plugin).starts_with("{\"result\":\"log: ")
+            let listed = b.tools_rpc(tools, "tools.console.list", "\"tab\":$id,\"from\":0")
+            assert listed == "{\"result\":{\"first\":0,\"since\":0,\"errors\":0,\"warnings\":0,\"issues\":0,\"all\":[{\"level\":\"log\",\"text\":\"\\\"hello\\\"\",\"url\":\"https://a.example/x.js\",\"line\":1,\"column\":2}]}}"
+            for _ in 0..3u64 { b.say(top, hello) }
+            assert b.told_to(tools) == "{\"name\":\"tools.dirty\",\"data\":{\"tab\":$id,\"bits\":${page.DIRTY_CONSOLE},\"url\":\"https://a.example/\",\"errors\":0,\"warnings\":0,\"issues\":0}}"
+            assert b.tools_rpc(tools, "tools.console.list", "\"tab\":$id,\"from\":3").starts_with("{\"result\":{\"first\":3,\"since\":0,")
+            assert b.tools_rpc(tools, "tools.console.list", "\"tab\":$id,\"from\":9").contains("\"all\":[]")
+            // A script goes to the frame that it is for, and counts as what the user did there.
+            assert b.tools_rpc(tools, "tools.console.eval", "\"tab\":$id,\"frame\":\"3\",\"script\":\"1\"") == "" && b.is_real(frame) && !b.is_real(top)
+            let asked = b.sent(frame)
+            assert asked.len() == 1 && asked[0] is .Tools { ask: .Run(script), .. } && script == "1"
+            let .Tools { id: question, .. } = asked[0] else { return }
+            // Spoofed reply from the wrong frame is ignored; only the asked frame answers.
+            b.say(top, .Tools { id: question, reply: .Json("\"no\"") })
+            assert b.told_to(tools) == ""
+            b.say(frame, .Tools { id: question, reply: .Json("{\"</script>\":1}") })
+            assert b.told_to(tools) == "{\"result\":\"{\\\"</script>\\\":1}\"}"
+            // Whoever is gone gives no answer any more, and there is an end to what one can say.
+            let _ = b.tools_rpc(tools, "tools.console.inside", "\"tab\":$id,\"frame\":\"3\",\"object\":1,\"from\":0")
+            b.drop_page(frame)
+            assert b.told_to(tools) == "{\"error\":\"This page is gone\"}"
+            assert b.tools_rpc(tools, "tools.console.eval", "\"tab\":$id,\"frame\":\"3.9\",\"script\":\"1\"").contains("gone") && b.tools_asked.is_empty()
+            // They take room from the view of their tab, and none when they are closed.
+            b.leave_room(id, 0.0, 300.0, 0.0)
+            assert b.view_of(id).width == DEFAULT_VIEW.width - 300.0 && b.view_of(id).height == DEFAULT_VIEW.height
+            b.open_tools(id, false)
+            b.say(top, hello)
+            assert b.sent(top).any({ m => m is .Tools { ask: .Leave, .. } })
+            assert !b.pages.any({ p => p.role is .Tools(_) })
+            // `Role.Tools` cannot invoke ordinary window actions like `ui.clear`.
+            let fresh_tools = b.pretend_tools(win)
+            b.news = []
+            assert b.tools_rpc(fresh_tools, "ui.clear", "\"seconds\":0").contains("\"error\"")
+            assert !b.news.any({ n => n is .Asked { name, .. } && name == "ui.clear" })
+        }
+    } }
+}
+
+test "the developer tools hear of each request what went out, what came back, and when, and stream raw bodies" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (id, top) = b.pretend_tab("https://a.example/")
+            let tools = b.pretend_tools(b.tabs[0].window)
+            assert b.net.place(top, "https://a.example/", .Public, .None, b.who_at(top))
+            let wish = net.Wish { hop: 0, url: "https://a.example/api", method: "POST", headers: [("X-Own", "1\"")], size: .None, purpose: .Fetch, is_document: false, is_frame: false }
+            let told = net.Told { url: wish.url.clone(), status: 201, reason: "Made", headers: [("content-type", "application/json")], kind: "application/json", protocol: "h2", size: 7, decoded: 9 }
+            let now = net.Sighting { page: top, id: 77, time: 1000.0, begun: 1000.0, linked: 1020.0, wish: wish.clone(), what: .Sent }
+            // Nothing is kept of closed tabs.
+            b.trace_request(net.Sighting { what: .Ended(told.clone()), ..now.clone() })
+            assert b.traced.is_empty()
+            b.open_tools(id, true)
+            assert b.tools_rpc(tools, "tools.network.list", "\"tab\":$id,\"from\":0") == "{\"result\":{\"turn\":0,\"all\":[]}}"
+            for (time, what) in [(1000.0f64, net.Sight.Sent), (1100.0, .Answered(told.clone())), (1130.0, .Ended(told.clone()))] {
+                b.trace_request(net.Sighting { time, what: what.clone(), ..now.clone() })
+            }
+            assert b.told_to(tools).lines().len() == 1
+            b.net.keep_body(77, true, b"{}".to_vec())
+            b.net.keep_body(77, false, b"{\"id\": 5}".to_vec())
+            let one = b.tools_rpc(tools, "tools.network.detail", "\"tab\":$id,\"key\":1,\"job\":77,\"hop\":0")
+            assert one == "{\"result\":{\"sent\":[[\"X-Own\",\"1\\\"\"]],\"got\":[[\"content-type\",\"application/json\"]],\"status\":201,\"reason\":\"Made\",\"protocol\":\"h2\",\"cached\":false,\"wire\":7,\"times\":[1000.0,1020.0,1100.0,1130.0],\"posted\":\"{}\",\"hasPostedBinary\":true,\"body\":{\"binary\":true,\"text\":true,\"mime\":\"application/json\",\"size\":9},\"messages\":[]}}"
+            let (raw, err) = b.tools_bin(tools, "tools.network.body_binary", "\"tab\":$id,\"job\":77,\"hop\":0,\"sent\":false")
+            assert err == "" && raw == b"{\"id\": 5}".to_vec()
+            let (ping, ping_err) = b.tools_bin(tools, "tools.core.ping_binary", "\"tab\":$id,\"n\":8")
+            assert ping_err == "" && ping == [0u8, 1, 2, 3, 4, 5, 6, 7]
+            assert b.tools_rpc(tools, "tools.network.detail", "\"tab\":$id,\"key\":1,\"job\":78,\"hop\":0").contains("\"error\":\"Nothing was kept of it\"")
+            b.open_tools(id, false)
+            assert b.traced.is_empty() && b.net.body_of(77, false).is_none()
+        }
+    } }
+}
+
+test "body metadata describes text, images, and untrusted media types without base64 JSON" {
+    assert body_meta("text/html; charset=utf-8", .Some(b"<b>\"\xff".to_vec())) == "{\"binary\":true,\"text\":true,\"mime\":\"text/html\",\"size\":6}"
+    assert body_meta("application/ld+json", .Some(b"1".to_vec())) == "{\"binary\":true,\"text\":true,\"mime\":\"application/ld+json\",\"size\":1}"
+    assert body_meta("image/png", .Some(b"ab".to_vec())) == "{\"binary\":true,\"image\":true,\"mime\":\"image/png\",\"size\":2}"
+    assert body_meta("font/woff2", .Some(b"ab".to_vec())).contains("2 B of font/woff2")
+    assert body_meta("image/\" onload=\"x", .Some(b"ab".to_vec())).contains("without a type")
+    assert body_meta("text/plain", .None).contains("too long")
+}
+
+test "what the user picks is there for an agent in the same tab, in whatever frame that is" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            b.options.only_opens = true
+            let (id, top) = b.pretend_tab("https://a.example/")
+            let frame = b.pretend(.Child(top), 3, "https://a.example/in")
+            let tools = b.pretend_tools(b.tabs[0].window)
+            b.open_tools(id, true)
+            b.let_in(id, "https://a.example", true)
+            let _ = b.sent(frame)
+            assert b.tools_rpc(tools, "tools.dom.pick", "\"tab\":$id,\"frame\":\"3\",\"node\":\"5.0\"") == ""
+            let asked = b.sent(frame)
+            assert asked.len() == 1 && asked[0] is .Tools { ask: .Pick { node, outer: false }, .. } && node == "5.0"
+            for (name, params, is_there) in [("click", "{\"target\":\"picked\"}", true), ("styles", "{\"target\":\"picked\"}", true), ("eval", "{\"script\":\"$0.id\"}", true), ("eval", "{\"script\":\"1\"}", false), ("click", "{\"target\":\"p\"}", false)] {
+                let _ = (b.sent(frame), b.sent(top))
+                b.begin_step(0, b.take_number(), Step { name: name.clone(), params: params.clone() })
+                assert (b.sent(frame).any({ m => m is .Do { .. } }), b.sent(top).any({ m => m is .Do { .. } })) == (is_there, !is_there)
+                b.refuse_step(0, "")
+            }
+            // Both pages know something that was picked, and the last one counts.
+            b.news = []
+            b.begin_step(0, b.take_number(), Step { name: "snapshot", params: "{}" })
+            let run = b.agents[0].run
+            for (n, name) in [(top, "Old"), (frame, "Pay")] { b.say(n, .Reply { id: run, reply: .Shows(page.Sight { lines: "main", meant: ["", "", "", "button \"$name\" \u{2}5.0\u{2}"] }) }) }
+            let heard = [a.text.clone() for n in b.news if n is .Answer(a)]
+            assert heard.len() == 1 && heard[0].ends_with("\n\n= The user picked button \"Pay\" e1: that is `picked` as a target, and $0 in eval") && !heard[0].contains("Old")
+            // The tools hear once that a document is another, and not again before they ask for rows.
+            let _ = b.tools_rpc(tools, "tools.dom.rows", "\"tab\":$id,\"from\":0,\"many\":9")
+            let _ = b.sent(tools)
+            for n in [top, frame, top] { b.say(n, .Tools { id: 0, reply: .Dirty(page.DIRTY_TREE) }) }
+            assert b.told_to(tools) == "{\"name\":\"tools.dirty\",\"data\":{\"tab\":$id,\"bits\":${page.DIRTY_TREE},\"url\":\"https://a.example/\"}}"
+            // What else they ask for goes to the page as it is.
+            for (rpc, params, want) in [
+                ("tools.dom.open", "\"node\":\"1.0\",\"on\":true,\"deep\":true", 0u64),
+                ("tools.dom.open", "\"node\":\"1.0\",\"on\":false", 1),
+                ("tools.dom.open_frame", "\"child\":3", 2),
+                ("tools.dom.at", "\"x\":1.5,\"y\":2", 3),
+                ("tools.dom.where_frame", "\"child\":3", 4),
+                ("tools.dom.where", "\"node\":\"1.0\"", 5),
+                ("tools.dom.find", "\"text\":\"a\",\"back\":true", 6),
+                ("tools.dom.rows", "\"from\":4,\"many\":5", 7),
+            ] {
+                let _ = (b.sent(top), b.tools_rpc(tools, rpc, "\"tab\":$id,$params"))
+                let all = b.sent(top)
+                assert all.len() == 1
+                let .Tools { ask, .. } = all[0] else { return }
+                let k = match ask { .Open { on: true, deep: true, .. } => 0u64, .Open { on: false, deep: false, .. } => 1, .OpenFrame(3) => 2, .At { x, y } if x == 1.5 && y == 2.0 => 3, .WhereFrame(3) => 4, .Where("1.0") => 5, .Find { text: "a", back: true } => 6, .Rows { from: 4, many: 5 } => 7, _ => 9 }
+                assert k == want
+            }
+        }
+    } }
+}
+
+test "zero cost when closed, multi-tab isolation in one shared Role.Tools, and immediate last-tab teardown" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (t1, _) = b.pretend_tab("https://one.example/")
+            let (t2, _) = b.pretend_tab("https://two.example/")
+            let win = b.tabs[0].window
+            // Zero DevTools processes or retained traces before open.
+            assert !b.pages.any({ p => p.role is .Tools(_) }) && b.traced.is_empty()
+            let tools = b.pretend_tools(win)
+            b.open_tools(t1, true)
+            b.open_tools(t2, true)
+            assert b.pages.count({ p => p.role == .Tools(win) }) == 1
+            // Closing Tab 1 leaves Tab 2 and the shared process alive.
+            b.open_tools(t1, false)
+            assert b.told_to(tools).contains("\"tools.tab_closed\"")
+            assert b.pages.count({ p => p.role == .Tools(win) }) == 1
+            assert b.tools_rpc(tools, "tools.core.counters", "\"tab\":$t1").contains("closed")
+            assert b.tools_rpc(tools, "tools.core.counters", "\"tab\":$t2").contains("\"errors\":0")
+            // Closing Tab 2 tears down the shared process immediately.
+            b.open_tools(t2, false)
+            assert !b.pages.any({ p => p.role is .Tools(_) })
+        }
+    } }
+}
+
+test "fresh-only Role.Spare promotion never reuses a previously opened or dirty page" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let win = b.front()
+            let dirty_open = b.pretend(.Spare, 0, "")
+            let dirty_url = b.pretend(.Spare, 0, "https://dirty.example/")
+            if b.page(dirty_url) is .Some(i) { b.pages[i].is_open = false }
+            let fresh = b.pretend(.Spare, 0, "")
+            if b.page(fresh) is .Some(i) { b.pages[i].is_open = false }
+            let picked = b.open_tools_page(win, "<!doctype html>", DEFAULT_VIEW)
+            assert picked == fresh
+            assert b.pages[b.page(fresh) ?? 0].role == .Tools(win)
+            assert b.pages[b.page(dirty_open) ?? 0].role == .Spare
+            assert b.pages[b.page(dirty_url) ?? 0].role == .Spare
+        }
+    } }
+}
+
+test "devtools security matrix blocks cross-window, AskBinary misuse, non-tools RPC, and oversize replies" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (t1, _) = b.pretend_tab("https://a.example/")
+            let w1 = b.tabs[0].window
+            let w2 = b.add_front(.None)
+            let (t2, _) = b.pretend_tab("https://b.example/", 0, w2)
+            let face = b.pretend(.Interface(w1), 0, "about:interface")
+            let plugin = b.pretend(.Plugin, 0, "plugin:x")
+            let tools1 = b.pretend_tools(w1)
+            b.open_tools(t1, true)
+            b.open_tools(t2, true)
+            // Cross-window tab denial.
+            assert b.tools_rpc(tools1, "tools.core.counters", "\"tab\":$t2").contains("not bound")
+            // Non-tools command denial and id == 0 rejection from Role.Tools.
+            assert b.tools_rpc(tools1, "navigate", "\"url\":\"https://evil.example/\"").contains("\"error\"")
+            assert b.tools_rpc(tools1, "tools.core.manifest", "", 0) == ""
+            // AskBinary denied on Interface and Plugin.
+            assert b.tools_bin(face, "tools.core.ping_binary", "\"tab\":$t1,\"n\":4").1 != ""
+            assert b.tools_bin(plugin, "tools.core.ping_binary", "\"tab\":$t1,\"n\":4").1 != ""
+            // > 16 MiB binary reply rejected by Browser.told_bytes.
+            let _ = b.sent(tools1)
+            b.asks.push((99, tools1, 7))
+            let _ = b.tools_asks_binary.insert(99)
+            let huge: Vec<u8> = std.bytes.of_str("x".repeat(MAX_RPC_BYTES + 1))
+            b.told_bytes(99, move huge, "")
+            let got = b.sent(tools1)
+            assert got.len() == 1 && got[0] is .ToldBytes { id: 7, data, error } && data.is_empty() && error.contains("16 MiB")
+        }
+    } }
+}
+
+test "4-mode docking subtracts insets and undocked DevTools windows stay excluded from browser fronts" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (id, _) = b.pretend_tab("https://a.example/")
+            let main_win = b.tabs[0].window
+            b.open_tools(id, true)
+            b.leave_room(id, 120.0, 200.0, 150.0)
+            let v = b.view_of(id)
+            assert v.width == DEFAULT_VIEW.width - 320.0 && v.height == DEFAULT_VIEW.height - 150.0
+            let ud = b.add_devtools_front(id, (960.0, 680.0))
+            assert b.devtools_of(ud) == id && b.front() == main_win
+            assert b.windows() == 1
+            b.set_tools_undocked(id, ud)
+            assert b.view_of(id).width == DEFAULT_VIEW.width && b.view_of(id).height == DEFAULT_VIEW.height
+            let _ = b.pretend_tools(ud)
+            b.close_tab(id)
+            assert !b.pages.any({ p => p.role == .Tools(ud) })
+        }
+    } }
+}
+
+test "worker target enumeration includes SharedWorker across tabs via b.circle and routes worker eval" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (_, one) = b.pretend_tab("https://a.example/")
+            let (tab2, two) = b.pretend_tab("https://a.example/other")
+            let tools = b.pretend_tools(b.tabs[0].window)
+            let start = page.Child { id: 5, kind: .Worker, url: "https://a.example/s.js", source: .None, module: false, sandbox: .None, name: "sw", view: DEFAULT_VIEW, shared: true }
+            b.say(one, .Child(start.clone()))
+            let worker = b.shared[0].page
+            b.say(two, .Child(page.Child { id: 9, ..start }))
+            b.open_tools(tab2, true)
+            let list = b.tools_rpc(tools, "tools.core.targets", "\"tab\":$tab2")
+            assert list.contains("\"shared_worker\"") && list.contains("\"page:$worker\"")
+            let _ = b.sent(worker)
+            assert b.tools_rpc(tools, "tools.console.eval", "\"tab\":$tab2,\"target\":\"page:$worker\",\"script\":\"1+1\"") == ""
+            assert b.sent(worker).any({ m => m is .Tools { ask: .Run("1+1"), .. } })
+        }
+    } }
+}
+
+test "private window inherits safe UI prefs read-only, strips sensitive fields, and performs zero disk writes" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        let dir = "${net.slashed(std.sys.temp_dir())}/odin-dt-priv-${hex(std.sys.Random.bytes(6) ?? [])}"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let seed = DevToolsPrefs {
+            dock: .Bottom, theme: .Dark, zoom: 1.5,
+            ignore_patterns: ["secret.js"], ignore_third_party: true,
+            allow_pasting: true, preserve_console: true, preserve_network: true,
+            panel_order: ["network", "console"],
+        }
+        let disk = pack(seed)
+        assert (try std.sys.Fs.write("$dir/$DEVTOOLS_FILE", disk)).is_ok()
+        with_lab(true) { mut b =>
+            b.options.private_of = "default"
+            b.profile.own = dir.clone()
+            b.profile.folder = ""
+            b.devtools_prefs_cache = .None
+            let got = b.devtools_prefs()
+            assert got.dock == .Bottom && got.theme == .Dark && got.zoom == 1.5
+            assert got.ignore_patterns.is_empty() && !got.ignore_third_party && !got.allow_pasting
+            assert !got.preserve_console && !got.preserve_network && got.panel_order.is_empty()
+            // Saving inside Private mode must leave disk bytes untouched.
+            b.save_devtools_prefs(DevToolsPrefs { theme: .Light, ..got })
+        }
+        let after: Vec<u8> = match (try std.sys.Fs.read_regular_bounded("$dir/$DEVTOOLS_FILE", MAX_MESSAGE)) {
+            .Ok(bs) => std.bytes.Bytes.into_vec(bs)
+            .Err(_) => []
+        }
+        assert after == disk
+        let _ = try std.sys.Fs.remove_tree(dir)
+    } }
+}
+
+test "tab crash emits tools.tab_crashed to the bound DevTools window" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (id, top) = b.pretend_tab("https://crash.example/")
+            let tools = b.pretend_tools(b.tabs[0].window)
+            b.open_tools(id, true)
+            let _ = b.sent(tools)
+            b.lose_page(top, "boom")
+            assert b.told_to(tools).contains("\"tools.tab_crashed\"")
+        }
+    } }
+}
+
+test "capability manifest hides unimplemented specs and prefs resist malformed or legacy inputs" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let json = manifest_domains_json(b.devtools_capabilities())
+            assert json.contains("\"elements\"") && json.contains("\"console\"") && json.contains("\"network\"") && json.contains("\"drawer-console\"")
+            for hidden in ["sources", "application", "performance", "memory", "security", "layers", "recorder"] {
+                assert !json.contains("\"$hidden\"")
+            }
+        }
+    } }
+    assert devtools_prefs_in([]).is_none()
+    assert devtools_prefs_in([0, 1, 2]).is_none()
+    assert devtools_prefs_in([2, 1, 2]).is_none()
+    assert devtools_prefs_in([DEVTOOLS_FORMAT, 0]).is_none()
+    let legacy = legacy_tools_place_in("below 500 200") ?? { assert false; return }
+    assert legacy.dock == .Bottom && legacy.last_docked == .Bottom && legacy.right_width == 500 && legacy.bottom_height == 200
+    assert legacy_tools_place_in("garbage").is_none()
+    let clamped = (DevToolsPrefs { last_docked: .Undocked, zoom: 0.0 / 0.0, tab_size: 3, right_width: 10, left_width: 99999 }).clamped()
+    assert clamped.last_docked == .Right && clamped.zoom == 1.0 && clamped.tab_size == 2 && clamped.right_width == 240 && clamped.left_width == 2400
+}

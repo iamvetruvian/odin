@@ -1,0 +1,780 @@
+/// Minimal standalone `about:devtools` shell core (`<= 35 KB` JS, `textContent`-only).
+/// Loads every panel, drawer, and Settings lazily via `tools.core.part`.
+namespace odin.devtools
+
+pub const CORE_HTML: str = r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>DevTools — Odin</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f6f4f2; --bar: #ece8e4; --raised: #ffffff; --field: #eeebe8;
+  --ink: #1a1716; --soft: #655f5c; --line: #d6d0cb;
+  --hover: rgba(0,0,0,.06); --press: rgba(0,0,0,.11);
+  --pick: rgba(39,79,158,.14); --mark: rgba(39,79,158,.24);
+  --red: #b51f39; --warn: #9a6000; --ok: #1b6e49;
+  --tag: #a01c35; --key: #7a4a00; --text: #17645c; --number: #274f9e;
+  --shade: rgba(0,0,0,.18);
+  --face: system-ui, -apple-system, sans-serif;
+  --code: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #171514; --bar: #1f1c1b; --raised: #1a1716; --field: #262221;
+    --ink: #f0ece9; --soft: #a59d99; --line: #342f2d;
+    --hover: rgba(255,255,255,.07); --press: rgba(255,255,255,.13);
+    --pick: rgba(148,180,240,.18); --mark: rgba(148,180,240,.30);
+    --red: #ff6f83; --warn: #e0b050; --ok: #6cc99b;
+    --tag: #f0808f; --key: #e0b870; --text: #86c8bd; --number: #94b4f0;
+    --shade: rgba(0,0,0,.45);
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #171514; --bar: #1f1c1b; --raised: #1a1716; --field: #262221;
+  --ink: #f0ece9; --soft: #a59d99; --line: #342f2d;
+  --hover: rgba(255,255,255,.07); --press: rgba(255,255,255,.13);
+  --pick: rgba(148,180,240,.18); --mark: rgba(148,180,240,.30);
+  --red: #ff6f83; --warn: #e0b050; --ok: #6cc99b;
+  --tag: #f0808f; --key: #e0b870; --text: #86c8bd; --number: #94b4f0;
+  --shade: rgba(0,0,0,.45);
+}
+@media (forced-colors: active) {
+  :root { --line: ButtonBorder; --ink: ButtonText; --bg: Canvas; --bar: Canvas; --raised: Canvas; --pick: Highlight; }
+}
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: var(--raised); color: var(--ink); font: 12px/17px var(--face); }
+button, input, select, textarea { font: inherit; color: inherit; background: none; border: 0; margin: 0; }
+button { cursor: pointer; }
+button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--number); outline-offset: -2px; }
+[hidden] { display: none !important; }
+#shell { position: relative; display: flex; flex-direction: column; height: 100%; width: 100%; overflow: hidden; }
+#dock-edge { position: absolute; z-index: 5; touch-action: none; }
+#shell[data-dock="right"] #dock-edge { left: 0; top: 0; bottom: 0; width: 4px; cursor: col-resize; }
+#shell[data-dock="left"] #dock-edge { right: 0; top: 0; bottom: 0; width: 4px; cursor: col-resize; }
+#shell[data-dock="bottom"] #dock-edge { left: 0; right: 0; top: 0; height: 4px; cursor: row-resize; }
+#shell[data-dock="undocked"] #dock-edge { display: none; }
+#dock-edge:hover, #dock-edge:focus-visible { background: var(--press); }
+#topbar { flex: none; display: flex; align-items: center; gap: 2px; height: 32px; padding: 0 4px; background: var(--bar); border-bottom: 1px solid var(--line); user-select: none; }
+.icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 24px; border-radius: 5px; color: var(--soft); flex: none; }
+.icon-btn:hover { background: var(--hover); color: var(--ink); }
+.icon-btn[aria-pressed="true"] { background: var(--press); color: var(--ink); }
+#target-sel { max-width: 150px; height: 22px; padding: 0 4px; border-radius: 4px; background: var(--field); border: 1px solid var(--line); font-size: 11px; flex: none; }
+#tablist { flex: 1; min-width: 0; display: flex; align-items: stretch; gap: 1px; height: 100%; overflow: hidden; }
+#tablist button[role="tab"] { flex: none; display: inline-flex; align-items: center; gap: 4px; padding: 0 10px; color: var(--soft); white-space: nowrap; box-shadow: inset 0 -2px transparent; }
+#tablist button[role="tab"]:hover { color: var(--ink); background: var(--hover); }
+#tablist button[role="tab"][aria-selected="true"] { color: var(--ink); box-shadow: inset 0 -2px var(--number); }
+#tablist button[role="tab"].dragging { opacity: .45; }
+#tab-more { width: 22px; font-weight: 700; }
+#counters { flex: none; display: flex; align-items: center; gap: 2px; padding: 0 2px; }
+.counter { display: inline-flex; align-items: center; gap: 3px; height: 22px; padding: 0 5px; border-radius: 4px; font-size: 11px; font-weight: 600; }
+.counter:hover { background: var(--hover); }
+.counter.err { color: var(--red); }
+.counter.warn { color: var(--warn); }
+.counter.iss { color: var(--number); }
+#body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+#body.vertical { flex-direction: row; }
+#main { flex: 1 1 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.panel-view { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+#drawer-edge { flex: none; height: 4px; cursor: row-resize; background: var(--line); touch-action: none; }
+#body.vertical #drawer-edge { height: auto; width: 4px; cursor: col-resize; }
+#drawer { flex: none; display: flex; flex-direction: column; min-height: 80px; min-width: 140px; height: var(--drawer-size, 220px); background: var(--raised); overflow: hidden; }
+#body.vertical #drawer { height: auto; width: var(--drawer-size, 320px); }
+#drawer-bar { flex: none; display: flex; align-items: center; gap: 2px; height: 26px; padding: 0 4px; background: var(--bar); border-bottom: 1px solid var(--line); }
+#drawer-tabs { flex: 1; display: flex; gap: 2px; align-self: stretch; overflow: hidden; }
+#drawer-tabs button { padding: 0 8px; color: var(--soft); box-shadow: inset 0 -2px transparent; }
+#drawer-tabs button[aria-selected="true"] { color: var(--ink); box-shadow: inset 0 -2px var(--number); }
+#drawer-host { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+#pills { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding: 3px 8px; background: var(--bar); border-top: 1px solid var(--line); font-size: 11px; }
+.pill { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 10px; background: var(--pick); color: var(--ink); }
+.pill button { padding: 0 2px; color: var(--soft); }
+#crash-banner { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 24px; text-align: center; }
+#crash-banner button { padding: 6px 14px; border-radius: 6px; background: var(--number); color: #fff; font-weight: 600; }
+.tools-line { flex: none; display: flex; align-items: center; gap: 4px; height: 30px; padding: 0 6px; border-bottom: 1px solid var(--line); background: var(--bg); }
+.tools-line button { height: 22px; padding: 0 7px; border-radius: 4px; color: var(--soft); white-space: nowrap; }
+.tools-line button:hover { background: var(--hover); color: var(--ink); }
+.tools-line button[aria-pressed="true"] { background: var(--press); color: var(--ink); }
+.tools-line input:not([type=checkbox]) { flex: 1; min-width: 60px; max-width: 300px; height: 22px; padding: 0 7px; border: 1px solid var(--line); border-radius: 4px; background: var(--raised); user-select: text; }
+.tools-line .gap { flex: 1; }
+.tools-split { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.flat .tools-split { flex-direction: row; }
+.tools-split > * { flex: 1 1 0; min-width: 0; min-height: 0; }
+.tools-list { overflow: auto; outline: 0; user-select: none; }
+.tools-list .on { background: var(--pick); }
+.tools-list:focus .on { background: var(--mark); }
+.long { position: relative; }
+.long > * { position: absolute; left: 0; right: 0; height: 22px; line-height: 22px; white-space: nowrap; }
+.tools-one { display: flex; flex-direction: column; border-top: 1px solid var(--line); min-height: 0; }
+.flat .tools-one { border-top: 0; border-left: 1px solid var(--line); }
+.tools-shows { flex: 1; min-height: 0; padding: 8px 10px; overflow: auto; font-family: var(--code); overflow-wrap: anywhere; user-select: text; }
+.tools-shows h3 { margin: 10px 0 4px; font: 600 12px/17px var(--face); }
+.tools-shows h3:first-child { margin-top: 0; }
+.tools-shows .name { color: var(--key); }
+.tools-shows .text { white-space: pre-wrap; }
+.tools-shows .bad { color: var(--tag); }
+.tools-shows img { max-width: 100%; background: repeating-conic-gradient(var(--field) 0 25%, transparent 0 50%) 0 0 / 16px 16px; }
+.soft { color: var(--soft); }
+.opens { display: inline; padding: 0; text-align: left; font: inherit; color: inherit; user-select: text; }
+.opens::before { content: ''; display: inline-block; margin: 0 5px 1px 0; border: 4px solid transparent; border-left: 5px solid var(--soft); border-right: 0; }
+.opens[aria-expanded="true"]::before { transform: rotate(90deg); }
+.inside { padding-left: 14px; }
+.inside .name { color: var(--tag); }
+.inside .dim .name { opacity: .65; }
+.v-text { color: var(--text); }
+.v-number, .v-word { color: var(--number); }
+.v-node { color: var(--tag); }
+.v-getter { color: var(--soft); }
+.swatch { display: inline-block; width: 10px; height: 10px; margin: 0 4px 0 0; border: 1px solid var(--soft); border-radius: 2px; vertical-align: -1px; }
+.menu { position: fixed; z-index: 40; min-width: 160px; max-height: 60vh; overflow: auto; padding: 4px; background: var(--raised); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 4px 16px var(--shade); }
+.menu button { display: flex; justify-content: space-between; align-items: center; gap: 12px; width: 100%; padding: 5px 8px; border-radius: 4px; text-align: left; }
+.menu button:hover, .menu button:focus-visible { background: var(--pick); }
+.menu button[aria-checked="true"]::before { content: '✓ '; }
+.modal-bg { position: fixed; inset: 0; z-index: 50; display: flex; align-items: flex-start; justify-content: center; padding-top: 40px; background: rgba(0,0,0,.32); }
+.modal { width: min(640px, 92vw); max-height: calc(100vh - 70px); display: flex; flex-direction: column; background: var(--raised); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 10px 30px var(--shade); overflow: hidden; }
+#palette-in { width: 100%; height: 38px; padding: 0 12px; border-bottom: 1px solid var(--line); background: var(--raised); font-size: 13px; user-select: text; }
+#palette-list { flex: 1; overflow: auto; max-height: 360px; padding: 4px; }
+.pal-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; width: 100%; padding: 6px 10px; border-radius: 4px; text-align: left; }
+.pal-row[aria-selected="true"], .pal-row:hover { background: var(--pick); }
+.pal-row mark { background: rgba(240,180,40,.35); color: inherit; border-radius: 2px; }
+#worker-note { padding: 20px; text-align: center; color: var(--soft); }
+#live { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+</style>
+</head>
+<body>
+<div id="shell" data-dock="right">
+  <div id="dock-edge" role="separator" aria-label="Resize DevTools" tabindex="0"></div>
+  <header id="topbar">
+    <button class="icon-btn" id="btn-pick" type="button" title="Pick element (Ctrl+Shift+C)" aria-label="Pick element" aria-pressed="false"></button>
+    <select id="target-sel" aria-label="Execution target"></select>
+    <div id="tablist" role="tablist" aria-label="DevTools panels"></div>
+    <button class="icon-btn" id="tab-more" type="button" title="More panels" aria-label="More panels" aria-haspopup="menu" hidden>»</button>
+    <div id="counters">
+      <button class="counter err" id="cnt-err" type="button" title="Errors" hidden></button>
+      <button class="counter warn" id="cnt-warn" type="button" title="Warnings" hidden></button>
+      <button class="counter iss" id="cnt-iss" type="button" title="Issues" hidden></button>
+    </div>
+    <button class="icon-btn" id="btn-cmd" type="button" title="Command Menu (Ctrl+Shift+P)" aria-label="Command Menu"></button>
+    <button class="icon-btn" id="btn-settings" type="button" title="Settings (F1)" aria-label="Settings"></button>
+    <button class="icon-btn" id="btn-dock" type="button" title="Dock position" aria-label="Dock position" aria-haspopup="menu"></button>
+    <button class="icon-btn" id="btn-close" type="button" title="Close (F12)" aria-label="Close"></button>
+  </header>
+  <div id="body">
+    <main id="main"></main>
+    <div id="drawer-edge" role="separator" aria-label="Resize drawer" tabindex="0" hidden></div>
+    <section id="drawer" aria-label="Drawer" hidden>
+      <div id="drawer-bar">
+        <div id="drawer-tabs" role="tablist" aria-label="Drawer panels"></div>
+        <button class="icon-btn" id="drawer-orient" type="button" title="Toggle drawer orientation" aria-label="Toggle drawer orientation"></button>
+        <button class="icon-btn" id="drawer-close" type="button" title="Close drawer (Esc)" aria-label="Close drawer"></button>
+      </div>
+      <div id="drawer-host"></div>
+    </section>
+  </div>
+  <footer id="pills" hidden></footer>
+  <div id="menu" class="menu" role="menu" hidden></div>
+  <div id="palette-bg" class="modal-bg" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-label="Command Menu">
+      <input id="palette-in" placeholder="Type > for commands, ? for help" spellcheck="false" autocomplete="off">
+      <div id="palette-list" role="listbox"></div>
+    </div>
+  </div>
+  <div id="settings-bg" class="modal-bg" hidden>
+    <div id="settings-modal" class="modal" role="dialog" aria-modal="true" aria-label="DevTools Settings"></div>
+  </div>
+  <div id="live" aria-live="polite"></div>
+</div>
+<script>
+(() => {
+  'use strict'
+  const $ = id => document.getElementById(id)
+  const make = (tag, props = {}, ...kids) => {
+    const e = document.createElement(tag)
+    for (const [k, v] of Object.entries(props)) {
+      if (v === undefined || v === null) continue
+      if (k === 'textContent') e.textContent = v
+      else if (k === 'className') e.className = v
+      else if (k === 'ariaLabel') e.setAttribute('aria-label', v)
+      else if (k.startsWith('on')) e[k] = v
+      else if (k === 'hidden' || k === 'checked' || k === 'disabled' || k === 'value' || k === 'tabIndex' || k === 'title' || k === 'placeholder' || k === 'type' || k === 'rows' || k === 'spellcheck' || k === 'autocomplete' || k === 'id') e[k] = v
+      else e.setAttribute(k, v)
+    }
+    for (const c of kids) if (c !== null && c !== undefined && c !== false) e.append(c)
+    return e
+  }
+  const svgIcon = (d, vb = '0 0 16 16') => {
+    const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+    s.setAttribute('width', '14'); s.setAttribute('height', '14'); s.setAttribute('viewBox', vb)
+    s.setAttribute('fill', 'none'); s.setAttribute('stroke', 'currentColor'); s.setAttribute('stroke-width', '1.4')
+    s.setAttribute('stroke-linecap', 'round'); s.setAttribute('stroke-linejoin', 'round')
+    s.setAttribute('aria-hidden', 'true')
+    const p = document.createElementNS('http://www.w3.org/2000/svg', 'path')
+    p.setAttribute('d', d); s.append(p)
+    return s
+  }
+  const announce = msg => { $('live').textContent = ''; setTimeout(() => $('live').textContent = msg, 10) }
+
+  let manifest = { protoVer: 1, isPrivate: false, panels: [] }
+  let prefs = { dock: 'right', lastDocked: 'right', rightWidth: 420, leftWidth: 420, bottomHeight: 280, drawerOpen: false, drawerPanel: 'drawer-console', drawerSize: 220, drawerOrient: 'horizontal', panelOrder: [], theme: 'system', zoom: 1, tabSize: 2, wordWrap: false, preserveConsole: false, preserveNetwork: false, shortcutPreset: 'default', customShortcuts: {}, ignorePatterns: [], ignoreThirdParty: false, ignoreAnonymous: false, allowPasting: false }
+  let activeTab = 0, activePanel = 'elements', dock = 'right', picking = false
+  let activeTarget = 'top', targets = [], lastFocusBeforeModal = null
+  const sessions = new Map(), parts = new Map(), partPromises = new Map(), panelHosts = new Map()
+  let overflowPanels = [], counterTimer = 0, menuCloseRef = null
+
+  const getSession = id => {
+    if (!sessions.has(id)) sessions.set(id, { id, target: 'top', counters: { errors: 0, warnings: 0, issues: 0 }, overrides: [], crashed: '', data: {} })
+    return sessions.get(id)
+  }
+  const session = () => activeTab ? getSession(activeTab) : null
+  const rpc = (name, params = {}) => odin.run(name, params)
+  const rpcBin = (name, params = {}) => odin.runBinary(name, params)
+
+  function applyTheme() {
+    const t = prefs.theme || 'system'
+    if (t === 'system') document.documentElement.removeAttribute('data-theme')
+    else document.documentElement.setAttribute('data-theme', t)
+  }
+  function applyDockUI() {
+    $('shell').dataset.dock = dock
+    $('shell').classList.toggle('flat', dock === 'bottom' || dock === 'undocked' || innerWidth >= 780)
+    $('dock-edge').setAttribute('aria-orientation', dock === 'bottom' ? 'horizontal' : 'vertical')
+  }
+  async function savePrefs(patch) {
+    Object.assign(prefs, patch)
+    applyTheme(); applyDockUI()
+    try { const next = await rpc('tools.core.prefs_set', { patch }); if (next) prefs = next } catch {}
+    applyTheme(); applyDockUI()
+  }
+
+  function mainPanels() {
+    const raw = (manifest.panels || []).filter(p => p.slot === 'main')
+    const order = prefs.panelOrder || []
+    return [...raw].sort((a, b) => {
+      const ia = order.indexOf(a.id), ib = order.indexOf(b.id)
+      if (ia >= 0 && ib >= 0) return ia - ib
+      if (ia >= 0) return -1
+      if (ib >= 0) return 1
+      return a.order - b.order
+    })
+  }
+  function drawerPanels() { return (manifest.panels || []).filter(p => p.slot === 'drawer') }
+
+  function renderTabs() {
+    const list = $('tablist'), panels = mainPanels()
+    list.replaceChildren()
+    let dragId = ''
+    for (const p of panels) {
+      const on = p.id === activePanel
+      const b = make('button', { type: 'button', id: `tab-${p.id}`, role: 'tab', 'aria-selected': on, tabIndex: on ? 0 : -1, draggable: 'true', textContent: p.title, title: p.shortcut ? `${p.title} (${p.shortcut})` : p.title })
+      b.onclick = () => selectPanel(p.id)
+      b.ondragstart = () => { dragId = p.id; b.classList.add('dragging') }
+      b.ondragend = () => b.classList.remove('dragging')
+      b.ondragover = e => e.preventDefault()
+      b.ondrop = e => {
+        e.preventDefault()
+        if (!dragId || dragId === p.id) return
+        const ids = mainPanels().map(x => x.id).filter(x => x !== dragId)
+        ids.splice(ids.indexOf(p.id), 0, dragId)
+        savePrefs({ panelOrder: ids }).then(renderTabs)
+      }
+      list.append(b)
+    }
+    list.onkeydown = e => {
+      const btns = [...list.children].filter(x => !x.hidden)
+      const step = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0
+      if (!step || !btns.length) return
+      const i = (btns.indexOf(document.activeElement) + step + btns.length) % btns.length
+      btns[i].focus(); selectPanel(btns[i].id.slice(4)); e.preventDefault()
+    }
+    fitOverflowTabs()
+  }
+  function fitOverflowTabs() {
+    const list = $('tablist'), btns = [...list.children]
+    btns.forEach(b => b.hidden = false)
+    overflowPanels = []
+    const avail = list.clientWidth
+    let used = 0
+    for (const b of btns) {
+      used += b.offsetWidth + 1
+      if (used > avail && b.id !== `tab-${activePanel}`) {
+        b.hidden = true
+        overflowPanels.push(b.id.slice(4))
+      }
+    }
+    $('tab-more').hidden = !overflowPanels.length
+  }
+
+  function renderDrawerTabs() {
+    const list = $('drawer-tabs')
+    list.replaceChildren()
+    for (const p of drawerPanels()) {
+      const on = p.id === prefs.drawerPanel
+      const b = make('button', { type: 'button', role: 'tab', 'aria-selected': on, textContent: p.title, onclick: () => openDrawer(p.id) })
+      list.append(b)
+    }
+  }
+
+  function renderCounters() {
+    const c = session()?.counters ?? { errors: 0, warnings: 0, issues: 0 }
+    $('cnt-err').textContent = `⊗ ${c.errors}`; $('cnt-err').hidden = !c.errors
+    $('cnt-warn').textContent = `▲ ${c.warnings}`; $('cnt-warn').hidden = !c.warnings
+    $('cnt-iss').textContent = `● ${c.issues}`; $('cnt-iss').hidden = !c.issues
+  }
+  async function refreshCounters(id = activeTab) {
+    if (!id) return
+    try {
+      const c = await rpc('tools.core.counters', { tab: id })
+      if (c && sessions.has(id)) {
+        getSession(id).counters = c
+        if (id === activeTab) renderCounters()
+      }
+    } catch {}
+  }
+
+  async function renderPills() {
+    const id = activeTab, box = $('pills')
+    if (!id) { box.hidden = true; return }
+    try {
+      const list = await rpc('tools.core.overrides', { tab: id })
+      const s = getSession(id); s.overrides = Array.isArray(list) ? list : []
+      box.replaceChildren()
+      if (!s.overrides.length) { box.hidden = true; return }
+      for (const o of s.overrides) {
+        box.append(make('span', { className: 'pill' }, o.label, make('button', { type: 'button', textContent: '×', ariaLabel: `Reset ${o.label}`, onclick: () => rpc('tools.core.reset_override', { tab: id, id: o.id }).then(renderPills) })))
+      }
+      if (s.overrides.length > 1) box.append(make('button', { type: 'button', className: 'pill', textContent: 'Reset all', onclick: () => rpc('tools.core.reset_override', { tab: id, id: 'all' }).then(renderPills) }))
+      box.hidden = false
+    } catch { box.hidden = true }
+  }
+
+  async function refreshTargets() {
+    if (!activeTab) return
+    try {
+      const list = await rpc('tools.core.targets', { tab: activeTab })
+      targets = Array.isArray(list) ? list : []
+      if (!targets.some(t => t.id === activeTarget)) activeTarget = targets[0]?.id || 'top'
+      if (session()) session().target = activeTarget
+      const sel = $('target-sel')
+      sel.replaceChildren()
+      for (const t of targets) {
+        const opt = make('option', { value: t.id, textContent: t.label + (t.origin && t.origin !== 'null' && t.id !== 'top' ? ` — ${t.origin}` : '') })
+        if (t.id === activeTarget) opt.selected = true
+        sel.append(opt)
+      }
+    } catch {}
+  }
+  $('target-sel').onchange = e => {
+    activeTarget = e.target.value
+    if (session()) session().target = activeTarget
+    for (const m of parts.values()) m.onTarget?.(activeTab, activeTarget)
+    announce(`Target switched to ${activeTarget}`)
+  }
+
+  const ctx = {
+    $, make, svgIcon, announce, rpc, rpcBin,
+    get manifest() { return manifest },
+    get prefs() { return prefs },
+    get activeTab() { return activeTab },
+    get activeTarget() { return activeTarget },
+    get targets() { return targets },
+    get isWorker() { return /worker/.test(targets.find(t => t.id === activeTarget)?.kind || '') },
+    session: id => getSession(id ?? activeTab),
+    savePrefs,
+    setCounters: (id, c) => { if (sessions.has(id)) { getSession(id).counters = { ...getSession(id).counters, ...c }; if (id === activeTab) renderCounters() } },
+    setPick: on => { picking = !!on; $('btn-pick').setAttribute('aria-pressed', picking); if (picking) loadPart('elements').catch(() => {}); rpc('ui.tools.pick', { tab: activeTab, on: picking }) },
+    mark: data => rpc('ui.tools.mark', { tab: activeTab, data }),
+    copy: text => rpc('ui.tools.copy', { text }),
+    selectPanel: id => selectPanel(id),
+    openDrawer: id => openDrawer(id),
+    pickNode: (frame, node, reveal) => selectPanel('elements').then(() => parts.get('elements')?.pickNode?.(frame, node, reveal)),
+    onLoaded: name => parts.get(name),
+    loadPart: name => loadPart(name),
+    closeModal: () => closeModals(),
+    activeDock: () => dock,
+    openMenu,
+    registerCancelEdit: fn => { cancelEditFn = fn },
+    setFocusTrap: trapFocus,
+    reloadTab: hard => rpc('ui.tools.reload', { tab: activeTab, hard: !!hard }),
+    refreshTargets,
+    setErrorCount: n => { if (session()) { session().counters.errors = n; renderCounters() } },
+  }
+  let cancelEditFn = null
+
+  async function loadPart(name) {
+    if (parts.has(name)) return parts.get(name)
+    if (partPromises.has(name)) return partPromises.get(name)
+    const p = (async () => {
+      const code = await rpc('tools.core.part', { name })
+      // Single allowlisted loader for first-party lazy modules served by the trusted browser process.
+      const mod = new Function('ctx', code)(ctx)
+      parts.set(name, mod)
+      return mod
+    })()
+    partPromises.set(name, p)
+    try { return await p } finally { partPromises.delete(name) }
+  }
+
+  function showCrashBanner(why) {
+    $('main').replaceChildren(make('div', { id: 'crash-banner', role: 'alert' },
+      make('div', { textContent: `The inspected tab crashed: ${why || 'unknown error'}` }),
+      make('button', { type: 'button', textContent: 'Reload tab', onclick: () => { if (session()) session().crashed = ''; rpc('ui.tools.reload', { tab: activeTab, hard: false }); renderMain() } })
+    ))
+  }
+
+  async function renderMain() {
+    const s = session()
+    if (!s) { $('main').replaceChildren(); return }
+    if (s.crashed) { showCrashBanner(s.crashed); return }
+    const spec = mainPanels().find(p => p.id === activePanel) || mainPanels()[0]
+    if (!spec) return
+    activePanel = spec.id
+    renderTabs()
+    const host = $('main')
+    let el = panelHosts.get(spec.id)
+    if (!el) { el = make('div', { className: 'panel-view', role: 'tabpanel', 'aria-labelledby': `tab-${spec.id}` }); panelHosts.set(spec.id, el) }
+    host.replaceChildren(el)
+    const mod = await loadPart(spec.module).catch(e => { el.replaceChildren(make('div', { id: 'worker-note', textContent: `Failed to load ${spec.title}: ${e.message}` })); return null })
+    if (mod && activePanel === spec.id) mod.mount?.(el, { tab: activeTab, drawer: false })
+  }
+
+  async function selectPanel(id) {
+    if (!mainPanels().some(p => p.id === id)) return
+    activePanel = id
+    if (id === 'console' && prefs.drawerOpen && prefs.drawerPanel === 'drawer-console') closeDrawer(true)
+    await renderMain()
+    parts.get(mainPanels().find(p => p.id === id)?.module)?.focus?.()
+  }
+
+  async function openDrawer(id = prefs.drawerPanel || 'drawer-console') {
+    if (id === 'drawer-console' && activePanel === 'console') return
+    prefs.drawerOpen = true; prefs.drawerPanel = id
+    $('drawer').hidden = false; $('drawer-edge').hidden = false
+    $('drawer').style.setProperty('--drawer-size', `${prefs.drawerSize || 220}px`)
+    $('body').classList.toggle('vertical', prefs.drawerOrient === 'vertical')
+    renderDrawerTabs()
+    const spec = drawerPanels().find(p => p.id === id) || drawerPanels()[0]
+    if (!spec) return
+    const mod = await loadPart(spec.module).catch(() => null)
+    if (mod && prefs.drawerOpen) mod.mount?.($('drawer-host'), { tab: activeTab, drawer: true })
+  }
+  function closeDrawer(silent = false) {
+    prefs.drawerOpen = false
+    $('drawer').hidden = true; $('drawer-edge').hidden = true
+    if (!silent) savePrefs({ drawerOpen: false })
+  }
+  function toggleDrawer() { if (prefs.drawerOpen) closeDrawer(); else openDrawer() }
+
+  function openMenu(items, x, y) {
+    const m = $('menu')
+    m.replaceChildren()
+    for (const item of items) {
+      if (!item) { m.append(make('hr', { style: 'border:0;border-top:1px solid var(--line);margin:3px 0' })); continue }
+      const b = make('button', { type: 'button', role: item.checked !== undefined ? 'menuitemcheckbox' : 'menuitem', textContent: item.label, 'aria-checked': item.checked, onclick: () => { closeMenu(); item.run() } })
+      if (item.shortcut) b.append(make('span', { className: 'soft', textContent: item.shortcut }))
+      m.append(b)
+    }
+    m.hidden = false
+    const mw = m.offsetWidth || 160, mh = m.offsetHeight || 120
+    m.style.left = `${Math.max(4, Math.min(x, innerWidth - mw - 4))}px`
+    m.style.top = `${Math.max(4, Math.min(y, innerHeight - mh - 4))}px`
+    m.firstChild?.focus()
+    menuCloseRef = e => { if (!m.contains(e.target)) closeMenu() }
+    setTimeout(() => document.addEventListener('pointerdown', menuCloseRef, true), 0)
+  }
+  function closeMenu() {
+    $('menu').hidden = true
+    if (menuCloseRef) { document.removeEventListener('pointerdown', menuCloseRef, true); menuCloseRef = null }
+  }
+
+  function trapFocus(container, e) {
+    if (e.key !== 'Tab') return
+    const items = [...container.querySelectorAll('button,input,select,textarea,[tabindex="0"]')].filter(x => !x.disabled && x.offsetParent !== null)
+    if (!items.length) return
+    const i = items.indexOf(document.activeElement)
+    const next = e.shiftKey ? items[(i - 1 + items.length) % items.length] : items[(i + 1) % items.length]
+    next.focus(); e.preventDefault()
+  }
+
+  // --- 6-prefix Fuzzy Command Menu ---
+  let palItems = [], palIdx = 0
+  function fuzzy(q, text) {
+    if (!q) return { score: 0, hits: [] }
+    const ql = q.toLowerCase(), tl = text.toLowerCase(), hits = []
+    let qi = 0, score = 0
+    for (let i = 0; i < tl.length && qi < ql.length; i++) {
+      if (tl[i] === ql[qi]) { hits.push(i); score += (i && tl[i - 1] !== ' ' ? 1 : 3); qi++ }
+    }
+    return qi === ql.length ? { score: score - text.length * 0.01, hits } : null
+  }
+  function markText(text, hits) {
+    const out = make('span', {})
+    const hs = new Set(hits)
+    let buf = '', inHit = false
+    for (let i = 0; i < text.length; i++) {
+      const h = hs.has(i)
+      if (h !== inHit && buf) { out.append(inHit ? make('mark', { textContent: buf }) : buf); buf = '' }
+      inHit = h; buf += text[i]
+    }
+    if (buf) out.append(inHit ? make('mark', { textContent: buf }) : buf)
+    return out
+  }
+  function commands() {
+    const out = [
+      ...mainPanels().map(p => ({ title: `Panel: Show ${p.title}`, sub: p.shortcut || '', run: () => selectPanel(p.id) })),
+      { title: 'Drawer: Toggle Console', sub: 'Esc', run: toggleDrawer },
+      { title: 'Dock: Dock to Right', sub: '', run: () => setDock('right') },
+      { title: 'Dock: Dock to Bottom', sub: '', run: () => setDock('bottom') },
+      { title: 'Dock: Dock to Left', sub: '', run: () => setDock('left') },
+      { title: 'Dock: Undock into separate window', sub: 'Ctrl+Shift+D', run: () => setDock('undocked') },
+      { title: 'Theme: System', sub: '', run: () => savePrefs({ theme: 'system' }) },
+      { title: 'Theme: Light', sub: '', run: () => savePrefs({ theme: 'light' }) },
+      { title: 'Theme: Dark', sub: '', run: () => savePrefs({ theme: 'dark' }) },
+      { title: 'Settings: Open Settings', sub: 'F1', run: openSettings },
+      { title: 'DevTools: Zoom In', sub: 'Ctrl+=', run: () => rpc('ui.tools.zoom', { dir: 'in' }) },
+      { title: 'DevTools: Zoom Out', sub: 'Ctrl+-', run: () => rpc('ui.tools.zoom', { dir: 'out' }) },
+      { title: 'DevTools: Reset Zoom', sub: 'Ctrl+0', run: () => rpc('ui.tools.zoom', { dir: 'reset' }) },
+      { title: 'Tab: Reload Inspected Tab', sub: 'Ctrl+R', run: () => rpc('ui.tools.reload', { tab: activeTab, hard: false }) },
+      { title: 'Tab: Hard Reload Inspected Tab', sub: 'Ctrl+Shift+R', run: () => rpc('ui.tools.reload', { tab: activeTab, hard: true }) },
+      { title: 'DevTools: Close', sub: 'F12', run: () => rpc('ui.tools.close', { tab: activeTab }) },
+    ]
+    return out
+  }
+  function renderPalette() {
+    const raw = $('palette-in').value, box = $('palette-list')
+    const pfx = raw[0] || '', q = /^[>:+@!?]/.test(pfx) ? raw.slice(1).trim() : raw.trim()
+    if (pfx === '?') {
+      palItems = [
+        { title: '>  Run a command', sub: 'Ctrl+Shift+P', run: () => { $('palette-in').value = '>'; renderPalette() } },
+        { title: '   Open file or resource', sub: 'Ctrl+P (Sources)', run: () => {} },
+        { title: ':  Go to line / column', sub: 'Ctrl+G (Sources)', run: () => {} },
+        { title: '@  Go to symbol', sub: 'Ctrl+Shift+O (Sources)', run: () => {} },
+        { title: '!  Run snippet', sub: '(Sources)', run: () => {} },
+        { title: '?  Show Quick Open help', sub: '', run: () => {} },
+      ].map(x => ({ ...x, hits: [] }))
+    } else if (pfx === '>' || !pfx) {
+      palItems = commands().map(c => { const m = fuzzy(q, c.title); return m ? { ...c, ...m } : null }).filter(Boolean).sort((a, b) => b.score - a.score)
+    } else {
+      const label = { ':': 'Go to line (available in Sources / SPEC-06)', '@': 'Go to symbol (available in Sources / SPEC-06)', '!': 'Run snippet (available in Sources / SPEC-06)' }[pfx] || 'Open file (available in Sources / SPEC-06)'
+      palItems = [{ title: label, sub: '', hits: [], run: () => {} }]
+    }
+    palIdx = 0
+    box.replaceChildren()
+    palItems.forEach((it, i) => {
+      const b = make('button', { type: 'button', className: 'pal-row', role: 'option', 'aria-selected': i === palIdx, onclick: () => { closeModals(); it.run() } },
+        markText(it.title, it.hits), make('span', { className: 'soft', textContent: it.sub }))
+      box.append(b)
+    })
+  }
+  function openPalette(prefix = '>') {
+    closeModals()
+    lastFocusBeforeModal = document.activeElement
+    $('palette-bg').hidden = false
+    $('palette-in').value = prefix
+    renderPalette()
+    $('palette-in').focus()
+  }
+  async function openSettings() {
+    closeModals()
+    lastFocusBeforeModal = document.activeElement
+    const mod = await loadPart('settings').catch(() => null)
+    if (!mod) return
+    $('settings-bg').hidden = false
+    mod.mount($('settings-modal'))
+  }
+  function closeModals() {
+    closeMenu()
+    const wasOpen = !$('palette-bg').hidden || !$('settings-bg').hidden
+    $('palette-bg').hidden = true; $('settings-bg').hidden = true
+    if (wasOpen && lastFocusBeforeModal?.focus) { lastFocusBeforeModal.focus(); lastFocusBeforeModal = null }
+    return wasOpen
+  }
+  $('palette-in').oninput = renderPalette
+  $('palette-in').onkeydown = e => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      if (palItems.length) {
+        palIdx = (palIdx + (e.key === 'ArrowDown' ? 1 : -1) + palItems.length) % palItems.length
+        ;[...$('palette-list').children].forEach((el, i) => el.setAttribute('aria-selected', i === palIdx))
+        $('palette-list').children[palIdx]?.scrollIntoView({ block: 'nearest' })
+      }
+      e.preventDefault()
+    } else if (e.key === 'Enter' && palItems[palIdx]) {
+      const run = palItems[palIdx].run; closeModals(); run(); e.preventDefault()
+    } else trapFocus($('palette-bg'), e)
+  }
+  $('palette-bg').onmousedown = e => { if (e.target === $('palette-bg')) closeModals() }
+  $('settings-bg').onmousedown = e => { if (e.target === $('settings-bg')) closeModals() }
+  $('settings-bg').onkeydown = e => trapFocus($('settings-modal'), e)
+
+  function setDock(next) {
+    dock = next
+    applyDockUI()
+    rpc('ui.tools.dock', { tab: activeTab, dock: next, panel: activePanel })
+  }
+
+  // --- Wiring ---
+  $('btn-pick').onclick = () => ctx.setPick(!picking)
+  $('btn-cmd').append(svgIcon('M3 5l3 3-3 3M8 11h5'))
+  $('btn-cmd').onclick = () => openPalette('>')
+  $('btn-pick').append(svgIcon('M3 3l5 10 1.6-3.4L13 8z'))
+  $('btn-settings').append(svgIcon('M8 5.5a2.5 2.5 0 100 5 2.5 2.5 0 000-5zM8 2v1.5M8 12.5V14M2 8h1.5M12.5 8H14M3.8 3.8l1 1M11.2 11.2l1 1M12.2 3.8l-1 1M4.8 11.2l-1 1'))
+  $('btn-settings').onclick = openSettings
+  $('btn-dock').append(svgIcon('M2.5 3h11v10h-11zM9.5 3v10'))
+  $('btn-dock').onclick = () => {
+    const r = $('btn-dock').getBoundingClientRect()
+    openMenu([
+      { label: 'Dock Left', checked: dock === 'left', run: () => setDock('left') },
+      { label: 'Dock Bottom', checked: dock === 'bottom', run: () => setDock('bottom') },
+      { label: 'Dock Right', checked: dock === 'right', run: () => setDock('right') },
+      { label: 'Undock', checked: dock === 'undocked', run: () => setDock('undocked') },
+    ], r.left - 80, r.bottom + 4)
+  }
+  $('btn-close').append(svgIcon('M4 4l8 8M12 4l-8 8'))
+  $('btn-close').onclick = () => rpc('ui.tools.close', { tab: activeTab })
+  $('tab-more').onclick = () => {
+    const r = $('tab-more').getBoundingClientRect()
+    openMenu(overflowPanels.map(id => { const p = mainPanels().find(x => x.id === id); return { label: p?.title || id, run: () => selectPanel(id) } }), r.left - 60, r.bottom + 4)
+  }
+  $('tablist').ondblclick = () => rpc('ui.tools.resize', { tab: activeTab, size: dock === 'bottom' ? 280 : 420 })
+  $('cnt-err').onclick = () => selectPanel('console').then(() => parts.get('console')?.setLevel?.('error'))
+  $('cnt-warn').onclick = () => selectPanel('console').then(() => parts.get('console')?.setLevel?.('warning'))
+  $('cnt-iss').onclick = () => openDrawer()
+  $('drawer-close').append(svgIcon('M4 4l8 8M12 4l-8 8'))
+  $('drawer-close').onclick = () => closeDrawer()
+  $('drawer-orient').append(svgIcon('M2.5 3h11v10h-11zM8 3v10'))
+  $('drawer-orient').onclick = () => {
+    const next = prefs.drawerOrient === 'vertical' ? 'horizontal' : 'vertical'
+    savePrefs({ drawerOrient: next })
+    $('body').classList.toggle('vertical', next === 'vertical')
+  }
+
+  // Dock & drawer edge resize
+  const dockEdge = $('dock-edge')
+  dockEdge.onpointerdown = e => dockEdge.setPointerCapture(e.pointerId)
+  dockEdge.onpointermove = e => {
+    if (!dockEdge.hasPointerCapture(e.pointerId)) return
+    const delta = dock === 'left' ? e.clientX : dock === 'right' ? innerWidth - e.clientX : innerHeight - e.clientY
+    if (delta > 120) rpc('ui.tools.resize', { tab: activeTab, size: Math.round(delta) })
+  }
+  dockEdge.onkeydown = e => {
+    const step = { ArrowLeft: dock === 'left' ? -24 : 24, ArrowRight: dock === 'left' ? 24 : -24, ArrowUp: 24, ArrowDown: -24 }[e.key]
+    if (!step) return
+    const cur = dock === 'left' ? prefs.leftWidth : dock === 'bottom' ? prefs.bottomHeight : prefs.rightWidth
+    rpc('ui.tools.resize', { tab: activeTab, size: Math.max(120, cur + step) }); e.preventDefault()
+  }
+  const drawerEdge = $('drawer-edge')
+  drawerEdge.onpointerdown = e => drawerEdge.setPointerCapture(e.pointerId)
+  drawerEdge.onpointermove = e => {
+    if (!drawerEdge.hasPointerCapture(e.pointerId)) return
+    const s = prefs.drawerOrient === 'vertical' ? innerWidth - e.clientX : $('body').clientHeight - (e.clientY - $('body').getBoundingClientRect().top)
+    prefs.drawerSize = Math.max(80, Math.min(1200, Math.round(s)))
+    $('drawer').style.setProperty('--drawer-size', `${prefs.drawerSize}px`)
+  }
+  drawerEdge.onpointerup = () => savePrefs({ drawerSize: prefs.drawerSize })
+
+  addEventListener('resize', fitOverflowTabs)
+  addEventListener('keydown', e => {
+    const cmd = e.ctrlKey || e.metaKey
+    if (e.key === 'F1') { openSettings(); e.preventDefault(); return }
+    if (cmd && e.shiftKey && e.key.toLowerCase() === 'p') { openPalette('>'); e.preventDefault(); return }
+    if (cmd && !e.shiftKey && e.key.toLowerCase() === 'p') { openPalette(''); e.preventDefault(); return }
+    if (cmd && !e.shiftKey && e.key.toLowerCase() === 'g') { openPalette(':'); e.preventDefault(); return }
+    if (cmd && e.shiftKey && e.key.toLowerCase() === 'o') { openPalette('@'); e.preventDefault(); return }
+    if (cmd && !e.shiftKey && (e.key === ']' || e.key === '[')) {
+      const ps = mainPanels(), i = ps.findIndex(p => p.id === activePanel)
+      if (i >= 0) selectPanel(ps[(i + (e.key === ']' ? 1 : -1) + ps.length) % ps.length].id)
+      e.preventDefault(); return
+    }
+    if (e.key === 'Escape') {
+      if (picking) { ctx.setPick(false); e.preventDefault(); return }
+      if (closeModals()) { e.preventDefault(); return }
+      if (cancelEditFn && cancelEditFn()) { e.preventDefault(); return }
+      toggleDrawer(); e.preventDefault()
+    }
+  }, true)
+
+  // --- Host events ---
+  async function attachTab(tab, panel, newDock) {
+    await ready
+    if (newDock) dock = newDock
+    applyDockUI()
+    const switched = tab !== activeTab
+    activeTab = tab
+    const s = getSession(tab)
+    activeTarget = s.target || 'top'
+    if (panel) activePanel = panel
+    await Promise.all([refreshTargets(), refreshCounters(tab), renderPills()])
+    await renderMain()
+    if (prefs.drawerOpen) openDrawer(prefs.drawerPanel)
+    if (switched) for (const m of parts.values()) m.onTab?.(tab)
+  }
+  odin.on('tools.attach', d => { if (d?.tab) attachTab(d.tab, d.panel || '', d.dock || '') })
+  odin.on('tools.tab_closed', d => {
+    const id = d?.tab
+    if (!id) return
+    for (const m of parts.values()) m.onCloseTab?.(id)
+    sessions.delete(id)
+    if (activeTab === id) { activeTab = 0; $('main').replaceChildren() }
+  })
+  odin.on('tools.tab_crashed', d => {
+    if (!d?.tab) return
+    const s = getSession(d.tab); s.crashed = d.why || 'crashed'
+    if (d.tab === activeTab) showCrashBanner(s.crashed)
+  })
+  odin.on('tools.dirty', d => {
+    if (!d?.tab || !sessions.has(d.tab)) return
+    const s = getSession(d.tab), bits = d.bits || 0
+    if (bits & 2) {
+      if (d.errors !== undefined) s.counters = { errors: d.errors, warnings: d.warnings ?? 0, issues: d.issues ?? 0 }
+      if (d.tab === activeTab) renderCounters()
+      parts.get('console')?.onDirty?.(d.tab, bits)
+      if (!parts.has('console') && !counterTimer) counterTimer = setTimeout(() => { counterTimer = 0; refreshCounters(d.tab) }, 250)
+    }
+    if (bits & 4) parts.get('network')?.onDirty?.(d.tab, bits)
+    if (bits & 1) parts.get('elements')?.onDirty?.(d.tab, bits)
+  })
+  odin.on('tools.page', d => {
+    if (!d?.tab || !sessions.has(d.tab)) return
+    const s = getSession(d.tab)
+    s.crashed = ''
+    if (d.errors !== undefined) s.counters = { errors: d.errors, warnings: d.warnings ?? 0, issues: d.issues ?? 0 }
+    if (d.tab === activeTab) { renderCounters(); refreshTargets(); renderPills() }
+    for (const m of parts.values()) m.onPage?.(d.tab, d.url || '')
+  })
+  odin.on('tools.glass', async d => {
+    if (d?.kind === 'cancel') ctx.setPick(false)
+    if (d?.kind === 'click' && !parts.has('elements')) await selectPanel('elements')
+    else if (d?.kind === 'move' && !parts.has('elements')) await loadPart('elements').catch(() => {})
+    parts.get('elements')?.onGlass?.(d)
+  })
+  odin.on('tools.inspect', d => {
+    if (!d?.tab) return
+    attachTab(d.tab, 'elements', '').then(() => parts.get('elements')?.inspect?.(d.tab, d.x, d.y))
+  })
+  odin.on('tools.shortcut', d => {
+    const a = d?.action
+    if (a === 'pick') ctx.setPick(!picking)
+    else if (a === 'command') openPalette('>')
+    else if (a === 'console') selectPanel('console')
+    else if (a === 'dock') setDock(d.dock || (dock === 'undocked' ? (prefs.lastDocked || 'right') : 'undocked'))
+    else if (a === 'close') rpc('ui.tools.close', { tab: activeTab })
+    else if (a === 'next' || a === 'prev') {
+      const ps = mainPanels(), i = ps.findIndex(p => p.id === activePanel)
+      if (i >= 0) selectPanel(ps[(i + (a === 'next' ? 1 : -1) + ps.length) % ps.length].id)
+    }
+  })
+
+  const ready = (async () => {
+    try {
+      const [m, p] = await Promise.all([rpc('tools.core.manifest'), rpc('tools.core.prefs_get')])
+      if (m) manifest = m
+      if (p) { prefs = { ...prefs, ...p }; dock = prefs.dock || 'right' }
+    } catch {}
+    applyTheme(); applyDockUI(); renderTabs(); renderDrawerTabs()
+  })()
+})()
+</script>
+</body>
+</html>"##

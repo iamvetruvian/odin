@@ -18,6 +18,7 @@ PERSISTENCE_FILES = (
     "profile/cards.blood",
     "profile/past.blood",
     "net/cookies.blood",
+    "devtools/prefs.blood",
 )
 
 # Rebuildable caches intentionally outside kept_tests.blood (losing them causes only a re-fetch/rescan).
@@ -31,7 +32,7 @@ PACK_TYPE_RE = re.compile(r"\bpack\(\s*([A-Z][A-Za-z0-9_]*)\s*\{")
 IS_READ_RE = re.compile(r"\bis_read<(.+?)>\(")
 PAST_CHECK_RE = re.compile(r"\b(PastTabs|SecondTabs|FirstTabs)\b")
 SHORTCUT_RE = re.compile(r"//\s*shortcut:\s*(.+)")
-FORMAT_CONST_RE = re.compile(r"const\s+(CACHE_FORMAT|DB_FORMAT|FILE_FORMAT|SERVICE_FORMAT|PAST_FORMAT|COOKIE_FILE|GUEST_FILE)\s*:\s*\w+\s*=\s*(\d+)")
+FORMAT_CONST_RE = re.compile(r"const\s+(CACHE_FORMAT|DB_FORMAT|FILE_FORMAT|SERVICE_FORMAT|PAST_FORMAT|COOKIE_FILE|GUEST_FILE|DEVTOOLS_FORMAT)\s*:\s*\w+\s*=\s*(\d+)")
 
 
 def check_persistence_tree(repo_root: pathlib.Path) -> tuple[bool, list[str], list[BugRecord], dict[str, int]]:
@@ -105,6 +106,13 @@ def check_persistence_tree(repo_root: pathlib.Path) -> tuple[bool, list[str], li
         for k, v in expected_fmts.items():
             if formats.get(k) != v:
                 missing.append(f"Format constant mismatch: {k} declared={formats.get(k)} kept_tests={v}")
+
+    if "DEVTOOLS_FORMAT" in formats:
+        dt_fmt_match = re.search(r"\bDEVTOOLS_FORMAT\s*==\s*(\d+)", kept_text)
+        if not dt_fmt_match:
+            missing.append("DEVTOOLS_FORMAT is declared in devtools/prefs.blood but missing assertion in profile/kept_tests.blood")
+        elif formats["DEVTOOLS_FORMAT"] != dt_fmt_match.group(1):
+            missing.append(f"Format constant mismatch: DEVTOOLS_FORMAT declared={formats['DEVTOOLS_FORMAT']} kept_tests={dt_fmt_match.group(1)}")
 
     details.extend(missing)
 

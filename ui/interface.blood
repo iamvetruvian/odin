@@ -1004,6 +1004,8 @@ body:has(:is(#passkey, #crash):not([hidden])) #dialog.wish, body:has(#dialog:not
 <div id="pull" role="separator" aria-orientation="vertical" aria-label="How wide the side is" tabindex="0"></div>
 <div id="verge"></div>
 <div id="panes"></div>
+<div id="glass" style="position:fixed;inset:0;cursor:crosshair;z-index:8" hidden></div>
+<div id="marks" style="position:fixed;inset:0;pointer-events:none;z-index:7" hidden></div>
 <div id="zone" hidden></div>
 <section class="sheet" id="visitor" role="alert" hidden>
     <p id="caller"></p>
@@ -1295,7 +1297,6 @@ function draw() {
     draw_plea()
     draw_find(t)
     draw_print(t)
-    tools?.draw(t)
     // What had the keyboard may have stayed with the last tab, such as the field for finding. Then the page that shows now has it.
     if (!document.activeElement?.checkVisibility()) to_page()
     // Whoever has many tabs hears once that they can be at the side, and not beside another question.
@@ -1522,19 +1523,19 @@ function cover() {
         const r = $(id).getBoundingClientRect()
         return [r.x, r.y, r.width, r.height]
     })
-    const rects = is_modal() ? [[0, 0, innerWidth, innerHeight]] : [...side && !$('bar').hidden ? around(left, high, edge) : places(['bar']), ...between, ...places(['visitor', 'offer', 'plea', 'passkey', 'logins', 'suggest', 'find', 'print', 'dialog', 'crash', 'notice', 'tools'])]
+    const rects = is_modal() ? [[0, 0, innerWidth, innerHeight]] : [...side && !$('bar').hidden ? around(left, high, edge) : places(['bar']), ...between, ...places(['visitor', 'offer', 'plea', 'passkey', 'logins', 'suggest', 'find', 'print', 'dialog', 'crash', 'notice'])]
     // Whoever clicks right after a question came or moved means what was below the mouse until then.
     const boxes = JSON.stringify(places(['visitor', 'offer', 'plea', 'passkey', 'dialog']))
     if (boxes !== stood) stood = boxes, asked_at = performance.now()
-    const [right, below] = tools?.room() ?? [0, 0], next = { left, top, edge, tab: state.active, right, below, rects, glass: places(['glass']) }, text = JSON.stringify(next)
-    for (const [name, size] of [['--left', begins], ['--end', end], ['--edge', edge], ['--right', end + right], ['--below', edge + below], ['--first', left]]) root.style.setProperty(name, size + 'px')
+    const next = { left, top, edge, tab: state.active, rects, glass: places(['glass']) }, text = JSON.stringify(next)
+    for (const [name, size] of [['--left', begins], ['--end', end], ['--edge', edge], ['--right', end], ['--below', edge], ['--first', left]]) root.style.setProperty(name, size + 'px')
     if (text !== covered) covered = text, run('ui.cover', next)
 }
 addEventListener('resize', () => { if (open === 'menu') close_sheet(); arrange(); draw(); draw_offers(); if (/^(site|downloads|proxies|bookmark|behind)$/.test(open) && return_to) $(open).style.cssText = hang(return_to, open) })
 
 /// A click on a button leaves the keyboard to the page, also on one that is off, which hears of no `mouseup`, and so does a finger that only scrolls.
 for (const type of ['pointerup', 'touchend', 'touchcancel']) addEventListener(type, () => setTimeout(() => {
-    if (!document.activeElement?.matches('input, #tools *') && !is_modal()) to_page()
+    if (!document.activeElement?.matches('input') && !is_modal()) to_page()
 }))
 /// On an empty tab the address bar keeps it.
 $('start').addEventListener('mousedown', e => e.preventDefault())
@@ -2852,7 +2853,7 @@ function close_sheet(cancel = false) {
         field.focus()
         field.setSelectionRange(from, to)
         menu_of = null
-    } else if (from?.closest('#print, #tools')) from.focus()
+    } else if (from?.closest('#print')) from.focus()
     else if (cancel && before?.checkVisibility()) before.focus()
     else if (tab()?.fresh) focus_address()
     else to_page()
@@ -2866,8 +2867,8 @@ addEventListener('keydown', e => {
     else if (!$('dialog').hidden && (!waits() || $('dialog').contains(document.activeElement))) answer()
     else if ($('offer').contains(document.activeElement)) answer_offer('')
     else if (open) close_sheet(true)
-    // From a button of the toolbar, or from the developer tools, back to the page.
-    else if (document.activeElement?.matches('#bar button, #bar .tab, #shelf, #shelf .book, #pull, #tools *')) document.activeElement.blur(), to_page()
+    // From a button of the toolbar, back to the page.
+    else if (document.activeElement?.matches('#bar button, #bar .tab, #shelf, #shelf .book, #pull')) document.activeElement.blur(), to_page()
 })
 /// Tab stays in what lies over everything else.
 addEventListener('keydown', e => {
@@ -2880,7 +2881,7 @@ addEventListener('keydown', e => {
 /// The menu of our own fields. Nothing else of the interface has one of its own.
 addEventListener('contextmenu', e => {
     e.preventDefault()
-    const field = e.target.closest('#address, #words, .names, #tools :is(input, textarea)')
+    const field = e.target.closest('#address, #words, .names')
     if (!field) return
     const from = field.selectionStart, to = field.selectionEnd
     menu_of = [field, from, to]
@@ -3072,7 +3073,7 @@ odin.on('menu', m => {
         ['Print', 'Ctrl+P', press('print')],
         ['Save a picture of the page', 'Ctrl+Alt+S', press('picture')])
     if (items.at(-1) !== null) items.push(null)
-    items.push(['Inspect', '', () => open_tools('elements').then(() => tools.inspect(m.x, m.y))])
+    items.push(['Inspect', '', () => run('ui.tools.inspect', { tab: state.active, x: m.x, y: m.y })])
     open_menu(items, m.x, m.y)
 })
 
@@ -4600,21 +4601,54 @@ function darken_pages() {
 $('to-clear').onclick = open_clear
 $('to-passwords').onclick = open_passwords
 
-// --- The developer tools ---
+// --- Passive DevTools pick glass & temporary highlight overlay (SPEC-01; retired in SPEC-02) ---
 
-/// What `tools.blood` makes, once somebody wants it.
-let tools = null
-/// `what`: a part of them to go to, or nothing to close them again if they are open.
-async function open_tools(what) {
-    if (!tools) {
-        const [text, place] = await run('ui.tools')
-        // Below all that lies over the page.
-        if (!tools) $('bar').after(document.createRange().createContextualFragment(text)), tools = make_tools(place)
-    }
-    tools.open(what)
+let glass_tab = 0
+function set_glass(on, tab) {
+    glass_tab = on ? (tab || state.active) : 0
+    $('glass').hidden = !on
+    if (!on) set_marks(null)
+    cover()
 }
-odin.on('open tools', open_tools)
-odin.on('tools', news => tools?.hear(news))
+function set_marks(m) {
+    const el = $('marks')
+    el.textContent = ''
+    if (!m || (!m.sides && !m.pieces)) { el.hidden = true; return }
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+    svg.setAttribute('width', '100%')
+    svg.setAttribute('height', '100%')
+    svg.style.cssText = 'position:fixed;inset:0;pointer-events:none'
+    const fills = ['rgba(246,178,107,.5)', 'rgba(255,229,153,.55)', 'rgba(147,196,125,.5)', 'rgba(111,168,220,.55)']
+    const pts = list => list.map(p => p[0] + ',' + p[1]).join(' ')
+    if (m.sides) {
+        m.sides.forEach((poly, i) => {
+            const p = document.createElementNS('http://www.w3.org/2000/svg', 'polygon')
+            p.setAttribute('points', pts(poly))
+            p.setAttribute('fill', fills[i] || fills[3])
+            svg.append(p)
+        })
+    } else if (m.pieces) {
+        m.pieces.forEach(poly => {
+            const p = document.createElementNS('http://www.w3.org/2000/svg', 'polygon')
+            p.setAttribute('points', pts(poly))
+            p.setAttribute('fill', fills[3])
+            svg.append(p)
+        })
+    }
+    el.append(svg)
+    el.hidden = false
+}
+$('glass').addEventListener('pointermove', e => { if (glass_tab) run('ui.tools.glass_event', { kind: 'move', tab: glass_tab, x: e.clientX, y: e.clientY }) })
+$('glass').addEventListener('pointerdown', e => {
+    e.preventDefault()
+    if (!glass_tab) return
+    const kind = e.button === 0 ? 'click' : 'cancel'
+    const tab = glass_tab
+    set_glass(false, 0)
+    run('ui.tools.glass_event', { kind, tab, x: e.clientX, y: e.clientY })
+})
+odin.on('tools_glass', d => set_glass(!!d?.on, d?.tab || 0))
+odin.on('tools_mark', d => set_marks(d))
 
 // --- Which browser opens links, newer versions, and pages that are gone ---
 

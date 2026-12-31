@@ -64,6 +64,8 @@ pub enum WindowHelper {
     ClipboardHtml
     /// `(number, text)`: `Out.Ask`
     AskBrowser
+    /// `(number, text)`: `Out.AskBinary` (`about:devtools` only)
+    AskBrowserBinary
     /// Whether nobody could have changed the page on its way.
     IsSecure
     /// Whether nobody sees the page. Scripts can change what `document.hidden` says.
@@ -515,6 +517,11 @@ priv fn window_help(mut p: page.Page, f: WindowHelper, a: js.Args) -> js.Value f
         .AskBrowser => {
             let id = js.to_uint32(mut p, x)?
             p.out.push(.Ask { id, text: text_arg(mut p, a, 1)? })
+            js.UNDEFINED
+        }
+        .AskBrowserBinary => {
+            let id = js.to_uint32(mut p, x)?
+            p.out.push(.AskBinary { id, text: text_arg(mut p, a, 1)? })
             js.UNDEFINED
         }
         .IsSecure => js.Value.bool(is_secure(p))

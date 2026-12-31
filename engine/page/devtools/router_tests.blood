@@ -1,0 +1,74 @@
+namespace page
+
+priv fn pack_tools_ask(ask: ToolsAsk) -> ToolsAsk fails { bind.TooLarge, std.Malformed } {
+    let out: buf<u8> = std.buf.new<u8>()
+    ask.pack(mut out)
+    let bytes = out.view_of()
+    let r = bind.reader(bytes)?
+    let got: ToolsAsk = bind.Pack.unpack(bytes, mut r)?
+    bind.finished(bytes, r)?
+    got
+}
+
+priv fn pack_tools_reply(reply: ToolsReply) -> ToolsReply fails { bind.TooLarge, std.Malformed } {
+    let out: buf<u8> = std.buf.new<u8>()
+    reply.pack(mut out)
+    let bytes = out.view_of()
+    let r = bind.reader(bytes)?
+    let got: ToolsReply = bind.Pack.unpack(bytes, mut r)?
+    bind.finished(bytes, r)?
+    got
+}
+
+test "ToolsAsk, ToolsReply, and DIRTY bits round-trip cleanly" {
+    assert TOOLS_PROTO_VER == 1
+    let flags: [u32; 13] = [
+        DIRTY_TREE, DIRTY_CONSOLE, DIRTY_NETWORK, DIRTY_STYLES, DIRTY_ANIMATIONS,
+        DIRTY_MEDIA, DIRTY_PERF, DIRTY_DEBUG_PAUSE, DIRTY_ISSUES, DIRTY_WORKERS,
+        DIRTY_OVERLAY, DIRTY_ACCESS, DIRTY_COVERAGE,
+    ]
+    let seen: u32 = 0
+    for f in flags {
+        assert f != 0 && (f & (f - 1)) == 0 && (seen & f) == 0
+        seen |= f
+    }
+    assert pack_tools_ask(.Ping)? is .Ping
+    assert pack_tools_ask(.Leave)? is .Leave
+    assert pack_tools_reply(.Ok)? is .Ok
+    assert pack_tools_reply(.Dirty(DIRTY_TREE | DIRTY_CONSOLE))? is .Dirty(3)
+    assert pack_tools_reply(.Json("{\"ok\":true}"))? is .Json(j) && j == "{\"ok\":true}"
+    let got_bytes = pack_tools_reply(.Bytes([1, 2, 3]))?
+    assert got_bytes is .Bytes(bs) && bs.len() == 3 && bs[0] == 1 && bs[1] == 2 && bs[2] == 3
+    assert pack_tools_reply(.Err("nope"))? is .Err(e) && e == "nope"
+}
+
+priv fn Lab.send_tool(mut l: Lab, move ask: ToolsAsk) -> str {
+    l.tools = []
+    l.p.hear(.Tools { id: 7, ask: move ask }, l.now)
+    l.run(5000.0)
+    if l.tools.len() == 1 && l.tools[0].0 == 7 { l.tools[0].1.clone() } else { "${l.tools.len()} answers" }
+}
+
+test "Ping replies Ok, Dirty(DIRTY_TREE) fires once until Rows re-arms, and Leave clears transient state" {
+    let l = played("<p id=a>hi</p>")
+    assert l.send_tool(.Ping) == "{}"
+    let _ = l.send_tool(.Rows { from: 0, many: 20 })
+    let found = std.json.Value.parse(l.send_tool(.Find { text: "#a", back: false })) ?? std.json.Value.Null
+    let node = (found.get("node") ?? std.json.Value.Null).as_str() ?? ""
+    let _ = l.send_tool(.Pick { node, outer: false })
+    let _ = l.send_tool(.Run("({ x: 1 })"))
+    assert !l.p.tools.kept.is_empty() && l.p.picked().is_some()
+    l.tools = []
+    let _ = l.eval("document.body.append(document.createElement('span')); 0")
+    assert l.tools == [(0u32, "dirty:${DIRTY_TREE}")]
+    l.tools = []
+    let _ = l.eval("document.body.append(document.createElement('em')); 0")
+    assert l.tools.is_empty()
+    let _ = l.send_tool(.Rows { from: 0, many: 20 })
+    l.tools = []
+    let _ = l.eval("document.body.append(document.createElement('i')); 0")
+    assert l.tools == [(0u32, "dirty:${DIRTY_TREE}")]
+    l.p.hear(.Tools { id: 0, ask: .Leave }, l.now)
+    assert l.p.tools.kept.is_empty() && l.p.tools.open.is_empty() && l.p.tools.rows.is_empty() && !l.p.tools.waits
+    assert l.p.picked().is_some()
+}

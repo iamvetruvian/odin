@@ -5,6 +5,10 @@ namespace odin.ui
 /// What the window needs from the system.
 pub bundle Desk = { odin.Machine, odin.Jail, odin.window.Memory, std.Unsafe, std.sys.Signals }
 
+priv fn dt_log(line: str) needs { std.os.Libc } {
+    let _ = try std.os.write_raw_all(2, "$line\n")
+}
+
 /// What all windows have in common.
 priv struct Desktop {
     display: odin.window.Display
@@ -43,6 +47,9 @@ priv struct Desktop {
     let_go: Option<(f32, f32)> = .None
     /// What a page here gives, as long as the system has it, and which page that is, or 0 for the interface.
     given: Option<(u32, desk.Load)> = .None
+    /// Opt-in DevTools harness flags read once at startup.
+    tools_timing: bool = false
+    tools_selftest: bool = false
     /// The right of the next window to come to the front.
     token: str = ""
     /// The app goes on without any window, as they do on a Mac. Or it is that of another browser, and this one only has a private window there.
@@ -59,11 +66,43 @@ priv struct Desktop {
     lost: str = ""
 }
 
+/// Distinguishes ordinary browser windows from detached undocked DevTools OS windows.
+@derive(Copy, Eq)
+priv enum ShellMode {
+    Browser
+    DevTools(u32)
+}
+
+/// Which surface owns keyboard focus in a browser window.
+@derive(Copy, Eq)
+priv enum FocusTarget {
+    Page
+    Interface
+    Tools
+}
+
 /// One window.
 priv struct Shell {
     w: odin.window.Window
     /// What the browser calls it.
     id: u32 = 0
+    mode: ShellMode = .Browser
+    focus_target: FocusTarget = .Page
+    /// Shared `about:devtools` page number for this window (docked or undocked), 0 when closed.
+    tools_page: u32 = 0
+    tools_visible: bool = false
+    tools_dock: odin.DockSide = .Right
+    tools_last_docked: odin.DockSide = .Right
+    tools_size: f32 = 420.0
+    tools_zoom: f32 = 1.0
+    tools_cursor: css.Cursor = .Default
+    tools_lost: Vec<u64> = []
+    over_tools: bool = false
+    pick_active_tab: u32 = 0
+    tools_opened_at: u64 = 0
+    tools_open_kind: str = ""
+    tools_selftest_step: u8 = 0
+    tools_selftest_at: u64 = 0
     /// It is the small window. That has no interface of ours, only its page. And where that began, as in `Display.place_of`.
     little: Option<page.Little> = .None
     began_at: [i32; 2] = [0; 2]
@@ -347,7 +386,12 @@ pub fn open(move options: odin.Options, addresses: [str], move wishes: odin.wind
     needs { Desk, std.tasks.Tasks }
     fails { odin.window.NoDisplay, std.sys.IoError } {
     let (has_agents, is_private) = (!options.only_opens, options.private_of != "")
-    let d = Desktop { display: odin.window.Display.open(options.is_guest)?, wishes: move wishes, stays: std.os.macos() && !has_agents && !is_private, is_guest: options.is_guest && is_private }
+    let d = Desktop {
+        display: odin.window.Display.open(options.is_guest)?, wishes: move wishes,
+        stays: std.os.macos() && !has_agents && !is_private, is_guest: options.is_guest && is_private,
+        tools_timing: std.sys.Env.var("ODIN_DEVTOOLS_TIMING") == .Some("1"),
+        tools_selftest: std.sys.Env.var("ODIN_DEVTOOLS_SELFTEST") == .Some("1"),
+    }
     d.display.enlarge(d.wishes.larger())
     d.display.is_private = is_private
     options.below = d.display.shows_below()
@@ -378,6 +422,7 @@ pub fn open(move options: odin.Options, addresses: [str], move wishes: odin.wind
         if token != "" { d.display.raise(shells[0].w, token) }
         shells[0].find_method(d)
         options.view = shells[0].page_view(d)
+        if options.open_devtools && !d.tools_selftest { shells[0].first = "tools" }
     }
     let (again, calm, goes_on, begun, font) = (options.again, options.calm, false, std.sys.Clock.now(), odin.last_font(options))
     // Whoever ends the session says so with a signal, and what the user did last is still to be saved.
@@ -399,10 +444,18 @@ pub fn open(move options: odin.Options, addresses: [str], move wishes: odin.wind
         b.look_for_newer()
         read(mut shells, mut d, mut b)
         b.look_at(ends)
-        go_on(mut shells, mut d, mut b, has_agents, { mut b, move n =>
-            if n is .Ready(fd) && fd == ends { b.end_now() }
-            .Some(n)
-        })
+        let r = ShowRun { shells, d, has_agents }
+        while !r.d.done {
+            let rest: Vec<odin.News> = []
+            for n in move r.wait(mut b) {
+                if n is .Ready(fd) && b.is_host_fd(fd) { b.end_now() }
+                rest.push(move n)
+            }
+            if !r.step(mut b, move rest) { break }
+        }
+        r.d.remote.show(.None, .None)
+        shells = move r.shells
+        d = move r.d
         // On a Mac and on Windows the windows are in a process of their own, and much code of the system with them. If that breaks the browser begins anew with all tabs, as after an
         // update, but not if it broke right away, or whenever somebody ended it by force.
         if !d.done || d.lost != "" { b.newer.again = false }
@@ -435,95 +488,116 @@ priv fn Desktop.leave_beside(mut d: Desktop, mut b: odin.Browser) needs { Desk }
     other.hang_up()
 }
 
-/// Goes on until the last window is closed, or the browser ends. `hear` gets all news first, and leaves what isn't for it.
-priv fn go_on(mut shells: Vec<Shell>, mut d: Desktop, mut b: odin.Browser, has_agents: bool, hear: (mut odin.Browser, move odin.News) -> Option<odin.News>) needs { Desk } {
-    while !d.done {
-        let watches = d.display.watches()
-        let due = if d.wanted.is_empty() { std.num.min(d.display.due, b.idles_until()) } else { 0u64 }
-        if d.beside.is_some() {
-            d.turn(true)
-            watches.append_move(d.display.watches())
-            due = std.num.min(due, d.display.due)
-            d.turn(false)
-        }
-        if std.sys.Clock.now() >= d.wishes.settles_at { d.wishes.settle() }
-        due = std.num.min(due, d.wishes.settles_at)
-        if d.wishes.fd() >= 0 { watches.push(odin.Watch { fd: d.wishes.fd(), write: d.wishes.flush() }) }
-        if d.keyring.fd() >= 0 { watches.push(odin.Watch { fd: d.keyring.fd(), write: d.keyring.flush() }) }
-        if d.finder.fd() >= 0 { watches.push(odin.Watch { fd: d.finder.fd(), write: d.finder.flush() }) }
-        if d.notices.bus.fd >= 0 { watches.push(odin.Watch { fd: d.notices.bus.fd, write: d.notices.bus.flush() }) }
-        if d.remote.bus.fd >= 0 { watches.push(odin.Watch { fd: d.remote.bus.fd, write: d.remote.bus.flush() }) }
-        for fd in d.choosers.fds() { watches.push(odin.Watch { fd }) }
-        for s in mut shells {
-            watches.append_move(s.access.watches())
-            if s.method.fd >= 0 { watches.push(odin.Watch { fd: s.method.fd, write: s.method.flush() }) }
-            d.turn(s.little.is_some())
-            due = std.num.min(due, s.due(d, b))
-        }
-        d.turn(false)
-        for n in move b.wait(watches, .Some(due)) { if move hear(mut b, move n) is .Some(x) { pass(mut shells, mut d, mut b, move x) } }
-        if std.sys.Clock.now() >= std.num.min(d.display.due, if d.beside is .Some(x) { x.due } else { std.u64.MAX }) { read(mut shells, mut d, mut b) }
-        let (looks_new, frames_new) = (std.mem.take(mut d.looks_new), std.mem.take(mut d.frames_new))
-        for s in mut shells {
-            d.turn(s.little.is_some())
-            if looks_new { s.look_again(mut d, mut b) }
-            if frames_new && s.is_ready { s.tell_frame(mut d, mut b) }
-            s.work(mut d, mut b)
-        }
-        d.turn(false)
-        let plays = b.media()
-        let cover = if plays is .Some((number, m)) && m.cover != 0 { b.cover(number) } else { Option<view paint.Bitmap>.None }
-        d.remote.show(if plays is .Some((_, m)) { .Some(m.clone()) } else { .None }, cover)
-        let its: Option<u64> = if plays is .Some((number, _)) { shells.find_index({ s => s.id == b.window_of(number) }) } else { .None }
-        d.display.show_media(if its is .Some(i) { shells[i].w } else { odin.window.Window { id: 0 } }, if plays is .Some((_, m)) && its.is_some() { .Some(m.clone()) } else { .None }, cover)
-        let awake = shells.find_index({ s => !s.done && b.keeps_awake(s.id) })
-        // A window of X says nothing to a compositor.
-        let is_ours = !(awake is .Some(i) && shells[i].little.is_some() && d.beside.is_some())
-        if !d.display.stay_awake(if awake is .Some(i) && is_ours { .Some(shells[i].w) } else { .None }) || !is_ours { d.wishes.stay_awake(awake.is_some()) }
-        if std.mem.take(mut d.let_go) is .Some((x, y)) { drop_tab(mut shells, mut d, mut b, x, y) }
-        for id in std.mem.take(mut d.wanted) {
-            if b.little(id) is .Some(kind) {
-                let by = if shells.find_index({ s => s.id == b.front() }) is .Some(i) { shells[i].w } else { odin.window.Window { id: 0 } }
-                shells.push(open_little(mut d, mut b, id, kind, by))
-                b.answer_shown()
-                continue
-            }
-            let s = open_shell(mut d, has_agents, b.size_of(id), b.is_apart(id))
-            s.first = std.mem.take(mut d.first)
-            // The user did something for that, so it may come to the front.
-            d.display.raise(s.w, std.mem.take(mut d.token))
-            s.find_method(d)
-            s.begin(mut d, mut b, id)
-            s.follow(mut d, mut b)
-            if s.is_empty { s.focus(mut d, mut b, true) }
-            shells.push(move s)
-            b.answer_shown()
-        }
-        // When all go at once, as docks do it, what was open there comes back the next time. Some pages take a moment to agree.
-        if !d.stays && !b.lives_on() && shells.all({ s => s.done || s.little.is_some() }) { break }
-        while !b.is_ending() && shells.find_index({ s => s.done }) is .Some(i) { if shells.try_remove(i) is .Some(s) {
-            let is_little = s.little.is_some()
-            d.turn(is_little)
-            s.close(mut d, mut b)
-            d.turn(false)
-            if is_little && !shells.any({ x => x.little.is_some() }) { d.leave_beside(mut b) }
-        } }
-        if b.is_through() { break }
-        if std.os.macos() && after_file_list(mut d.save_waits, shells) { for s in mut shells { if !s.pending_saves.is_empty() { s.next_save(mut d, mut b); break } } }
-    }
-    // Its picture is in a file.
-    d.remote.show(.None, .None)
+/// Event-loop state for browser windows, stepped without capturing closures.
+pub struct ShowRun {
+    priv shells: Vec<Shell>
+    priv d: Desktop
+    priv has_agents: bool
 }
 
-/// Gives the browser of an agent that began without a window this one, and others when it wants them, until it ends or the display does.
-pub fn show(mut b: odin.Browser, id: u32, hear: (mut odin.Browser, move odin.News) -> Option<odin.News>) needs { Desk } fails { odin.window.NoDisplay } {
+/// Begins a window event loop for an agent browser that opened its first window.
+pub fn open_show(id: u32) -> ShowRun needs { Desk } fails { odin.window.NoDisplay } {
     let d = Desktop { display: odin.window.Display.open(false)?, wishes: odin.window.Wishes.open(), wanted: [id] }
     d.display.enlarge(d.wishes.larger())
-    let shells: Vec<Shell> = []
-    go_on(mut shells, mut d, mut b, true, hear)
-    if d.lost == "" { return }
-    b.stay_in(d.lost)
-    for s in shells { b.close_front(s.id) }
+    ShowRun { shells: [], d, has_agents: true }
+}
+
+/// Waits for the next batch of browser/window events.
+pub fn ShowRun.wait(mut r: ShowRun, mut b: odin.Browser) -> Vec<odin.News> needs { Desk } {
+    if r.d.done { return [] }
+    let watches = r.d.display.watches()
+    let due = if r.d.wanted.is_empty() { std.num.min(r.d.display.due, b.idles_until()) } else { 0u64 }
+    if r.d.beside.is_some() {
+        r.d.turn(true)
+        watches.append_move(r.d.display.watches())
+        due = std.num.min(due, r.d.display.due)
+        r.d.turn(false)
+    }
+    if std.sys.Clock.now() >= r.d.wishes.settles_at { r.d.wishes.settle() }
+    due = std.num.min(due, r.d.wishes.settles_at)
+    if r.d.wishes.fd() >= 0 { watches.push(odin.Watch { fd: r.d.wishes.fd(), write: r.d.wishes.flush() }) }
+    if r.d.keyring.fd() >= 0 { watches.push(odin.Watch { fd: r.d.keyring.fd(), write: r.d.keyring.flush() }) }
+    if r.d.finder.fd() >= 0 { watches.push(odin.Watch { fd: r.d.finder.fd(), write: r.d.finder.flush() }) }
+    if r.d.notices.bus.fd >= 0 { watches.push(odin.Watch { fd: r.d.notices.bus.fd, write: r.d.notices.bus.flush() }) }
+    if r.d.remote.bus.fd >= 0 { watches.push(odin.Watch { fd: r.d.remote.bus.fd, write: r.d.remote.bus.flush() }) }
+    for fd in r.d.choosers.fds() { watches.push(odin.Watch { fd }) }
+    for s in mut r.shells {
+        watches.append_move(s.access.watches())
+        if s.method.fd >= 0 { watches.push(odin.Watch { fd: s.method.fd, write: s.method.flush() }) }
+        r.d.turn(s.little.is_some())
+        due = std.num.min(due, s.due(r.d, b))
+    }
+    r.d.turn(false)
+    b.wait(watches, .Some(due))
+}
+
+/// Dispatches `news`, drives windows, and returns `false` once the loop should exit.
+pub fn ShowRun.step(mut r: ShowRun, mut b: odin.Browser, move news: Vec<odin.News>) -> bool needs { Desk } {
+    for x in move news { pass(mut r.shells, mut r.d, mut b, move x) }
+    if std.sys.Clock.now() >= std.num.min(r.d.display.due, if r.d.beside is .Some(x) { x.due } else { std.u64.MAX }) { read(mut r.shells, mut r.d, mut b) }
+    let (looks_new, frames_new) = (std.mem.take(mut r.d.looks_new), std.mem.take(mut r.d.frames_new))
+    for s in mut r.shells {
+        r.d.turn(s.little.is_some())
+        if looks_new { s.look_again(mut r.d, mut b) }
+        if frames_new && s.is_ready { s.tell_frame(mut r.d, mut b) }
+        s.work(mut r.d, mut b)
+    }
+    r.d.turn(false)
+    let plays = b.media()
+    let cover = if plays is .Some((number, m)) && m.cover != 0 { b.cover(number) } else { Option<view paint.Bitmap>.None }
+    r.d.remote.show(if plays is .Some((_, m)) { .Some(m.clone()) } else { .None }, cover)
+    let its: Option<u64> = if plays is .Some((number, _)) { r.shells.find_index({ s => s.id == b.window_of(number) }) } else { .None }
+    r.d.display.show_media(if its is .Some(i) { r.shells[i].w } else { odin.window.Window { id: 0 } }, if plays is .Some((_, m)) && its.is_some() { .Some(m.clone()) } else { .None }, cover)
+    let awake = r.shells.find_index({ s => !s.done && b.keeps_awake(s.id) })
+    // A window of X says nothing to a compositor.
+    let is_ours = !(awake is .Some(i) && r.shells[i].little.is_some() && r.d.beside.is_some())
+    if !r.d.display.stay_awake(if awake is .Some(i) && is_ours { .Some(r.shells[i].w) } else { .None }) || !is_ours { r.d.wishes.stay_awake(awake.is_some()) }
+    if std.mem.take(mut r.d.let_go) is .Some((x, y)) { drop_tab(mut r.shells, mut r.d, mut b, x, y) }
+    for id in std.mem.take(mut r.d.wanted) {
+        let target_tab = b.devtools_of(id)
+        if target_tab != 0 {
+            r.shells.push(open_devtools_shell(mut r.d, mut b, id, target_tab))
+            b.answer_shown()
+            continue
+        }
+        if b.little(id) is .Some(kind) {
+            let by = if r.shells.find_index({ s => s.id == b.front() }) is .Some(i) { r.shells[i].w } else { odin.window.Window { id: 0 } }
+            r.shells.push(open_little(mut r.d, mut b, id, kind, by))
+            b.answer_shown()
+            continue
+        }
+        let s = open_shell(mut r.d, r.has_agents, b.size_of(id), b.is_apart(id))
+        s.first = std.mem.take(mut r.d.first)
+        // The user did something for that, so it may come to the front.
+        r.d.display.raise(s.w, std.mem.take(mut r.d.token))
+        s.find_method(r.d)
+        s.begin(mut r.d, mut b, id)
+        s.follow(mut r.d, mut b)
+        if s.is_empty { s.focus(mut r.d, mut b, true) }
+        r.shells.push(move s)
+        b.answer_shown()
+    }
+    // When all go at once, as docks do it, what was open there comes back the next time. Some pages take a moment to agree.
+    if !r.d.stays && !b.lives_on() && r.shells.all({ s => s.done || s.little.is_some() || s.mode is .DevTools(_) }) { return false }
+    while !b.is_ending() && r.shells.find_index({ s => s.done }) is .Some(i) { if r.shells.try_remove(i) is .Some(s) {
+        let is_little = s.little.is_some()
+        r.d.turn(is_little)
+        s.close(mut r.d, mut b)
+        r.d.turn(false)
+        if is_little && !r.shells.any({ x => x.little.is_some() }) { r.d.leave_beside(mut b) }
+    } }
+    if b.is_through() { return false }
+    if std.os.macos() && after_file_list(mut r.d.save_waits, r.shells) { for s in mut r.shells { if !s.pending_saves.is_empty() { s.next_save(mut r.d, mut b); break } } }
+    !r.d.done
+}
+
+/// Cleans up after `open_show`'s loop exits.
+pub fn ShowRun.finish(mut r: ShowRun, mut b: odin.Browser) needs { Desk } {
+    // Its picture is in a file.
+    r.d.remote.show(.None, .None)
+    if r.d.lost == "" { return }
+    b.stay_in(r.d.lost)
+    for s in r.shells { b.close_front(s.id) }
 }
 
 /// Opens a private window. On a Mac that is one app with the others.
@@ -605,6 +679,34 @@ priv fn open_little(mut d: Desktop, mut b: odin.Browser, id: u32, kind: page.Lit
     s
 }
 
+/// Opens a dedicated undocked DevTools OS window bound 1-to-1 to `target_tab`.
+priv fn open_devtools_shell(mut d: Desktop, mut b: odin.Browser, id: u32, target_tab: u32) -> Shell needs { Desk } {
+    let prefs = b.devtools_prefs()
+    let scale = d.display.scale
+    let width = (prefs.undocked_width.to_f32() * scale).max(480.0 * scale).round().to_u32()
+    let height = (prefs.undocked_height.to_f32() * scale).max(320.0 * scale).round().to_u32()
+    let w = d.display.new_window("DevTools — Odin", width, height, false)
+    d.display.set_min_size(w, (360.0 * scale).to_u32(), (240.0 * scale).to_u32())
+    d.display.set_icon(w, icon())
+    let s = Shell {
+        w, id, mode: .DevTools(target_tab), focus_target: .Tools,
+        tools_dock: .Undocked, tools_last_docked: prefs.last_docked,
+        tools_zoom: prefs.zoom, width, height, top: 0.0,
+        whole_by: std.sys.Clock.now(), look: d.look(), icons: Map.new(),
+        mouse_at: (0.0, 0.0), went: (0.0, 0.0), lock_from: (0.0, 0.0), pressed_at: (0.0, 0.0),
+        access: if std.os.linux() { odin.access.Access.open() } else { odin.access.Access.of_window(w.id) },
+    }
+    let is_warm = b.pages.any({ p => p.role is .Spare && !p.is_open && p.url == "" })
+    s.tools_opened_at = std.sys.Clock.now()
+    s.tools_open_kind = if is_warm { "warm" } else { "cold" }
+    s.tools_page = b.open_tools_page(id, odin.devtools.CORE_HTML, s.tools_view(d))
+    b.set_tools_undocked(target_tab, id)
+    b.tell_tools_window(id, "{\"name\":\"tools.attach\",\"data\":{\"tab\":$target_tab,\"panel\":\"\",\"dock\":\"undocked\"}}")
+    s.tell_focus(mut d, mut b)
+    s.soil_all()
+    s
+}
+
 /// X hears of the scale only after its first window is there, or the user chose another one. The small window stays as large as it was for whoever looks at
 /// it, and in its place, unless somebody moved it.
 priv fn Shell.size_again(mut s: Shell, mut d: Desktop, b: odin.Browser) {
@@ -682,6 +784,7 @@ priv fn Shell.lose_face(mut s: Shell, mut d: Desktop, mut b: odin.Browser, why: 
     // What was open in there, and had the keyboard, is gone.
     s.is_ready = false
     s.is_typing = false
+    s.focus_target = .Page
     s.is_choosing = false
     s.passkey = "null"
     if s.lost.len() < 4 { s.open_face(d, mut b, INTERFACE) } else if s.lost.len() == 4 {
@@ -739,6 +842,64 @@ priv fn Shell.due(s: Shell, d: Desktop, b: odin.Browser) -> u64 needs { Desk } {
 /// Does that, and draws what changed.
 priv fn Shell.work(mut s: Shell, mut d: Desktop, mut b: odin.Browser) needs { Desk } {
     let now = std.sys.Clock.now()
+    if s.mode is .DevTools(target) {
+        let alive = b.tab(target) is .Some(t) && b.tabs[t].has_tools && b.tabs[t].tools_undocked == s.id
+        if !alive { s.done = true; return }
+        s.access.work(mut b, if s.access.is_on() { s.sight(d, b) } else { odin.access.Sight {} })
+        d.display.say(std.mem.take(mut s.access.orders))
+        s.draw(mut d, mut b)
+        return
+    }
+    // Keep docked `tools_page` handle cleared once the router killed the idle process.
+    if s.tools_page != 0 && !b.has_page(s.tools_page) {
+        s.tools_page = 0
+        s.tools_visible = false
+        s.over_tools = false
+        if s.focus_target == .Tools { s.focus_target = .Page }
+        s.sync_tools_insets(d, mut b)
+        s.soil_all()
+    }
+    // Opt-in real-binary harness sequence verifying closed, cold open, close, warm spare open, and teardown.
+    if d.tools_selftest && s.is_ready && !s.done && s.tab != 0 {
+        match s.tools_selftest_step {
+            0 => if b.has_picture(s.shown) || now >= s.whole_by + 2_000_000_000 {
+                dt_log("devtools_selftest=closed")
+                s.open_or_focus_tools(mut d, mut b, s.tab, "elements")
+                s.tools_selftest_step = 1
+                s.tools_selftest_at = now
+            }
+            1 => if s.tools_page != 0 && s.tools_opened_at == 0 || now >= s.tools_selftest_at + 5_000_000_000 {
+                dt_log("devtools_selftest=cold_open")
+                b.open_tools(s.tab, false)
+                s.tools_page = 0
+                s.tools_visible = false
+                s.sync_tools_insets(d, mut b)
+                s.tools_selftest_step = 2
+                s.tools_selftest_at = now + 200_000_000
+            }
+            2 => if now >= s.tools_selftest_at {
+                dt_log("devtools_selftest=closed_after")
+                s.open_or_focus_tools(mut d, mut b, s.tab, "elements")
+                s.tools_selftest_step = 3
+                s.tools_selftest_at = now
+            }
+            3 => if s.tools_page != 0 && s.tools_opened_at == 0 || now >= s.tools_selftest_at + 5_000_000_000 {
+                dt_log("devtools_selftest=warm_open")
+                b.open_tools(s.tab, false)
+                s.tools_page = 0
+                s.tools_visible = false
+                s.sync_tools_insets(d, mut b)
+                s.tools_selftest_step = 4
+                s.tools_selftest_at = now + 150_000_000
+            }
+            4 => if now >= s.tools_selftest_at {
+                dt_log("devtools_selftest=teardown_done")
+                d.done = true
+                return
+            }
+            _ => {}
+        }
+    }
     if s.picking != 0 && s.picking < SAVE_AS && b.window_of(s.picking) != s.id {
         end_files(mut d.choosers, mut b, s.id, mut s.picking)
         s.tell(mut b, "pick", "null")
@@ -893,6 +1054,18 @@ priv fn pass(mut shells: Vec<Shell>, mut d: Desktop, mut b: odin.Browser, move n
             for s in mut shells { if s.id == window { s.lose_face(mut d, mut b, why) } }
             return
         }
+        .ToolsGone { window, why } => {
+            for s in mut shells { if s.id == window { s.lose_tools(mut d, mut b, why) } }
+            return
+        }
+        .ToolsAttach { window, tab, panel } => {
+            for s in mut shells { if s.id == window { s.open_or_focus_tools(mut d, mut b, tab, panel) } }
+            return
+        }
+        .ToolsMark { window, tab, data } => {
+            for s in mut shells { if s.id == window { s.send_tools_mark(mut b, tab, data) } }
+            return
+        }
         .Quit => { d.done = true; return }
         .Opens(id) => return d.wanted.push(id)
         .Private(addresses) => return open_private(mut d, b, addresses)
@@ -914,13 +1087,24 @@ priv fn pass(mut shells: Vec<Shell>, mut d: Desktop, mut b: odin.Browser, move n
 priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: odin.Browser, move n: odin.News) needs { Desk } {
     match move n {
         .Film(number) => if number == s.shown { s.turns_film = true }
-        .Caret { page, left, tapped } => if page == s.face || page == s.shown {
+        .Caret { page, left, tapped } => if page == s.face || page == s.shown || page == s.tools_page {
             if left && page == s.typed_into() { s.leave_draft(mut d) }
             s.tell_caret(mut d, mut b, tapped && page == s.typed_into())
         }
         .Access { page: number, news } => s.access.hear_page(mut b, number, news)
         .Frame { page, slid, parts, by_itself } => {
-            if page == s.face {
+            if page == s.tools_page {
+                if s.tools_opened_at != 0 {
+                    let ms = (std.sys.Clock.now().saturating_sub(s.tools_opened_at)).to_f64() / 1_000_000.0
+                    if d.tools_timing { dt_log("devtools_open_ms=${s.tools_open_kind}:$ms") }
+                    s.tools_opened_at = 0
+                }
+                if s.mode is .DevTools(_) {
+                    for (x0, y0, x1, y1) in parts { s.soil(Part { x0, y0, x1, y1 }) }
+                } else if s.tools_sheet(d) is .Some(ts) {
+                    for (x0, y0, x1, y1) in parts { if (Part { x0, y0, x1, y1 }).on(ts) is .Some(p) { s.soil(p) } }
+                }
+            } else if page == s.face {
                 s.lacks_bar = false
                 let corner = [0u32]
                 let _ = b.row(page, 0, 0, mut corner)
@@ -939,7 +1123,9 @@ priv fn Shell.hear(mut s: Shell, mut d: Desktop, mut b: odin.Browser, move n: od
             if !by_itself && !s.ahead.contains(page) { s.ahead.push(page) }
         }
         .Cursor { page, look } => {
-            if page == s.face { s.face_cursor = look.name } else if page == s.page_of(s.over) { s.page_look = look.clone() }
+            if page == s.face { s.face_cursor = look.name }
+            else if page == s.tools_page { s.tools_cursor = look.name }
+            else if page == s.page_of(s.over) { s.page_look = look.clone() }
             s.point(mut d)
         }
         .Hint { page, text } => if page == s.under() { s.note_hint(mut b, text) }
@@ -1138,6 +1324,18 @@ priv fn Shell.follow(mut s: Shell, mut d: Desktop, mut b: odin.Browser) needs { 
         s.tell_caret(mut d, mut b)
         s.page_look = b.tabs[i].look.clone()
         s.point(mut d)
+        let should_show_tools = s.tools_page != 0 && b.tabs[i].has_tools && b.tabs[i].tools_undocked == 0
+        if should_show_tools != s.tools_visible {
+            s.tools_visible = should_show_tools
+            if !should_show_tools {
+                s.over_tools = false
+                if s.focus_target == .Tools { s.focus(mut d, mut b, false) }
+            }
+            s.sync_tools_insets(d, mut b)
+        }
+        if should_show_tools {
+            b.tell_tools_window(s.id, "{\"name\":\"tools.attach\",\"data\":{\"tab\":${b.tabs[i].id},\"panel\":\"\",\"dock\":\"${odin.dock_side_name(s.tools_dock)}\"}}")
+        }
         s.soil_all()
     }
     let name = b.tabs[i].name()
@@ -1455,14 +1653,126 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: odin.Browser, name: str
                 // Its buttons are lower where the tabs are at the side.
                 s.tell_frame(mut d, mut b)
             }
-            b.leave_room(number(p.get_view("tab")).to_u32(), number(p.get_view("right")), number(p.get_view("below")))
-            // The developer tools are only beside the page with the keyboard.
-            for x in s.beside { b.leave_room(x.tab, 0.0, 0.0) }
         }
-        "ui.tools" => {
-            if p.get_view("keep").is_some() { b.keep_tools_place(word(p, "keep")) }
-            else if p.get_view("tab").is_some() { b.open_tools(number(p.get_view("tab")).to_u32(), is_on(p, "on")) }
-            else { return "{\"result\":[${quote(TOOLS)},${quote(b.tools_place())}]}" }
+        "ui.tools.open" => {
+            let tab = number(p.get_view("tab")).to_u32()
+            s.open_or_focus_tools(mut d, mut b, if tab != 0 { tab } else { b.active_in(s.id) }, word(p, "panel"))
+        }
+        "ui.tools.close" => {
+            let tab = number(p.get_view("tab")).to_u32()
+            let target = if s.mode is .DevTools(bound) { bound } else if tab != 0 { tab } else { b.active_in(s.id) }
+            b.open_tools(target, false)
+            if s.mode is .DevTools(_) {
+                s.done = true
+            } else {
+                if !b.tabs.any({ t => t.has_tools && t.tools_undocked == 0 && t.window == s.id }) { s.tools_page = 0 }
+                if target == b.active_in(s.id) { s.tools_visible = false }
+                s.over_tools = false
+                if s.focus_target == .Tools { s.focus(mut d, mut b, false) }
+                s.sync_tools_insets(d, mut b)
+                s.soil_all()
+            }
+        }
+        "ui.tools.dock" => {
+            let tab = number(p.get_view("tab")).to_u32()
+            let target = if s.mode is .DevTools(bound) { bound } else if tab != 0 { tab } else { b.active_in(s.id) }
+            let dock = odin.parse_dock_side(word(p, "dock")) ?? return "{\"error\":\"Invalid dock side\"}"
+            let prefs = b.devtools_prefs()
+            prefs.dock = dock
+            if dock != .Undocked { prefs.last_docked = dock }
+            b.save_devtools_prefs(prefs.clone())
+            if dock == .Undocked {
+                if s.mode is .Browser {
+                    let _ = b.add_devtools_front(target, (prefs.undocked_width.to_f32(), prefs.undocked_height.to_f32()))
+                    if !b.tabs.any({ t => t.has_tools && t.tools_undocked == 0 && t.window == s.id && t.id != target }) {
+                        s.tools_page = 0
+                    }
+                    if target == b.active_in(s.id) { s.tools_visible = false }
+                    s.over_tools = false
+                    if s.focus_target == .Tools { s.focus(mut d, mut b, false) }
+                    s.sync_tools_insets(d, mut b)
+                    s.soil_all()
+                }
+            } else {
+                s.tools_dock = dock
+                s.tools_last_docked = dock
+                s.tools_size = match dock { .Left => prefs.left_width.to_f32(), .Bottom => prefs.bottom_height.to_f32(), _ => prefs.right_width.to_f32() }
+                if s.mode is .DevTools(_) {
+                    let host = if b.tab(target) is .Some(t) { b.tabs[t].window } else { 0 }
+                    b.set_tools_undocked(target, 0)
+                    s.done = true
+                    if host != 0 { b.news.push(.ToolsAttach { window: host, tab: target, panel: word(p, "panel") }) }
+                } else {
+                    s.sync_tools_insets(d, mut b)
+                    s.soil_all()
+                }
+            }
+        }
+        "ui.tools.resize" => {
+            let size = number(p.get_view("size"))
+            let prefs = b.devtools_prefs()
+            if s.mode is .DevTools(_) {
+                let (w, h) = (number(p.get_view("width")).round().to_u32(), number(p.get_view("height")).round().to_u32())
+                if w >= 240 { prefs.undocked_width = w }
+                if h >= 120 { prefs.undocked_height = h }
+                b.save_devtools_prefs(prefs)
+            } else if size > 0.0 {
+                s.tools_size = size.clamp(120.0, 2400.0)
+                match s.tools_dock {
+                    .Left => prefs.left_width = s.tools_size.round().to_u32()
+                    .Bottom => prefs.bottom_height = s.tools_size.round().to_u32()
+                    _ => prefs.right_width = s.tools_size.round().to_u32()
+                }
+                b.save_devtools_prefs(prefs)
+                s.sync_tools_insets(d, mut b)
+                s.soil_all()
+            }
+        }
+        "ui.tools.zoom" => s.zoom_tools(d, mut b, word(p, "dir"))
+        "ui.tools.reload" => {
+            let tab = number(p.get_view("tab")).to_u32()
+            let target = if s.mode is .DevTools(bound) { bound } else if tab != 0 { tab } else { b.active_in(s.id) }
+            b.reload(target, is_on(p, "hard"))
+        }
+        "ui.tools.focus_page" => if s.mode is .Browser { s.focus(mut d, mut b, false) }
+        "ui.tools.copy" => d.display.offer(page.Clip { text: word(p, "text") }, .Clipboard)
+        "ui.tools.pick" => {
+            let tab = number(p.get_view("tab")).to_u32()
+            let on = is_on(p, "on")
+            s.pick_active_tab = if on { tab } else { 0 }
+            if b.tab(tab) is .Some(t) {
+                b.tell(b.tabs[t].window, "{\"name\":\"tools_glass\",\"data\":{\"on\":$on,\"tab\":$tab}}")
+            }
+        }
+        "ui.tools.glass_event" => {
+            let tab = number(p.get_view("tab")).to_u32()
+            let kind = word(p, "kind")
+            let (gx, gy) = (number(p.get_view("x")), number(p.get_view("y")))
+            let (px, py) = s.in_page(b, tab, gx, gy)
+            if kind is "click" | "cancel" { s.pick_active_tab = 0 }
+            if b.tab(tab) is .Some(t) {
+                let host = if b.tabs[t].tools_undocked != 0 { b.tabs[t].tools_undocked } else { b.tabs[t].window }
+                b.tell_tools_window(host, "{\"name\":\"tools.glass\",\"data\":{\"kind\":${quote(kind)},\"tab\":$tab,\"x\":$px,\"y\":$py}}")
+            }
+        }
+        "ui.tools.mark" => {
+            let tab = number(p.get_view("tab")).to_u32()
+            let data = if p.get_view("data") is .Some(v) { v.encode() } else { "null" }
+            if b.tab(tab) is .Some(t) {
+                let host_win = b.tabs[t].window
+                if host_win == s.id { s.send_tools_mark(mut b, tab, data) }
+                else { b.news.push(.ToolsMark { window: host_win, tab, data }) }
+            }
+        }
+        "ui.tools.inspect" => {
+            let tab = number(p.get_view("tab")).to_u32()
+            let target = if tab != 0 { tab } else { b.active_in(s.id) }
+            let (px, py) = s.in_page(b, target, number(p.get_view("x")), number(p.get_view("y")))
+            s.open_or_focus_tools(mut d, mut b, target, "elements")
+            if b.tab(target) is .Some(t) {
+                let host = if b.tabs[t].tools_undocked != 0 { b.tabs[t].tools_undocked } else { b.tabs[t].window }
+                b.tell_tools_window(host, "{\"name\":\"tools.inspect\",\"data\":{\"tab\":$target,\"x\":$px,\"y\":$py}}")
+            }
         }
         "ui.side" => {
             let bar_mode = if p.get_view("bar") is .Some(v) && v.as_bool() is .Some(on) { if on { odin.BarMode.Always } else { odin.BarMode.Never } } else { odin.BarMode.read(word(p, "bar")) }
@@ -2174,7 +2484,35 @@ priv fn Shell.act(mut s: Shell, mut d: Desktop, mut b: odin.Browser, what: str) 
         }
         "side" => s.tell(mut b, "side", "null")
         "bar" => s.tell(mut b, "bar", "null")
-        "tools" | "tools console" | "tools pick" => s.tell(mut b, "open tools", quote(what[5..].trim()))
+        "tools" | "tools console" | "tools pick" => {
+            let sub = what[5..].trim()
+            if sub == "" && b.tabs[i].has_tools && s.mode is .Browser {
+                b.open_tools(tab, false)
+                if !b.tabs.any({ t => t.has_tools && t.tools_undocked == 0 && t.window == s.id }) { s.tools_page = 0 }
+                s.tools_visible = false
+                s.over_tools = false
+                if s.focus_target == .Tools { s.focus(mut d, mut b, false) }
+                s.sync_tools_insets(d, mut b)
+                s.soil_all()
+            } else {
+                let panel = if sub == "console" { "console" } else { "elements" }
+                s.open_or_focus_tools(mut d, mut b, tab, panel)
+                if sub == "pick" {
+                    let host = if b.tabs[i].tools_undocked != 0 { b.tabs[i].tools_undocked } else { b.tabs[i].window }
+                    b.tell_tools_window(host, "{\"name\":\"tools.shortcut\",\"data\":{\"tab\":$tab,\"action\":\"pick\"}}")
+                }
+            }
+        }
+        "tools dock" => {
+            let prefs = b.devtools_prefs()
+            let next = if prefs.dock == .Undocked { if prefs.last_docked == .Undocked { odin.DockSide.Right } else { prefs.last_docked } } else { odin.DockSide.Undocked }
+            let host = if s.mode is .DevTools(bound) { s.id } else if b.tabs[i].tools_undocked != 0 { b.tabs[i].tools_undocked } else { s.id }
+            b.tell_tools_window(host, "{\"name\":\"tools.shortcut\",\"data\":{\"tab\":$tab,\"action\":\"dock\",\"dock\":\"${odin.dock_side_name(next)}\"}}")
+        }
+        "tools device" | "tools command" | "tools next" | "tools prev" => {
+            let host = if s.mode is .DevTools(_) { s.id } else if b.tabs[i].tools_undocked != 0 { b.tabs[i].tools_undocked } else { s.id }
+            b.tell_tools_window(host, "{\"name\":\"tools.shortcut\",\"data\":{\"tab\":$tab,\"action\":\"${what[6..].trim()}\"}}")
+        }
         "close" => b.ask_to_close(tab)
         "move out" => b.move_out(tab)
         "website" | "report" => { let _ = b.open_tab(place_of(what), true) }
@@ -2531,7 +2869,12 @@ priv fn Shell.look_again(mut s: Shell, mut d: Desktop, mut b: odin.Browser) need
 }
 
 /// The page that has the mouse.
-priv fn Shell.under(s: Shell) -> u32 { if s.over_face { s.face } else { s.page_of(s.over) } }
+priv fn Shell.under(s: Shell) -> u32 {
+    if s.mode is .DevTools(_) { s.tools_page }
+    else if s.over_face { s.face }
+    else if s.over_tools { s.tools_page }
+    else { s.page_of(s.over) }
+}
 
 /// Which of the pages beside the one with the keyboard is at this place, by its tab, wherever the interface is. 0: none.
 priv fn Shell.tab_at(s: Shell, x: f32) -> u32 { if s.beside.find_index({ p => x >= p.side && x < p.end }) is .Some(i) { s.beside[i].tab } else { 0 } }
@@ -2549,12 +2892,20 @@ priv fn Shell.turn_to(mut s: Shell, mut d: Desktop, mut b: odin.Browser, tab: u3
 /// Gives the mouse to the interface or to the page, by where it is.
 priv fn Shell.follow_mouse(mut s: Shell, mut d: Desktop, mut b: odin.Browser, x: f32, y: f32) needs { Desk } {
     if s.is_held { return }
-    let (over, tab) = (s.covers(x, y), s.tab_at(x))
-    if over == s.over_face && (over || tab == s.over) { return }
+    if s.mode is .DevTools(_) {
+        s.over_face = false
+        s.over_tools = true
+        return
+    }
+    let over = s.covers(x, y)
+    let on_tools = !over && s.in_tools_box(d, x, y).is_some()
+    let tab = if over || on_tools { 0u32 } else { s.tab_at(x) }
+    if over == s.over_face && on_tools == s.over_tools && (over || on_tools || tab == s.over) { return }
     b.send(s.under(), .MouseLeft)
     s.note_hint(mut b, "")
     s.over_face = over
-    if !over {
+    s.over_tools = on_tools
+    if !over && !on_tools {
         s.over = tab
         if b.tabs.find_index({ t => t.id == (if tab == 0 { s.tab } else { tab }) }) is .Some(i) { s.page_look = b.tabs[i].look.clone() }
     }
@@ -2583,7 +2934,12 @@ priv fn places(p: std.json.Value, name: str) -> Vec<paint.Rect> {
 }
 
 /// A place in the window as the page that has the mouse sees it.
-priv fn Shell.place(s: Shell, b: odin.Browser, x: f32, y: f32) -> (f32, f32) { if s.over_face { (x, y) } else { s.in_page(b, s.over, x, y) } }
+priv fn Shell.place(s: Shell, d: Desktop, b: odin.Browser, x: f32, y: f32) -> (f32, f32) {
+    if s.mode is .DevTools(_) { return (x / s.tools_zoom, y / s.tools_zoom) }
+    if s.over_face { return (x, y) }
+    if s.in_tools_box(d, x, y) is .Some((tx, ty)) { return ((x - tx) / s.tools_zoom, (y - ty) / s.tools_zoom) }
+    s.in_page(b, s.over, x, y)
+}
 
 /// The same for the page of a tab beside the one with the keyboard, or with 0 for that.
 priv fn Shell.in_page(s: Shell, b: odin.Browser, tab: u32, x: f32, y: f32) -> (f32, f32) {
@@ -2911,8 +3267,14 @@ priv fn Shell.move_mouse(mut s: Shell, mut d: Desktop, mut b: odin.Browser, m: p
     if s.is_held { s.note_hint(mut b, "") } else if s.hint_at != std.u64.MAX { s.hint_at = std.sys.Clock.now() + HINT_AFTER }
     if m.kind == .Down {
         s.pressed_at = s.mouse_at
-        if !s.over_face { s.turn_to(mut d, mut b, s.over) }
-        s.press_on(mut d, mut b, s.over_face)
+        if s.mode is .DevTools(_) {
+            s.focus_tools(mut d, mut b)
+        } else if s.over_tools {
+            s.focus_tools(mut d, mut b)
+        } else {
+            if !s.over_face { s.turn_to(mut d, mut b, s.over) }
+            s.press_on(mut d, mut b, s.over_face)
+        }
     }
     if m.kind == .Up { s.drop_held() } else { s.move_held(d) }
     let (is_ours, pulls) = (s.covers(m.x, m.y), m.kind == .Move && s.is_held && s.drags.is_some())
@@ -2921,7 +3283,7 @@ priv fn Shell.move_mouse(mut s: Shell, mut d: Desktop, mut b: odin.Browser, m: p
     if pulls && (s.is_outside(d, m.x, m.y) || !is_ours && s.page_of(s.tab_at(m.x)) != s.under()) && s.give_away(mut d, mut b) { return }
     // The bar of bookmarks shows where a link would go.
     if m.kind == .Move && d.side.bar != .Never && m.y < s.top + 60.0 && s.drags is .Some(x) && x.url != "" { s.tell(mut b, "hovers", "{\"x\":${m.x},\"y\":${m.y}}") }
-    let (x, y) = s.place(b, m.x, m.y)
+    let (x, y) = s.place(d, b, m.x, m.y)
     b.send(s.under(), .Mouse(page.Mouse { x, y, clicks: if m.kind == .Down { std.num.max(m.clicks, 1) } else { m.clicks }, ..m }))
 }
 
@@ -2940,15 +3302,19 @@ priv fn Shell.turn_wheel(mut s: Shell, mut d: Desktop, mut b: odin.Browser, x: f
     // On a Mac Control and the wheel are for the system.
     if mods & page.CONTROL != 0 && (!std.os.macos() || mods & page.PINCH != 0) {
         s.pinches = mods & page.PINCH != 0
+        if s.over_tools || s.mode is .DevTools(_) {
+            if !s.pinches { s.zoom_tools(d, mut b, if dy < 0.0 { "in" } else { "out" }) }
+            return
+        }
         if s.over_face { return if !s.pinches { s.turn_zoom(mut d, mut b, dy) } }
         // The steps are for the page with the keyboard.
         if !s.pinches { s.turn_to(mut d, mut b, s.over) }
         // Maps and the like have a zoom of their own.
         s.turned_at = std.sys.Clock.now()
     }
-    let zoom = if s.over_face || mods & page.PINCH != 0 { 1.0 } else { s.zoom_of(b, s.over) }
-    let (x, y) = s.place(b, x, y)
-    let dy = if std.os.macos() && mods & (page.NOTCH | page.PINCH) == 0 && !s.over_face { b.pull(s.under(), dy / zoom, is_held) * zoom } else { dy }
+    let zoom = if s.over_face || s.over_tools || s.mode is .DevTools(_) || mods & page.PINCH != 0 { 1.0 } else { s.zoom_of(b, s.over) }
+    let (x, y) = s.place(d, b, x, y)
+    let dy = if std.os.macos() && mods & (page.NOTCH | page.PINCH) == 0 && !s.over_face && !s.over_tools && !(s.mode is .DevTools(_)) { b.pull(s.under(), dy / zoom, is_held) * zoom } else { dy }
     if dx != 0.0 || dy != 0.0 { b.send(s.under(), .Wheel { x, y, dx: dx / zoom, dy: dy / zoom, mods, at }) }
 }
 
@@ -3010,6 +3376,16 @@ priv fn Shell.take_key(mut s: Shell, mut d: Desktop, mut b: odin.Browser, k: pag
         if s.page_full { b.leave_full(b.active_in(s.id)) }
         return
     }
+    if k.down && k.key == "Escape" && k.mods == 0 && s.pick_active_tab != 0 {
+        let tab = std.mem.replace(mut s.pick_active_tab, 0)
+        s.swallowed.push(k.code.clone())
+        if b.tab(tab) is .Some(t) {
+            b.tell(b.tabs[t].window, "{\"name\":\"tools_glass\",\"data\":{\"on\":false,\"tab\":$tab}}")
+            let host = if b.tabs[t].tools_undocked != 0 { b.tabs[t].tools_undocked } else { b.tabs[t].window }
+            b.tell_tools_window(host, "{\"name\":\"tools.glass\",\"data\":{\"kind\":\"cancel\",\"tab\":$tab,\"x\":0,\"y\":0}}")
+        }
+        return
+    }
     // What a website may do is asked over the page, and is gone before anything in it.
     let tab = b.active_in(s.id)
     if k.down && k.key == "Escape" && k.mods == 0 && !s.is_typing && b.tabs.any({ t => t.id == tab && t.question().starts_with("$tab wish ") }) {
@@ -3033,9 +3409,35 @@ priv fn Shell.take_key(mut s: Shell, mut d: Desktop, mut b: odin.Browser, k: pag
         // In the address bar these arrows go to the ends of the line, and in a page it says so itself.
         if std.os.macos() && s.is_typing && k.key.starts_with("Arrow") && (what is "back" | "forward") { what = "" }
         if what != "" {
+            let in_tools = s.focus_target == .Tools || s.mode is .DevTools(_)
+            if in_tools && what is "zoom in" | "zoom out" | "zoom reset" {
+                s.zoom_tools(d, mut b, if what == "zoom in" { "in" } else if what == "zoom out" { "out" } else { "reset" })
+                if !s.swallowed.contains(k.code) { s.swallowed.push(k.code.clone()) }
+                return
+            }
+            if in_tools && what is "reload" | "reload all" {
+                let target = if s.mode is .DevTools(bound) { bound } else { tab }
+                if target != 0 { b.reload(target, what == "reload all") }
+                if !s.swallowed.contains(k.code) { s.swallowed.push(k.code.clone()) }
+                return
+            }
+            if in_tools && what is "tools command" | "tools next" | "tools prev" | "tools dock" | "tools device" {
+                if !s.swallowed.contains(k.code) { s.swallowed.push(k.code.clone()) }
+                s.act(mut d, mut b, what)
+                return
+            }
+            if s.mode is .DevTools(bound) && what is "tools" | "tools console" | "tools pick" | "close" | "close window" {
+                if !s.swallowed.contains(k.code) { s.swallowed.push(k.code.clone()) }
+                if what is "close" | "close window" { s.done = true }
+                else {
+                    let action = if what == "tools pick" { "pick" } else if what == "tools console" { "console" } else { "close" }
+                    b.tell_tools_window(s.id, "{\"name\":\"tools.shortcut\",\"data\":{\"tab\":$bound,\"action\":\"$action\"}}")
+                }
+                return
+            }
             // A key that is held down must not close one tab after the other.
             let goes = !k.repeat || what.starts_with("zoom") || what.starts_with("find ") || what.starts_with("tab ") || what == "next" || what == "previous"
-            if !s.is_typing && is_shared(what, k.key, s.full_screen || s.page_full) {
+            if !s.is_typing && !in_tools && is_shared(what, k.key, s.full_screen || s.page_full) {
                 if !goes { return b.send(s.shown, .Key(k.clone())) }
                 s.hopes = s.next_ask()
                 if what == "save" { s.save_key = .Some((s.hopes, s.shown)) }
@@ -3077,7 +3479,14 @@ priv fn Shell.deliver(mut s: Shell, mut d: Desktop, mut b: odin.Browser, k: page
 }
 
 /// The page that has the keyboard.
-priv fn Shell.typed_into(s: Shell) -> u32 { if s.is_typing { s.face } else { s.shown } }
+priv fn Shell.typed_into(s: Shell) -> u32 {
+    if s.mode is .DevTools(_) { return s.tools_page }
+    match s.focus_target {
+        .Interface => s.face
+        .Tools => s.tools_page
+        .Page => s.shown
+    }
+}
 
 priv fn Shell.hear_method(mut s: Shell, mut d: Desktop, mut b: odin.Browser) needs { Desk } {
     let news = s.method.read() ?? return s.lose_method(mut d, mut b)
@@ -3187,7 +3596,15 @@ priv fn Shell.tell_caret(mut s: Shell, mut d: Desktop, mut b: odin.Browser, tapp
     let at: Option<page.Caret> = if s.is_focused { b.caret_in(s.typed_into()) } else { .None }
     s.method.focus(at is .Some(c) && c.keys != .Secret)
     let at = at ?? return d.display.tell_caret(s.w, .None)
-    let (zoom, left, top) = if s.is_typing { (1.0f32, 0.0f32, 0.0f32) } else { (s.zoom(b), s.side, s.top) }
+    let (zoom, left, top) = if s.mode is .DevTools(_) {
+        (s.tools_zoom, 0.0f32, 0.0f32)
+    } else if s.focus_target == .Tools && s.tools_box(d) is .Some((tx, ty, _, _)) {
+        (s.tools_zoom, tx, ty)
+    } else if s.is_typing {
+        (1.0f32, 0.0f32, 0.0f32)
+    } else {
+        (s.zoom(b), s.side, s.top)
+    }
     s.caret_height = (at.height * zoom * s.scale(d)).to_i32()
     d.display.tell_caret(s.w, .Some((((at.x * zoom + left) * s.scale(d)).to_i32(), ((at.y * zoom + top) * s.scale(d)).to_i32(), s.caret_height)), at.keys, tapped, at.expands)
 }
@@ -3217,12 +3634,13 @@ priv fn Shell.count_keys(mut s: Shell, mut b: odin.Browser) {
 
 /// Gives the keyboard to the interface or to the page.
 priv fn Shell.focus(mut s: Shell, mut d: Desktop, mut b: odin.Browser, face: bool) needs { Desk } {
-    if s.is_typing == face {
-        // From there the user went on to something else of ours, such as the address.
+    let target: FocusTarget = if face { .Interface } else { .Page }
+    if s.focus_target == target {
         if face && std.mem.replace(mut s.is_choosing, false) { s.tell_focus(mut d, mut b) }
         return
     }
     s.leave_draft(mut d)
+    s.focus_target = target
     s.is_typing = face
     if !face {
         s.is_choosing = false
@@ -3231,11 +3649,26 @@ priv fn Shell.focus(mut s: Shell, mut d: Desktop, mut b: odin.Browser, face: boo
     s.tell_focus(mut d, mut b)
 }
 
+priv fn Shell.focus_tools(mut s: Shell, mut d: Desktop, mut b: odin.Browser) needs { Desk } {
+    if s.focus_target == .Tools { return }
+    s.leave_draft(mut d)
+    s.focus_target = .Tools
+    s.is_typing = false
+    s.is_choosing = false
+    s.picks_name = false
+    s.tell_focus(mut d, mut b)
+}
+
 priv fn Shell.tell_focus(mut s: Shell, mut d: Desktop, mut b: odin.Browser) needs { Desk } {
     // Test suites type into it wherever it is, also on a display where nobody gives windows the keyboard.
     let is_focused = s.is_focused || b.is_driven
-    b.send(s.face, .Focused(is_focused && s.is_typing))
-    b.send(s.live, .Focused(is_focused && (!s.is_typing || s.is_choosing)))
+    if s.mode is .DevTools(_) {
+        if s.tools_page != 0 { b.send(s.tools_page, .Focused(is_focused)) }
+        return s.tell_caret(mut d, mut b)
+    }
+    b.send(s.face, .Focused(is_focused && s.focus_target == .Interface))
+    b.send(s.live, .Focused(is_focused && (s.focus_target == .Page || s.is_choosing)))
+    if s.tools_page != 0 { b.send(s.tools_page, .Focused(is_focused && s.focus_target == .Tools)) }
     s.tell_caret(mut d, mut b)
 }
 
@@ -3259,7 +3692,20 @@ priv fn Shell.view(s: Shell, d: Desktop) -> page.View {
 // shortcut: of pages beside each other they find the one with the keyboard, give each a place in `access.Sight` once somebody works like that
 priv fn Shell.sight(s: Shell, d: Desktop, b: odin.Browser) -> odin.access.Sight {
     let (v, at) = (s.view(d), d.display.place_of(s.w))
-    odin.access.Sight { title: s.title.clone(), tab: b.active_in(s.id), face: s.face, shown: s.shown, typed_into: s.typed_into(), is_active: s.is_focused, width: v.width, height: v.height, side: s.side, top: s.top, scale: s.scale(d), zoom: s.zoom(b), left: at.0, above: at.1, is_read: d.display.is_read() }
+    if s.mode is .DevTools(target) {
+        return odin.access.Sight {
+            title: "DevTools — Odin", tab: target, face: s.tools_page, shown: 0, typed_into: s.tools_page,
+            is_active: s.is_focused, width: v.width, height: v.height, side: 0.0, top: 0.0,
+            scale: s.scale(d), zoom: s.tools_zoom, left: at.0, above: at.1, is_read: d.display.is_read(),
+        }
+    }
+    let (tools, tx, ty, tw, th) = if s.tools_box(d) is .Some((x, y, w, h)) { (s.tools_page, x, y, w, h) } else { (0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+    odin.access.Sight {
+        title: s.title.clone(), tab: b.active_in(s.id), face: s.face, shown: s.shown, typed_into: s.typed_into(),
+        is_active: s.is_focused, width: v.width, height: v.height, side: s.side, top: s.top,
+        scale: s.scale(d), zoom: s.zoom(b), left: at.0, above: at.1, is_read: d.display.is_read(),
+        tools, tools_x: tx, tools_y: ty, tools_w: tw, tools_h: th, tools_zoom: s.tools_zoom,
+    }
 }
 
 /// What pages see: the window without what is above and beside them.
@@ -3282,14 +3728,16 @@ priv fn Shell.move_page(mut s: Shell, d: Desktop, b: odin.Browser, side: f32, to
 /// Finds the places of the pages that show, from the left to the right. Answers whether one has another place now, or is another one.
 priv fn Shell.line_up(mut s: Shell, d: Desktop, b: odin.Browser) -> bool {
     let (was, active, wide) = ((s.side, s.right, s.beside.clone()), b.active_in(s.id), s.view(d).width)
+    let (tl, tr, _) = s.tools_insets(d)
+    let (start, end_free) = (s.start_at + tl, s.edge + tr)
     let all = if s.page_full { [] } else { b.pages_beside(s.id) }
-    s.side = s.start_at
-    s.right = s.edge
+    s.side = start
+    s.right = end_free
     s.beside = []
     for i in 0..all.len() {
         let (tab, x, width) = all[i]
-        let (side, end) = (s.start_at + x, s.start_at + x + width)
-        let right = if i + 1 == all.len() { s.edge } else { wide - end }
+        let (side, end) = (start + x, start + x + width)
+        let right = if i + 1 == all.len() { end_free } else { wide - end }
         if tab == active {
             s.side = side
             s.right = right
@@ -3310,7 +3758,8 @@ priv fn Shell.sheet_of(s: Shell, d: Desktop, page: u32) -> Option<Part> {
 
 /// The pixels between the bar and the lower edge, from `side` on, with so much free at the right.
 priv fn Shell.part_of(s: Shell, d: Desktop, side: f32, right: f32) -> Part {
-    let ((x0, x1), (y0, y1)) = (span(side, right, s.width, s.scale(d)), span(s.top, s.edge, s.height, s.scale(d)))
+    let (_, _, tb) = s.tools_insets(d)
+    let ((x0, x1), (y0, y1)) = (span(side, right, s.width, s.scale(d)), span(s.top, s.edge + tb, s.height, s.scale(d)))
     Part { x0, y0, x1, y1 }
 }
 
@@ -3349,11 +3798,179 @@ priv fn Shell.zoom_of(s: Shell, b: odin.Browser, tab: u32) -> f32 {
 
 /// Gives everything the size of the window.
 priv fn Shell.fit(mut s: Shell, d: Desktop, mut b: odin.Browser) needs { Desk } {
+    if s.mode is .DevTools(_) {
+        if s.tools_page != 0 { b.resize_tools(s.id, s.tools_view(d)) }
+        s.soil_all()
+        return
+    }
     b.resize_interface(s.id, s.view(d))
     b.give_room(s.id, s.view(d).width >= LEAST && s.may_have_side(b.size_of(s.id).is_some()))
     b.resize(s.page_view(d), s.id)
-    let _ = s.line_up(d, b)
+    s.sync_tools_insets(d, mut b)
     s.soil_all()
+}
+
+/// Content-area rectangle occupied by docked `about:devtools` in CSS pixels, or `None` when closed/undocked/fullscreen.
+priv fn Shell.tools_box(s: Shell, d: Desktop) -> Option<(f32, f32, f32, f32)> {
+    if !s.tools_visible || s.mode is .DevTools(_) || s.tools_page == 0 || s.tools_dock == .Undocked || s.page_full || s.full_screen { return .None }
+    let v = s.view(d)
+    let (avail_w, avail_h) = ((v.width - s.start_at - s.edge).max(1.0), (v.height - s.top - s.edge).max(1.0))
+    match s.tools_dock {
+        .Right => {
+            let w = if avail_w >= 480.0 { s.tools_size.clamp(240.0, avail_w - 240.0) } else { (avail_w * 0.5).max(1.0) }
+            .Some((s.start_at + avail_w - w, s.top, w, avail_h))
+        }
+        .Left => {
+            let w = if avail_w >= 480.0 { s.tools_size.clamp(240.0, avail_w - 240.0) } else { (avail_w * 0.5).max(1.0) }
+            .Some((s.start_at, s.top, w, avail_h))
+        }
+        .Bottom => {
+            let h = if avail_h >= 240.0 { s.tools_size.clamp(120.0, avail_h - 120.0) } else { (avail_h * 0.5).max(1.0) }
+            .Some((s.start_at, s.top + avail_h - h, avail_w, h))
+        }
+        .Undocked => .None
+    }
+}
+
+priv fn Shell.in_tools_box(s: Shell, d: Desktop, x: f32, y: f32) -> Option<(f32, f32)> {
+    let (tx, ty, tw, th) = s.tools_box(d)?
+    if x >= tx && x < tx + tw && y >= ty && y < ty + th { .Some((tx, ty)) } else { .None }
+}
+
+priv fn Shell.tools_insets(s: Shell, d: Desktop) -> (f32, f32, f32) {
+    let (_, _, tw, th) = s.tools_box(d) ?? return (0.0, 0.0, 0.0)
+    match s.tools_dock {
+        .Left => (tw, 0.0, 0.0)
+        .Right => (0.0, tw, 0.0)
+        .Bottom => (0.0, 0.0, th)
+        .Undocked => (0.0, 0.0, 0.0)
+    }
+}
+
+priv fn Shell.tools_sheet(s: Shell, d: Desktop) -> Option<Part> {
+    let (tx, ty, tw, th) = s.tools_box(d)?
+    let scale = s.scale(d)
+    let x0 = std.num.min((tx * scale).round().to_u32(), s.width)
+    let y0 = std.num.min((ty * scale).round().to_u32(), s.height)
+    let x1 = std.num.min(((tx + tw) * scale).round().to_u32(), s.width)
+    let y1 = std.num.min(((ty + th) * scale).round().to_u32(), s.height)
+    if x0 < x1 && y0 < y1 { .Some(Part { x0, y0, x1, y1 }) } else { .None }
+}
+
+priv fn Shell.tools_view(s: Shell, d: Desktop) -> page.View {
+    let (v, z) = (s.view(d), s.tools_zoom.clamp(0.5, 3.0))
+    let (w, h) = if s.mode is .DevTools(_) { (v.width, v.height) } else if s.tools_box(d) is .Some((_, _, tw, th)) { (tw, th) } else { (v.width.max(240.0), v.height.max(120.0)) }
+    page.View { width: (w / z).max(1.0), height: (h / z).max(1.0), scale: v.scale * z, zoom: z, outer: .Some((v.width, v.height)), ..v }
+}
+
+priv fn Shell.sync_tools_insets(mut s: Shell, d: Desktop, mut b: odin.Browser) {
+    let (tl, tr, tb) = s.tools_insets(d)
+    let active = b.active_in(s.id)
+    if active != 0 { b.leave_room(active, tl, tr, tb) }
+    for x in s.beside { b.leave_room(x.tab, tl, tr, tb) }
+    if s.tools_page != 0 { b.resize_tools(s.id, s.tools_view(d)) }
+    let _ = s.line_up(d, b)
+}
+
+priv fn Shell.open_or_focus_tools(mut s: Shell, mut d: Desktop, mut b: odin.Browser, tab: u32, panel: str) needs { Desk } {
+    if tab == 0 { return }
+    let prefs = b.devtools_prefs()
+    s.tools_dock = prefs.dock
+    s.tools_last_docked = if prefs.last_docked == .Undocked { .Right } else { prefs.last_docked }
+    s.tools_zoom = prefs.zoom
+    s.tools_size = match prefs.dock { .Left => prefs.left_width.to_f32(), .Bottom => prefs.bottom_height.to_f32(), _ => prefs.right_width.to_f32() }
+    let was_open = b.tabs.any({ t => t.id == tab && t.has_tools })
+    b.open_tools(tab, true)
+    if prefs.dock == .Undocked {
+        let already = if b.tab(tab) is .Some(t) { b.tabs[t].tools_undocked } else { 0 }
+        if already == 0 {
+            let _ = b.add_devtools_front(tab, (prefs.undocked_width.to_f32(), prefs.undocked_height.to_f32()))
+        } else {
+            b.tell_tools_window(already, "{\"name\":\"tools.attach\",\"data\":{\"tab\":$tab,\"panel\":${quote(panel)},\"dock\":\"undocked\"}}")
+        }
+        return
+    }
+    if s.tools_page == 0 || !b.has_page(s.tools_page) {
+        let is_warm = b.pages.any({ p => p.role is .Spare && !p.is_open && p.url == "" })
+        s.tools_opened_at = std.sys.Clock.now()
+        s.tools_open_kind = if is_warm { "warm" } else { "cold" }
+        s.tools_page = b.open_tools_page(s.id, odin.devtools.CORE_HTML, s.tools_view(d))
+    }
+    s.tools_visible = tab == b.active_in(s.id)
+    s.sync_tools_insets(d, mut b)
+    if !was_open || panel != "" {
+        b.tell_tools_window(s.id, "{\"name\":\"tools.attach\",\"data\":{\"tab\":$tab,\"panel\":${quote(panel)},\"dock\":\"${odin.dock_side_name(s.tools_dock)}\"}}")
+    }
+    s.focus_tools(mut d, mut b)
+    s.soil_all()
+}
+
+priv fn Shell.zoom_tools(mut s: Shell, d: Desktop, mut b: odin.Browser, dir: str) needs { Desk } {
+    let next = match dir {
+        "in" => (s.tools_zoom + 0.1).clamp(0.5, 3.0)
+        "out" => (s.tools_zoom - 0.1).clamp(0.5, 3.0)
+        _ => 1.0f32
+    }
+    s.tools_zoom = (next * 100.0).round() / 100.0
+    let prefs = b.devtools_prefs()
+    prefs.zoom = s.tools_zoom
+    b.save_devtools_prefs(prefs)
+    if s.tools_page != 0 { b.resize_tools(s.id, s.tools_view(d)) }
+    s.soil_all()
+}
+
+priv fn Shell.lose_tools(mut s: Shell, mut d: Desktop, mut b: odin.Browser, why: str) needs { Desk } {
+    let (now, a_minute) = (std.sys.Clock.now(), 60_000_000_000u64)
+    s.tools_lost.retain({ at => now < at + a_minute })
+    s.tools_lost.push(now)
+    s.tools_page = 0
+    s.tools_visible = false
+    let bound = [t.id for t in b.tabs if t.has_tools && (if t.tools_undocked != 0 { t.tools_undocked } else { t.window }) == s.id]
+    if bound.is_empty() { return }
+    if s.tools_lost.len() < 4 {
+        s.tools_page = b.open_tools_page(s.id, odin.devtools.CORE_HTML, s.tools_view(d))
+        let active = b.active_in(s.id)
+        s.tools_visible = s.mode is .Browser && bound.contains(active)
+        for tab in bound {
+            b.tell_tools_window(s.id, "{\"name\":\"tools.attach\",\"data\":{\"tab\":$tab,\"panel\":\"\",\"dock\":\"${odin.dock_side_name(s.tools_dock)}\"}}")
+        }
+        s.soil_all()
+    } else {
+        for tab in bound { b.open_tools(tab, false) }
+        if s.mode is .DevTools(_) { s.done = true }
+        else {
+            s.sync_tools_insets(d, mut b)
+            s.tell(mut b, "notice", quote("DevTools crashed four times in a minute and was closed ($why)."))
+            s.soil_all()
+        }
+    }
+}
+
+priv fn map_mark_polys(v: view std.json.Value, zoom: f32, side: f32, top: f32) -> str {
+    let polys: Vec<str> = []
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(poly) && poly.is_array() {
+            let pts: Vec<str> = []
+            for j in 0..poly.len() {
+                if poly.at_view(j) is .Some(pt) && pt.len() >= 2 {
+                    pts.push("[${number(pt.at_view(0)) * zoom + side},${number(pt.at_view(1)) * zoom + top}]")
+                }
+            }
+            polys.push("[${std.text.join(pts, ",")}]")
+        }
+    }
+    "[${std.text.join(polys, ",")}]"
+}
+
+priv fn Shell.send_tools_mark(mut s: Shell, mut b: odin.Browser, tab: u32, data: str) {
+    let parsed = std.json.Value.parse(data) ?? std.json.Value.Null
+    if parsed.is_null() { return b.tell(s.id, "{\"name\":\"tools_mark\",\"data\":null}") }
+    let (zoom, side) = (s.zoom_of(b, tab), if s.beside.find_index({ p => p.tab == tab }) is .Some(i) { s.beside[i].side } else { s.side })
+    let top = s.top
+    let body = if parsed.get_view("sides") is .Some(sv) && sv.is_array() { "{\"sides\":${map_mark_polys(sv, zoom, side, top)}}" }
+        else if parsed.get_view("pieces") is .Some(pv) && pv.is_array() { "{\"pieces\":${map_mark_polys(pv, zoom, side, top)}}" }
+        else { "null" }
+    b.tell(s.id, "{\"name\":\"tools_mark\",\"data\":$body}")
 }
 
 priv fn Shell.soil(mut s: Shell, p: Part) { add_part(mut s.soiled, p, s.width, s.height) }
@@ -3404,6 +4021,7 @@ priv fn hits_corner(p: Part, width: u32, height: u32, free: u32, round: [u32; 2]
 }
 
 priv fn Shell.point(mut s: Shell, mut d: Desktop) needs { Desk } {
+    if s.mode is .DevTools(_) || s.over_tools { return d.display.set_cursor(s.w, s.tools_cursor) }
     if s.locked == 0 && !s.over_face && s.shows_own(d) { return d.display.set_pointer(s.w, s.page_look) }
     d.display.set_cursor(s.w, if s.locked != 0 { .None } else if s.over_face { s.face_cursor } else { s.page_look.name })
 }
@@ -3448,7 +4066,10 @@ priv fn Shell.turn_film(mut s: Shell, mut d: Desktop, mut b: odin.Browser) needs
 
 /// Looks again at some rows of the interface.
 priv fn Shell.note_filled(mut s: Shell, d: Desktop, b: odin.Browser, y0: u32, y1: u32) needs { Desk } {
-    let ((width, height), sheet) = (b.picture_size(s.face), s.part_of(d, s.start_at, s.edge))
+    let (width, height) = b.picture_size(s.face)
+    let (x0, x1) = span(s.start_at, s.edge, s.width, s.scale(d))
+    let (cy0, cy1) = span(s.top, s.edge, s.height, s.scale(d))
+    let sheet = Part { x0, y0: cy0, x1, y1: cy1 }
     if s.filled.len() != height.to_u64() { s.filled = Vec.filled<(u32, u32)>(height.to_u64(), (0, 0)) }
     let row = Vec.filled<u32>(width.to_u64(), 0)
     for y in y0..std.num.min(y1, height) {
@@ -3468,7 +4089,7 @@ priv fn Shell.film_spot(s: Shell, d: Desktop, b: odin.Browser) -> Option<(u32, o
 
 /// The page that shows, if the display can read its picture from where that lies, and which pixels of the window it fills.
 priv fn Shell.page_spot(s: Shell, d: Desktop, b: odin.Browser) -> Option<(u32, Part)> {
-    if s.is_empty || !s.beside.is_empty() { return .None }
+    if s.is_empty || !s.beside.is_empty() || s.tools_box(d).is_some() { return .None }
     let ((width, height), sheet) = (b.sheet_size(s.shown)?, s.sheet(d))
     let (free, round) = (s.free_edges(d), s.round(d))
     if free & 1 != 0 && free & 12 != 0 && sheet.y0 < round[0] { return .None }
@@ -3487,6 +4108,25 @@ priv fn Shell.draw(mut s: Shell, mut d: Desktop, mut b: odin.Browser) needs { De
     if is_unseen { return s.let_paint(mut b) }
     if d.display.busy(s.w) { return }
     let (free, round) = (s.free_edges(d), s.round(d))
+    if s.mode is .DevTools(_) {
+        let ground = if s.look.forced is .Some(f) { 0xFF00_0000 | f.canvas } else if s.look.dark { GROUND[1] } else { GROUND[0] }
+        let parts = std.mem.take(mut s.soiled)
+        if s.tools_page != 0 {
+            for p in parts {
+                let row = Vec.filled<u32>((p.x1 - p.x0).to_u64(), 0)
+                d.display.begin(s.w, p.x0, p.y0, p.x1 - p.x0, p.y1 - p.y0)
+                for y in p.y0..p.y1 {
+                    let n = b.row(s.tools_page, p.x0, y, mut row)
+                    for i in n..row.len() { row[i] = ground }
+                    for i in 0..n { row[i] |= 0xFF00_0000 }
+                    if free != 0 { draw_edge(mut row, p.x0, y, s.width, s.height, free, round) }
+                    d.display.put(row)
+                }
+            }
+        }
+        return s.let_paint(mut b)
+    }
+    let tsheet_opt = s.tools_sheet(d)
     let (film, through) = if is_late { (s.film, s.through) } else { (s.film_spot(d, b), s.page_spot(d, b)) }
     let film_veil = film is .Some((_, spot)) && (!d.display.shows_below() || hits_corner(spot.seen, s.width, s.height, free, round))
     let through: Option<(u32, Part)> = if film_veil { .None } else { through }
@@ -3589,10 +4229,19 @@ priv fn Shell.draw(mut s: Shell, mut d: Desktop, mut b: odin.Browser) needs { De
             }
             // Whatever a page says, only the film or the page below shows through.
             if !in_hole { close_row(mut row[known.0..known.1], p.x0 + known.0.to_u32(), y, if film is .Some((_, spot)) { spot.seen } else { Part.of(0, 0, 0, 0) }) }
+            let tools_known = (0u64, 0u64)
+            if tsheet_opt is .Some(tsheet) && p.of_both(tsheet) is .Some(tx) && y >= tx.y0 && y < tx.y1 {
+                let (tf, tt) = ((tx.x0 - p.x0).to_u64(), (tx.x1 - p.x0).to_u64())
+                tools_known = (tf, tf + b.row(s.tools_page, tx.x0 - tsheet.x0, y - tsheet.y0, mut row[tf..tt]))
+            }
             let (left, right) = if y.to_u64() < s.filled.len() { s.filled[y] } else { (0u32, 0u32) }
             // The interface is as large as the window, and nobody has to read it where it has nothing.
-            let n = if known == (0, row.len()) && std.num.max(left, p.x0) >= std.num.min(right, p.x1) { 0 } else { b.row(s.face, p.x0, y, mut face) }
-            compose(mut row, p.x0, y, known, face.view_of()[..n], s.filled, sheet, ground, film.is_some() || in_hole)
+            let n = if (known == (0, row.len()) || tools_known == (0, row.len())) && std.num.max(left, p.x0) >= std.num.min(right, p.x1) { 0 } else { b.row(s.face, p.x0, y, mut face) }
+            if tsheet_opt is .Some(tsheet) {
+                compose_with_tools(mut row, p.x0, y, known, tools_known, face.view_of()[..n], s.filled, sheet, tsheet, ground, film.is_some() || in_hole)
+            } else {
+                compose(mut row, p.x0, y, known, face.view_of()[..n], s.filled, sheet, ground, film.is_some() || in_hole)
+            }
             if s.held is .Some(h) { h.lay(mut row, p.x0, y) }
             if mixed is .Some((x, spot)) && p.of_both(spot.seen) is .Some(at) && y >= at.y0 && y < at.y1 {
                 let (from, to) = ((at.x0 - p.x0).to_u64(), (at.x1 - p.x0).to_u64())
@@ -3671,7 +4320,7 @@ priv fn Shell.let_paint(mut s: Shell, mut b: odin.Browser) {
     for number in std.mem.take(mut s.ahead) {
         let window = b.window_of(number)
         // Pages in the background go on painting once they show, and those that went to another window right away.
-        if number == s.shown || number == s.face || s.beside.any({ p => p.page == number }) || window != 0 && window != s.id { b.painted(number) } else if b.has(number) { s.ahead.push(number) }
+        if number == s.shown || number == s.face || number == s.tools_page || s.beside.any({ p => p.page == number }) || window != 0 && window != s.id { b.painted(number) } else if b.has(number) { s.ahead.push(number) }
     }
 }
 

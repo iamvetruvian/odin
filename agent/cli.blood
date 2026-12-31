@@ -19,6 +19,8 @@ struct Way {
     behind: bool = false
     /// Addresses go into a window of their own.
     new_window: bool = false
+    /// Opens DevTools once the initial window is ready (`--open-devtools`).
+    open_devtools: bool = false
     /// With all tabs of last time: `Display.returns`. `calm`: none loads before somebody clicks it.
     again: bool = false
     calm: bool = false
@@ -133,6 +135,7 @@ fn command_line(args: [str]) -> u8 needs { ui.Desk, std.sys.Unix, std.sys.Stdio,
                 "--window" => { way.window = true; continue }
                 "--behind" => { way.behind = true; continue }
                 "--new-window" => { way.new_window = true; continue }
+                "--open-devtools" => { way.open_devtools = true; continue }
                 "--again" => { way.again = true; continue }
                 "--calm" => { way.calm = true; continue }
                 "--dark" => { way.view.dark = true; continue }
@@ -264,7 +267,7 @@ priv fn show_window(mut way: Way, words: [str]) -> u8 needs { ui.Desk, std.sys.U
         let _ = keep_fast(this_process, true)
     }
     // Without a name nobody expects that others can use this window.
-    let options = Options { window: true, listener: if is_alone { -1 } else { claim(path) ?? -1 }, door: path, only_opens: way.session == "", again: way.again || last.is_some(), calm: way.calm, is_guest: way.is_guest, held, ..way.options() }
+    let options = Options { window: true, listener: if is_alone { -1 } else { claim(path) ?? -1 }, door: path, only_opens: way.session == "", again: way.again || last.is_some(), calm: way.calm, is_guest: way.is_guest, open_devtools: way.open_devtools, held, ..way.options() }
     if starts_private { options.starts_private = .Some(addresses.clone()) }
     if way.private { options.private_of = std.mem.replace(mut options.profile, "") }
     let wishes = window.Wishes.open()

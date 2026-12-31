@@ -50,13 +50,29 @@ priv struct Client {
 /// Serves one client until it closes our standard input. The answer is the exit status.
 fn serve_mcp(mut way: Way) -> u8 needs { ui.Desk, std.sys.Unix, std.sys.Stdio, std.tasks.Tasks } {
     let options = Options { may_show: true, ..way.options() }
-    let (c, input) = (Client { way: way.clone() }, if std.os.target() is .Windows { pipes_as_socket(0, 0) ?? return 1 } else { 0 })
+    let input = if std.os.target() is .Windows { pipes_as_socket(0, 0) ?? return 1 } else { 0 }
     let r = try with_browser(move options, { mut b =>
+        let c = Client { way: way.clone() }
         b.look_at(input)
         while !b.host.is_over {
             for n in b.wait([], .None) {
                 if c.hear(mut b, n) { continue }
-                if n is .Opens(id) { ui.show(mut b, id, { mut b, move n => if c.hear(mut b, n) { .None } else { .Some(n) } }) catch { window.NoDisplay { why } => b.stay_in(why) } }
+                if n is .Opens(id) {
+                    match try ui.open_show(id) {
+                        .Ok(r) => {
+                            let go = true
+                            while go {
+                                let rest: Vec<News> = []
+                                for ev in move r.wait(mut b) {
+                                    if !c.hear(mut b, ev) { rest.push(move ev) }
+                                }
+                                go = r.step(mut b, move rest)
+                            }
+                            r.finish(mut b)
+                        }
+                        .Err(window.NoDisplay { why }) => b.stay_in(why)
+                    }
+                }
             }
         }
         b.ends_all = true

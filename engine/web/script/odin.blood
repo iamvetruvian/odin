@@ -12,10 +12,11 @@ const { Map, Error, TypeError, resolved, rejected, then } = $.use('base')
 const { report } = $.use('events')
 const { parse, stringify } = JSON
 
-const waiting = new Map, listeners = new Map
+const waiting = new Map, waitingBinary = new Map, listeners = new Map
 let last = 0
 
 const say = (id, message) => $.askBrowser(id, stringify(message))
+const sayBinary = (id, message) => $.askBrowserBinary(id, stringify(message))
 const reason = error => `${error?.message ?? error}`
 
 const odin = {
@@ -24,6 +25,13 @@ const odin = {
     const p = $.promise()
     waiting.set(++last, p)
     say(last, { name: `${name}`, params })
+    return p
+  },
+  // Runs a binary command of the browser, resolving to a Uint8Array (`about:devtools` only).
+  runBinary(name, params = {}) {
+    const p = $.promise()
+    waitingBinary.set(++last, p)
+    sayBinary(last, { name: `${name}`, params })
     return p
   },
   // Hears of news. A name has one listener, whose answer counts.
@@ -56,6 +64,12 @@ $.setHook($.hook('told'), (id, text) => {
     given = rejected(error)
   }
   if (reply !== undefined) then(given, result => say(0, { reply, result }), error => say(0, { reply, error: reason(error) }))
+})
+
+$.setHook($.hook('toldBytes'), (id, bytes, error) => {
+  const p = waitingBinary.get(id)
+  waitingBinary.delete(id)
+  if (p) error ? $.reject(p, new Error(error)) : $.resolve(p, bytes)
 })
 
 $.part({ odin })

@@ -23,6 +23,9 @@ struct Front {
     is_visit: bool = false
     /// It is the small one that stays above all others: picture-in-picture. It stands before the ordinary ones, too, and doesn't count as one of them.
     little: Option<page.Little> = .None
+    /// When non-zero, this OS window is an undocked DevTools window bound 1-to-1 to this `tab_id`.
+    /// Inserted before ordinary windows and excluded from `windows()`, `use_front()`, and `front_to_back()`.
+    devtools_of: u32 = 0
     /// That came by itself when somebody left the tab that it is from: `Browser.let_float`. It goes once they are back.
     came_alone: bool = false
     /// It is minimized, so nobody sees its pages.
@@ -152,6 +155,17 @@ fn Browser.add_little(mut b: Browser, came_alone: bool, kind: page.Little, size:
     id
 }
 
+/// Opens an undocked DevTools OS window bound 1-to-1 to `tab`.
+pub fn Browser.add_devtools_front(mut b: Browser, tab: u32, size: (f32, f32)) -> u32 {
+    let (id, at) = (b.take_number(), b.fronts.find_index({ f => !f.is_behind }) ?? b.fronts.len())
+    let _ = try b.fronts.insert(at, Front { id, view: page.View { width: size.0, height: size.1, ..b.view() }, size: .Some(size), devtools_of: tab, space: b.space_of(b.front()) })
+    b.news.push(.Opens(id))
+    id
+}
+
+/// The `tab_id` that this undocked DevTools OS window inspects, or 0 for ordinary/PiP windows.
+pub fn Browser.devtools_of(b: Browser, id: u32) -> u32 { b.fronts[b.front_at(id)].devtools_of }
+
 /// What is in this window, if it is the small one.
 pub fn Browser.little(b: Browser, id: u32) -> Option<page.Little> { b.fronts[b.front_at(id)].little }
 
@@ -175,10 +189,20 @@ pub fn Browser.move_out(mut b: Browser, tab: u32) needs { Machine } {
 
 /// A window is gone, and so are its interface and whatever tabs it still has. After the last one those can come back like those of the last time.
 pub fn Browser.close_front(mut b: Browser, id: u32) needs { Machine } {
+    let bound = b.devtools_of(id)
+    if bound != 0 {
+        if b.tab(bound) is .Some(t) && b.tabs[t].tools_undocked == id { b.open_tools(bound, false) }
+        for number in [p.number for p in b.pages if p.role == .Interface(id) || p.role == .Tools(id)] { b.drop_page(number) }
+        b.fronts.retain({ f => f.id != id })
+        return
+    }
     let is_last = !b.lives_on() && !b.is_behind(id) && b.little(id).is_none() && b.windows() <= 1
     let past = if is_last { b.tabs_to_keep() } else { [] }
-    for tab in [t.id for t in b.tabs if t.window == id] { b.closed(tab) }
-    for number in [p.number for p in b.pages if p.role == .Interface(id)] { b.drop_page(number) }
+    for tab in [t.id for t in b.tabs if t.window == id] {
+        b.open_tools(tab, false)
+        b.closed(tab)
+    }
+    for number in [p.number for p in b.pages if p.role == .Interface(id) || p.role == .Tools(id)] { b.drop_page(number) }
     if !is_last {
         b.fronts.retain({ f => f.id != id })
         if b.lives_on() { b.options.window = b.windows() > 0 }
@@ -190,7 +214,7 @@ pub fn Browser.close_front(mut b: Browser, id: u32) needs { Machine } {
 
 /// The window has the keyboard now. The one that had it last counts as the one in front of the user, whatever they do elsewhere.
 pub fn Browser.use_front(mut b: Browser, id: u32) {
-    let k = b.fronts.find_index({ f => f.id == id && !f.is_behind && f.little.is_none() }) ?? return
+    let k = b.fronts.find_index({ f => f.id == id && !f.is_behind && f.little.is_none() && f.devtools_of == 0 }) ?? return
     if b.fronts.try_remove(k) is .Some(f) { b.fronts.push(f) }
 }
 
@@ -198,7 +222,7 @@ pub fn Browser.use_front(mut b: Browser, id: u32) {
 pub fn Browser.front_to_back(b: Browser) -> Vec<u32> { [b.fronts[b.fronts.len() - 1 - i].id for i in 0..b.windows()] }
 
 /// How many windows there are.
-pub fn Browser.windows(b: Browser) -> u64 { b.fronts.count({ f => !f.is_behind && !f.is_closed && f.little.is_none() }) }
+pub fn Browser.windows(b: Browser) -> u64 { b.fronts.count({ f => !f.is_behind && !f.is_closed && f.little.is_none() && f.devtools_of == 0 }) }
 
 /// Whether nobody sees what is in this window, because there is none.
 fn Browser.is_behind(b: Browser, id: u32) -> bool { b.fronts[b.front_at(id)].is_behind }
@@ -225,7 +249,12 @@ fn Browser.front_at(b: Browser, id: u32) -> u64 { b.fronts.find_index({ f => f.i
 
 /// The window that a page is in, or 0.
 pub fn Browser.window_of(b: Browser, number: u32) -> u32 {
-    if b.page(number) is .Some(i) && b.pages[i].role is .Interface(id) { return id }
+    if b.page(number) is .Some(i) {
+        match b.pages[i].role {
+            .Interface(id) | .Tools(id) => { return id }
+            _ => {}
+        }
+    }
     if b.top_of(number) is .Some((_, tab)) && b.tab(tab) is .Some(t) { b.tabs[t].window } else { 0 }
 }
 
@@ -254,7 +283,7 @@ fn Browser.carry_over(mut b: Browser, tab: u32, to: u32, at: u64) -> bool needs 
         if next != tab { b.bring_up(next) }
     }
     b.open_tools(tab, false)
-    b.leave_room(tab, 0.0, 0.0)
+    b.leave_room(tab, 0.0, 0.0, 0.0)
     b.tabs[t].window = to
     b.tabs[t].beside = 0
     b.tabs[t].row = 0

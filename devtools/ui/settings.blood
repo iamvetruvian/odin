@@ -1,0 +1,131 @@
+/// Lazy 6-tab Settings modal loaded via `tools.core.part("settings")`.
+namespace odin.devtools
+
+const PART_SETTINGS: str = r##"
+const { make, savePrefs, manifest, closeModal, svgIcon } = ctx
+const TABS = [
+  ['prefs', 'Preferences'],
+  ['shortcuts', 'Shortcuts'],
+  ['ignore', 'Ignore List'],
+  ['devices', 'Devices'],
+  ['throttling', 'Throttling'],
+  ['overrides', 'Overrides'],
+]
+let current = 'prefs'
+let rootEl = null
+
+function row(label, control) {
+  return make('label', { style: 'display:flex;align-items:center;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px solid var(--line)' },
+    make('span', { textContent: label }), control)
+}
+function check(val, on) {
+  const e = make('input', { type: 'checkbox', checked: !!val })
+  e.onchange = () => on(e.checked)
+  return e
+}
+function sel(val, opts, on) {
+  const e = make('select', { style: 'padding:3px 6px;background:var(--field);border:1px solid var(--line);border-radius:4px' })
+  for (const [v, t] of opts) {
+    const o = make('option', { value: v, textContent: t })
+    if (String(v) === String(val)) o.selected = true
+    e.append(o)
+  }
+  e.onchange = () => on(e.value)
+  return e
+}
+
+function drawBody(body) {
+  const p = ctx.prefs
+  body.replaceChildren()
+  if (manifest.isPrivate) {
+    body.append(make('div', { style: 'padding:8px 10px;margin-bottom:10px;border-radius:5px;background:var(--pick);font-size:11px',
+      textContent: 'Private window: UI preferences are read-only inherited from your profile. Changes stay in memory for this session only and are never written to disk.' }))
+  }
+  if (current === 'prefs') {
+    body.append(
+      row('Theme', sel(p.theme, [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']], v => savePrefs({ theme: v }))),
+      row('Tab size', sel(p.tabSize, [[2, '2 spaces'], [4, '4 spaces'], [8, '8 spaces']], v => savePrefs({ tabSize: +v }))),
+      row('Word wrap', check(p.wordWrap, v => savePrefs({ wordWrap: v }))),
+      row('Preserve Console log on navigation', check(p.preserveConsole, v => savePrefs({ preserveConsole: v }))),
+      row('Preserve Network log on navigation', check(p.preserveNetwork, v => savePrefs({ preserveNetwork: v }))),
+      row('Allow pasting in Console', check(p.allowPasting, v => savePrefs({ allowPasting: v }))),
+      row('DevTools zoom', make('div', { style: 'display:flex;gap:6px;align-items:center' },
+        make('button', { type: 'button', textContent: '−', style: 'padding:2px 8px;border:1px solid var(--line);border-radius:4px', onclick: () => ctx.rpc('ui.tools.zoom', { dir: 'out' }) }),
+        make('span', { textContent: `${Math.round((p.zoom || 1) * 100)}%` }),
+        make('button', { type: 'button', textContent: '+', style: 'padding:2px 8px;border:1px solid var(--line);border-radius:4px', onclick: () => ctx.rpc('ui.tools.zoom', { dir: 'in' }) }),
+        make('button', { type: 'button', textContent: 'Reset', style: 'padding:2px 8px;border:1px solid var(--line);border-radius:4px', onclick: () => ctx.rpc('ui.tools.zoom', { dir: 'reset' }) }),
+      )),
+    )
+  } else if (current === 'shortcuts') {
+    body.append(
+      make('div', { className: 'soft', style: 'margin-bottom:8px;font-size:11px',
+        textContent: 'Preset and custom bindings apply to in-DevTools actions. Global open/close keys (F12, Ctrl+Shift+I/J/C) remain owned by the browser.' }),
+      row('Shortcut preset', sel(p.shortcutPreset, [['default', 'Default'], ['vscode', 'VS Code']], v => savePrefs({ shortcutPreset: v }))),
+    )
+    const actions = [
+      ['commandMenu', 'Command Menu', 'Ctrl+Shift+P'],
+      ['toggleDrawer', 'Toggle Split Drawer', 'Escape'],
+      ['nextPanel', 'Next Panel', 'Ctrl+]'],
+      ['prevPanel', 'Previous Panel', 'Ctrl+['],
+      ['openSettings', 'Open Settings', 'F1'],
+    ]
+    const cuts = { ...(p.customShortcuts || {}) }
+    for (const [key, label, def] of actions) {
+      const inp = make('input', { value: cuts[key] ?? def, style: 'width:150px;padding:3px 6px;border:1px solid var(--line);border-radius:4px;background:var(--field)' })
+      inp.onchange = () => { cuts[key] = inp.value.trim(); savePrefs({ customShortcuts: cuts }) }
+      body.append(row(label, inp))
+    }
+  } else if (current === 'ignore') {
+    body.append(
+      row('Ignore known third-party scripts', check(p.ignoreThirdParty, v => savePrefs({ ignoreThirdParty: v }))),
+      row('Ignore anonymous scripts', check(p.ignoreAnonymous, v => savePrefs({ ignoreAnonymous: v }))),
+    )
+    const list = make('div', { style: 'margin-top:8px;display:flex;flex-direction:column;gap:4px' })
+    const pats = [...(p.ignorePatterns || [])]
+    const redraw = () => {
+      list.replaceChildren()
+      pats.forEach((pat, i) => list.append(make('div', { style: 'display:flex;justify-content:space-between;padding:4px 8px;background:var(--field);border-radius:4px' },
+        make('span', { textContent: pat, style: 'font-family:var(--code)' }),
+        make('button', { type: 'button', textContent: 'Remove', style: 'color:var(--red)', onclick: () => { pats.splice(i, 1); savePrefs({ ignorePatterns: pats }); redraw() } }))))
+    }
+    redraw()
+    const inp = make('input', { placeholder: 'Regex pattern, e.g. /node_modules/', style: 'flex:1;padding:4px 8px;border:1px solid var(--line);border-radius:4px;background:var(--field)' })
+    const add = make('button', { type: 'button', textContent: 'Add', style: 'padding:4px 10px;border:1px solid var(--line);border-radius:4px', onclick: () => {
+      const v = inp.value.trim(); if (!v) return; pats.push(v); inp.value = ''; savePrefs({ ignorePatterns: pats }); redraw()
+    } })
+    body.append(make('div', { style: 'display:flex;gap:6px;margin-top:8px' }, inp, add), list)
+  } else if (current === 'devices') {
+    body.append(make('div', { className: 'soft', textContent: 'Device emulation presets will appear here when Device Mode (SPEC-08) is enabled.' }))
+  } else if (current === 'throttling') {
+    body.append(make('div', { className: 'soft', textContent: 'Custom network and CPU throttling profiles will appear here when Network Pro (SPEC-05) and Emulation (SPEC-08) are enabled.' }))
+  } else if (current === 'overrides') {
+    body.append(make('div', { className: 'soft', textContent: manifest.isPrivate
+      ? 'Local Overrides are disabled in Private windows.'
+      : 'Local Overrides folder configuration will appear here when Sources (SPEC-06) is enabled.' }))
+  }
+}
+
+function mount(container) {
+  rootEl = container
+  const body = make('div', { style: 'flex:1;overflow:auto;padding:12px 16px' })
+  const nav = make('div', { role: 'tablist', style: 'display:flex;flex-direction:column;width:140px;padding:8px 4px;background:var(--bar);border-right:1px solid var(--line);gap:2px;flex:none' })
+  const closeBtn = make('button', { type: 'button', className: 'icon-btn', ariaLabel: 'Close settings', onclick: closeModal }, svgIcon('M4 4l8 8M12 4l-8 8'))
+  const drawNav = () => {
+    nav.replaceChildren()
+    for (const [id, title] of TABS) {
+      nav.append(make('button', { type: 'button', role: 'tab', 'aria-selected': id === current, textContent: title,
+        style: `text-align:left;padding:6px 10px;border-radius:4px;${id === current ? 'background:var(--pick);color:var(--ink)' : 'color:var(--soft)'}`,
+        onclick: () => { current = id; drawNav(); drawBody(body) } }))
+    }
+  }
+  drawNav()
+  drawBody(body)
+  container.replaceChildren(
+    make('div', { style: 'display:flex;align-items:center;justify-content:space-between;padding:8px 12px;border-bottom:1px solid var(--line);background:var(--bar);font-weight:600' },
+      make('span', { textContent: 'Settings' }), closeBtn),
+    make('div', { style: 'display:flex;flex:1;min-height:280px;max-height:70vh' }, nav, body),
+  )
+  closeBtn.focus()
+}
+return { mount }
+"##

@@ -1,0 +1,206 @@
+/// Migrated lazy Console module shared cleanly between the main Console tab and Split Drawer.
+/// Routes `eval` / `inside` to Top, iframes, DedicatedWorker, SharedWorker, or ServiceWorker targets.
+namespace odin.devtools
+
+const PART_CONSOLE: str = r##"
+const { make, rpc, session, setCounters } = ctx
+const MOST_ITEMS = 3000, MOST_ROWS = 500, LONG = 3000
+
+const css = document.createElement('style')
+css.textContent = `
+.con-list { flex: 1; min-height: 0; overflow: auto; font-family: var(--code); user-select: text; }
+.con-list > * { display: flex; gap: 8px; padding: 3px 10px; border-bottom: 1px solid var(--line); }
+.con-list .words { flex: 1; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.con-list .from { flex: none; max-width: 38%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--soft); }
+.con-list .many { flex: none; align-self: flex-start; min-width: 17px; padding: 0 5px; border-radius: 9px; background: var(--press); text-align: center; font: 600 11px/17px var(--face); }
+.con-list .error, .con-list .threw { background: rgba(181,31,57,.08); }
+.con-list .error .words, .con-list .threw > .words { color: var(--tag); }
+.con-list .warning { background: rgba(154,96,0,.09); }
+.con-list .warning .words { color: var(--warn); }
+.con-list .debug .words, .con-list .calls, .con-list .page { color: var(--soft); }
+.con-list .sign { width: 9px; color: var(--soft); flex: none; }
+.con-prompt { flex: none; display: flex; gap: 8px; max-height: 40%; padding: 5px 10px; border-top: 1px solid var(--line); font-family: var(--code); }
+.con-prompt .sign { width: 9px; color: var(--tag); font-weight: 700; flex: none; }
+.con-prompt textarea { flex: 1; height: 18px; padding: 0; resize: none; background: transparent; outline: 0; user-select: text; }
+`
+document.head.append(css)
+
+const parseJson = txt => { try { return typeof txt === 'string' ? JSON.parse(txt) : txt } catch { return {} } }
+const stateOf = id => {
+  const s = session(id)
+  if (!s.data.console) s.data.console = { next: 0, items: [], reading: false, readAgain: false, level: '', filter: '', keep: !!ctx.prefs.preserveConsole, history: [], histAt: 0, draft: '' }
+  return s.data.console
+}
+const placeIn = x => `${/([^/?#]*)\/?(?:[?#].*)?$/.exec(x.url || '')?.[1] || x.url || ''}${x.line ? `:${x.line}` : ''}`
+
+let listEl = null, fieldEl = null, filterEl = null, hostEl = null, levelBtns = [], keepBtn = null
+
+function fits(st, x) {
+  const w = (st.filter || '').toLowerCase()
+  return (!x.level || !st.level || st.level === (x.level === 'info' ? 'log' : x.level)) && (!w || `${x.text ?? x.typed ?? x.gave?.text ?? x.page ?? ''} ${x.url ?? ''}`.toLowerCase().includes(w))
+}
+function opener(box, label, fill) {
+  const b = make('button', { type: 'button', className: 'opens', 'aria-expanded': !box.hidden }, label)
+  b.onclick = async () => {
+    if (getSelection().toString()) return
+    if (fill) { await fill(); fill = null }
+    box.hidden = !box.hidden; b.setAttribute('aria-expanded', !box.hidden)
+  }
+  return b
+}
+function told(text) {
+  const at = text.search(/\n\s+at /), head = at < 0 ? text : text.slice(0, at), out = []
+  if (at < 0) out.push(head.slice(0, LONG))
+  else {
+    const calls = make('div', { className: 'calls inside', textContent: text.slice(at + 1).replace(/^ +/gm, ''), hidden: true })
+    out.push(opener(calls, head.slice(0, LONG)), calls)
+  }
+  if (head.length > LONG) {
+    const more = make('button', { type: 'button', className: 'soft', textContent: `${head.length - LONG} more chars` })
+    more.onclick = () => more.replaceWith(head.slice(LONG))
+    out.splice(1, 0, more)
+  }
+  return out
+}
+function thing(v, at) {
+  const label = make('span', { className: `v-${v.kind}`, textContent: v.kind === 'text' ? `"${v.text}"` : v.text })
+  if (v.object === undefined) return label
+  const box = make('div', { className: 'inside', hidden: true })
+  const more = () => fillObj(box, v.object, at, 0)
+  if (!v.node) return make('span', {}, opener(box, label, more), box)
+  const btn = make('button', { type: 'button', className: 'v-node', onclick: () => ctx.pickNode('', v.node, true) }, label)
+  return make('span', {}, opener(box, '', more), btn, box)
+}
+async function fillObj(box, object, at, from) {
+  const r = parseJson(await rpc('tools.console.inside', { tab: at.tab, target: at.target, object, from }).catch(() => '{}'))
+  if (!r.rows) return box.append(make('div', { className: 'v-getter', textContent: 'Value no longer retained' }))
+  for (const [k, v, dim] of r.rows) {
+    const row = make('div', { className: dim ? 'dim' : '' }, make('span', { className: 'name', textContent: k }), ': ')
+    row.append(v ? thing(v, at) : make('span', { className: 'v-getter', textContent: '(getter)' }))
+    box.append(row)
+  }
+  if (r.more) {
+    const more = make('button', { type: 'button', className: 'soft', textContent: 'More' })
+    more.onclick = () => { more.remove(); fillObj(box, object, at, r.more) }
+    box.append(more)
+  }
+}
+function rowOf(x) {
+  const e = make('div', {})
+  if (x.page !== undefined) { e.className = 'page'; e.textContent = x.page }
+  else if (x.lost) { e.className = 'page'; e.textContent = x.lost }
+  else if (x.typed !== undefined) e.append(make('span', { className: 'sign', textContent: '›' }), make('span', { className: 'words', textContent: x.typed }))
+  else if (x.gave) {
+    e.className = x.threw ? 'threw' : ''
+    e.append(make('span', { className: 'sign', textContent: '‹' }), make('div', { className: 'words' }, ...(x.gave.kind === 'error' ? told(`${x.threw ? 'Uncaught ' : ''}${x.gave.text}`) : [x.threw ? 'Uncaught ' : '', thing(x.gave, x)])))
+  } else {
+    e.className = x.level || 'log'
+    e.append(make('span', { className: 'many', textContent: x.count, hidden: x.count < 2 }), make('div', { className: 'words' }, ...told(x.text || '')))
+    if (x.url) e.append(make('span', { className: 'from', textContent: placeIn(x), title: `${x.url}:${x.line}:${x.column}` }))
+    x.row = e
+  }
+  return e
+}
+function addItem(tabId, x) {
+  const st = stateOf(tabId), last = st.items.at(-1)
+  if (x.level && last?.level && ['level', 'text', 'url', 'line', 'column'].every(k => x[k] === last[k])) {
+    last.count++
+    if (last.row) { last.row.firstChild.textContent = last.count; last.row.firstChild.hidden = false }
+    return
+  }
+  st.items.push(x)
+  if (st.items.length > MOST_ITEMS) st.items.splice(0, MOST_ITEMS / 10)
+  if (tabId !== ctx.activeTab || !listEl || !fits(st, x)) return
+  const low = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 24
+  listEl.append(rowOf(x))
+  while (listEl.children.length > MOST_ROWS) listEl.firstChild.remove()
+  if (low) listEl.scrollTop = listEl.scrollHeight
+}
+function drawList() {
+  if (!listEl) return
+  const st = stateOf(ctx.activeTab)
+  for (const x of st.items) x.row = null
+  listEl.replaceChildren(...st.items.filter(x => fits(st, x)).slice(-MOST_ROWS).map(rowOf))
+  listEl.scrollTop = listEl.scrollHeight
+}
+async function readSaid(tabId) {
+  const st = stateOf(tabId)
+  if (st.reading) { st.readAgain = true; return }
+  st.reading = true
+  const from = performance.now(), known = st.next
+  const r = await rpc('tools.console.list', { tab: tabId, from: known }).catch(() => null)
+  st.reading = !!r
+  if (!r) return
+  st.next = r.first + (r.all || []).length
+  if (known && r.first > known) addItem(tabId, { lost: `${r.first - known} messages came too fast to show` })
+  ;(r.all || []).forEach((m, i) => { if (st.keep || r.first + i >= r.since) addItem(tabId, { ...m, count: 1 }) })
+  setCounters(tabId, { errors: r.errors ?? 0, warnings: r.warnings ?? 0, issues: r.issues ?? 0 })
+  setTimeout(() => { st.reading = false; if (st.readAgain) { st.readAgain = false; readSaid(tabId) } }, Math.max(60, (performance.now() - from) * 4))
+}
+async function runTyped() {
+  if (!fieldEl) return
+  const tabId = ctx.activeTab, st = stateOf(tabId), script = fieldEl.value, target = ctx.activeTarget
+  if (!script.trim()) return
+  if (st.history.at(-1) !== script) st.history.push(script)
+  if (st.history.length > 200) st.history.shift()
+  st.histAt = st.history.length
+  fieldEl.value = ''; fieldEl.style.height = '18px'
+  addItem(tabId, { typed: script })
+  const r = parseJson(await rpc('tools.console.eval', { tab: tabId, target, script }).catch(e => ({ lost: e.message })))
+  addItem(tabId, r.value ? { tab: tabId, target, gave: r.value, threw: r.threw } : { lost: r.lost || 'No answer' })
+}
+
+function mount(container) {
+  if (hostEl && hostEl !== container) hostEl.replaceChildren()
+  hostEl = container
+  const st = stateOf(ctx.activeTab)
+  listEl = make('div', { className: 'con-list', role: 'log', ariaLabel: 'Console messages' })
+  filterEl = make('input', { value: st.filter, placeholder: 'Filter console', ariaLabel: 'Filter console', spellcheck: false, autocomplete: 'off' })
+  filterEl.oninput = () => { st.filter = filterEl.value; drawList() }
+  levelBtns = [['', 'All'], ['error', 'Errors'], ['warning', 'Warnings'], ['log', 'Log']].map(([lv, label]) =>
+    make('button', { type: 'button', textContent: label, 'aria-pressed': st.level === lv, onclick: () => { setLevel(lv) } }))
+  keepBtn = make('button', { type: 'button', textContent: 'Keep', 'aria-pressed': st.keep, onclick: () => { st.keep = !st.keep; keepBtn.setAttribute('aria-pressed', st.keep) } })
+  const clearBtn = make('button', { type: 'button', textContent: 'Clear', onclick: () => { st.items = []; rpc('tools.console.clear', { tab: ctx.activeTab }); setCounters(ctx.activeTab, { errors: 0, warnings: 0 }); drawList(); fieldEl.focus() } })
+  fieldEl = make('textarea', { rows: 1, ariaLabel: 'JavaScript REPL', spellcheck: false, autocomplete: 'off' })
+  fieldEl.oninput = () => { fieldEl.style.height = 'auto'; fieldEl.style.height = `${fieldEl.scrollHeight}px` }
+  fieldEl.onkeydown = e => {
+    if (e.isComposing) return
+    if (e.key === 'Enter' && !e.shiftKey) { runTyped(); e.preventDefault() }
+    else if (e.key === 'ArrowUp' && fieldEl.selectionStart === 0 && st.histAt > 0) {
+      if (st.histAt === st.history.length) st.draft = fieldEl.value
+      fieldEl.value = st.history[--st.histAt]; e.preventDefault()
+    } else if (e.key === 'ArrowDown' && fieldEl.selectionEnd === fieldEl.value.length && st.histAt < st.history.length) {
+      fieldEl.value = ++st.histAt === st.history.length ? st.draft : st.history[st.histAt]; e.preventDefault()
+    }
+  }
+  listEl.onclick = e => { if (e.target === listEl) fieldEl.focus() }
+  container.replaceChildren(
+    make('div', { className: 'tools-line' }, filterEl, ...levelBtns, make('span', { className: 'gap' }), keepBtn, clearBtn),
+    listEl,
+    make('label', { className: 'con-prompt' }, make('span', { className: 'sign', textContent: '›', 'aria-hidden': 'true' }), fieldEl),
+  )
+  drawList()
+  readSaid(ctx.activeTab)
+}
+
+function setLevel(lv) {
+  const st = stateOf(ctx.activeTab); st.level = lv
+  const ids = ['', 'error', 'warning', 'log']
+  levelBtns.forEach((b, i) => b.setAttribute('aria-pressed', ids[i] === lv))
+  drawList()
+}
+
+return {
+  mount,
+  setLevel,
+  focus: () => fieldEl?.focus(),
+  onDirty: tab => readSaid(tab),
+  onPage: (tab, url) => {
+    const st = stateOf(tab)
+    if (!st.keep) st.items = []
+    else st.items.push({ page: url })
+    if (tab === ctx.activeTab) { drawList(); readSaid(tab) }
+  },
+  onTab: tab => { if (hostEl) mount(hostEl, { tab }) },
+}
+"##

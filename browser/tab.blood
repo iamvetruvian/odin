@@ -55,11 +55,17 @@ pub struct Tab {
     /// How many it had to forget, and the number of the first message of the document that shows.
     log_gone: u64 = 0
     log_since: u64 = 0
-    /// The developer tools are open here, `awaits` says what they want to hear of, and they take so much of the view at the right and below: `tools.blood`.
+    /// The developer tools are open here, `tools_awaits` holds edge-triggered `DIRTY_*` bits,
+    /// `tools_undocked` is the OS window ID when detached (0 when docked), and insets reserve room.
     has_tools: bool = false
-    awaits: u8 = 0
-    right: f32 = 0.0
-    below: f32 = 0.0
+    tools_undocked: u32 = 0
+    tools_awaits: u32 = 0
+    tools_left: f32 = 0.0
+    tools_right: f32 = 0.0
+    tools_below: f32 = 0.0
+    tools_errors: u32 = 0
+    tools_warnings: u32 = 0
+    tools_issues: u32 = 0
     /// The page or the frame in which the user picked something there last, or 0.
     picked_in: u32 = 0
     /// Where places in scripts that messages name come from: `page.Out.Traced`.

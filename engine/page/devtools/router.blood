@@ -1,0 +1,181 @@
+/// The page's side of the developer tools: typed `ToolsAsk` -> `ToolsReply` dispatch and
+/// edge-triggered `DIRTY_*` notifications. Nothing is kept here before DevTools opens, and no
+/// web script can tell whether it is open.
+namespace page
+
+pub struct Tools {
+    /// What scripts gave that somebody typed, to look into: by number, of which the first `gone` count no more.
+    kept: Vec<js.Value> = []
+    gone: u64 = 0
+    /// Scripts with `await` that aren't through yet, by the number of the question.
+    hopes: Vec<(u32, js.Object)> = []
+    /// The node that the user picked, and its `Node.turn`.
+    picked: dom.NodeId = dom.NONE
+    turn: u32 = 0
+    /// The nodes that are open in the tree, by `tree_key`, and its rows, as of this version of the document.
+    open: Set<u64> = Set.new()
+    rows: Vec<TreeRow> = []
+    version: u64 = std.u64.MAX
+    /// How often it was opened up or closed.
+    turned: u32 = 0
+    /// Somebody wants to hear once (`DIRTY_TREE`) when the document changes.
+    waits: bool = false
+}
+
+const MOST_KEPT_VALUES: u64 = 10_000
+
+fn Tools.trace(t: Tools, mut m: js.Marker) {
+    for v in t.kept { m.value(v) }
+    for x in t.hopes { m.value(x.1.value()) }
+}
+
+/// Keeps a value until nobody looks any more, or there are too many, and gives its number.
+pub fn Tools.keep(mut t: Tools, v: js.Value) -> u64 {
+    if t.kept.len() >= MOST_KEPT_VALUES {
+        t.kept = t.kept[MOST_KEPT_VALUES / 2..].to_vec()
+        t.gone += MOST_KEPT_VALUES / 2
+    }
+    t.kept.push(v)
+    t.gone + t.kept.len() - 1
+}
+
+/// What the user picked in the tree of the developer tools, or on the page, if it is still there.
+pub fn Page.picked(p: Page) -> dom.NodeId {
+    let n = p.tools.picked
+    if n.is_some() && p.dom.nodes[n.i].turn == p.tools.turn { n } else { dom.NONE }
+}
+
+/// The same for a text or a shadow tree: the element around it.
+pub fn Page.picked_element(p: Page) -> dom.NodeId {
+    let n = p.picked()
+    while n.is_some() && !p.dom.is_element(n) { n = p.outer_node(n) }
+    if n.is_some() && p.dom.is_connected(n) { n } else { dom.NONE }
+}
+
+fn Page.tools_ask(mut p: Page, id: u32, ask: ToolsAsk) {
+    match ask {
+        .Leave => { p.tools = Tools { picked: p.tools.picked, turn: p.tools.turn } }
+        .Ping => p.out.push(.Tools { id, reply: .Ok })
+        .Rows { from, many } => {
+            let text = p.rows_told(from, std.num.min(many, MOST_ROWS_AT_ONCE))
+            p.out.push(.Tools { id, reply: .Json(text) })
+        }
+        .Open { node, on, deep } => {
+            p.open_node(p.node_called(node), on, deep)
+            p.out.push(.Tools { id, reply: .Ok })
+        }
+        .OpenFrame(frame) => {
+            let n = p.node_of_child(frame) ?? dom.NONE
+            if n.is_some() { p.open_way(n) }
+            p.open_node(n, true, false)
+            p.out.push(.Tools { id, reply: .Ok })
+        }
+        .Pick { node, outer } => {
+            let n = p.node_called(node)
+            if outer && n.is_some() && p.outer_node(n) != dom.DOCUMENT { n = p.outer_node(n) }
+            let text = p.pick(n)
+            p.out.push(.Tools { id, reply: .Json(text) })
+        }
+        .Find { text, back } => {
+            let said = p.find_node(text, back)
+            p.out.push(.Tools { id, reply: .Json(said) })
+        }
+        .At { x, y } => {
+            let text = web.thing_at(mut p, x, y)
+            p.out.push(.Tools { id, reply: .Json(text) })
+        }
+        .Where(node) => {
+            let n = p.node_called(node)
+            let text = if n.is_none() { "{}" } else { web.place_told(mut p, n) }
+            p.out.push(.Tools { id, reply: .Json(text) })
+        }
+        .WhereFrame(frame) => {
+            let text = web.frame_told(mut p, frame)
+            p.out.push(.Tools { id, reply: .Json(text) })
+        }
+        .Styles(node) => {
+            let n = p.node_called(node)
+            if n.is_some() && !p.dom.is_element(n) { n = p.dom.parent_element(n) }
+            let text = if n.is_none() { "{}" } else { p.styles_data(n) }
+            p.out.push(.Tools { id, reply: .Json(text) })
+        }
+        .Source(node) => {
+            let n = p.node_called(node)
+            p.out.push(.Tools { id, reply: .Json(if n.is_none() { "{}" } else { "{\"text\":${in_quotes(web.source_of(p, n))}}" }) })
+        }
+        .Write { node, text } => {
+            let n = p.node_called(node)
+            if n.is_some() && p.dom.kind(n) is .Element | .Text | .Comment && (try web.set_source(mut p, n, text)) is .Err(e) { p.report(e.value) }
+            p.out.push(.Tools { id, reply: .Ok })
+        }
+        .Declare { node, key, from, to, text, off } => {
+            let (n, told) = (p.node_called(node), "{}")
+            if n.is_some() { match try web.change_block(mut p, n, key, from.to_u64(), to.to_u64(), text, off) {
+                .Ok(.Some((key, from, to))) => { told = "{\"key\":\"$key\",\"from\":$from,\"to\":$to}" }
+                .Ok(.None) => {}
+                .Err(e) => p.report(e.value)
+            } }
+            p.out.push(.Tools { id, reply: .Json(told) })
+        }
+        .Run(source) => {
+            let (made, awaits) = p.compile_typed(source)
+            match made {
+                .Err(e) => p.tell_typed(id, .Threw(e.value))
+                .Ok(f) => {
+                    p.then = .Typed { id, awaits }
+                    p.ended(js.run(mut p, f, js.UNDEFINED, []))
+                }
+            }
+        }
+        .Inside { object, from } => {
+            let at = object.to_u64().saturating_sub(p.tools.gone)
+            let v = if object.to_u64() >= p.tools.gone && at < p.tools.kept.len() { p.tools.kept[at] } else { js.UNDEFINED }
+            let text = if v.is_obj() { web.insides_told(mut p, v.as_obj(), from.to_u64()) } else { "{}" }
+            p.out.push(.Tools { id, reply: .Json(text) })
+        }
+    }
+}
+
+/// A script that somebody typed as a function, and whether that gives a promise, since the script uses `await`. What one declares the next one can
+/// declare again.
+fn Page.compile_typed(mut p: Page, source: str) -> (Result<js.Value, js.Throw>, bool) {
+    let (known, around) = (p.vm.exec.shared.len(), web.typed_scope(mut p))
+    let made = try js.compile_typed(mut p, source, false, around)
+    p.free_names(known)
+    if (made is .Err(_) || js.names_await(mut p, source)) && (try js.compile_typed(mut p, source, true, around)) is .Ok(f) { return (.Ok(f), true) }
+    (made, false)
+}
+
+/// The script behind a question has ended, but for what it awaits.
+fn Page.typed_ran(mut p: Page, id: u32, awaits: bool, r: js.Outcome) {
+    if awaits && r is .Done(v) && v.is_obj() && p.vm.objs[v.index()].kind is .Promise(k) {
+        // The answer says how it ended, so it is no news for the page.
+        p.vm.promises.cells[k].handled = true
+        return p.tools.hopes.push((id, v.as_obj()))
+    }
+    p.tell_typed(id, r)
+}
+
+priv fn Page.tell_typed(mut p: Page, id: u32, r: js.Outcome) {
+    let (v, threw) = match r { .Done(v) => (v, false), .Threw(e) => (e, true), .Paused => (js.UNDEFINED, false) }
+    let value = web.value_told(mut p, v)
+    p.out.push(.Tools { id, reply: .Json("{\"threw\":$threw,\"value\":$value}") })
+}
+
+/// Emits `Dirty(DIRTY_TREE)` once when the document changes, and answers any settled typed `await`.
+fn Page.tools_step(mut p: Page) -> bool {
+    if p.tools.waits && p.dom.version != p.tools.version {
+        p.tools.waits = false
+        p.out.push(.Tools { id: 0, reply: .Dirty(DIRTY_TREE) })
+    }
+    for i in 0..p.tools.hopes.len() {
+        let (id, promise) = p.tools.hopes[i]
+        let .Promise(k) = p.vm.objs[promise.id].kind else { continue }
+        let (status, result) = (p.vm.promises.cells[k].status, p.vm.promises.cells[k].result)
+        if status == .Pending { continue }
+        let _ = p.tools.hopes.try_remove(i)
+        p.tell_typed(id, if status == .Rejected { .Threw(result) } else { .Done(result) })
+        return true
+    }
+    false
+}

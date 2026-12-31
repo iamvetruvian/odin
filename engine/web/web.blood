@@ -188,6 +188,8 @@ pub enum Hook {
     MouseTaken
     /// `(number, text)`: what the browser says to its own interface or a plugin.
     Told
+    /// `(number, bytes, error)`: binary answer to `odin.runBinary` (`about:devtools` only).
+    ToldBytes
     /// `(number)`: a font of a style sheet is there, or can't be had. Unset as long as no script looks at fonts.
     FontCame
     /// `(from, bytes, origin, ports)`: a message from another page: `In.Posted`.

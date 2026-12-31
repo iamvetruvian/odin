@@ -1,0 +1,207 @@
+/// Migrated lazy Network module loaded via `tools.core.part("network")`.
+/// Fetches raw response/request bodies over `odin.runBinary('tools.network.body_binary')`.
+namespace odin.devtools
+
+const PART_NETWORK: str = r##"
+const { make, rpc, rpcBin, session, openMenu, copy, svgIcon } = ctx
+const ROW = 22, MOST_ROWS = 9000
+const NAMES = { document: 'Page', script: 'Script', json: 'Script', text: 'Script', style: 'Style', image: 'Image', font: 'Font', media: 'Media', track: 'Media', fetch: 'Fetch' }
+const kindOf = x => x.socket ? 'Socket' : NAMES[x.by] || 'Other'
+const failed = x => x.error && x.error !== 'aborted' || x.status >= 400
+const sizeTxt = n => n < 1000 ? `${n} B` : n < 999500 ? `${(n / 1e3).toPrecision(3)} kB` : `${(n / 1e6).toPrecision(3)} MB`
+const timeTxt = ms => ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toPrecision(3)} s`
+const statusTxt = x => x.error ? (x.error === 'aborted' ? 'stopped' : 'failed') : x.status || '…'
+const parseUrl = u => { try { return new URL(u) } catch { return null } }
+
+const css = document.createElement('style')
+css.textContent = `
+.net-row { display: grid; grid-template-columns: minmax(90px, 1fr) 44px 48px 58px 54px minmax(40px, 18%); gap: 8px; padding: 0 8px; }
+.net-row > * { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.net-row > :nth-child(4), .net-row > :nth-child(5) { text-align: right; }
+.net-row.bad { color: var(--tag); }
+.net-row i { display: block; height: 6px; margin-top: 8px; border-radius: 2px; background: rgba(39,79,158,.55); }
+.net-head { flex: none; height: 24px; line-height: 24px; color: var(--soft); border-bottom: 1px solid var(--line); }
+`
+document.head.append(css)
+
+const stateOf = id => {
+  const s = session(id)
+  if (!s.data.network) s.data.network = { turn: 0, sent: new Map(), one: null, data: null, show: 'answer', filter: '', kind: '', keep: !!ctx.prefs.preserveNetwork, reading: false, readAgain: false, blobUrl: '' }
+  return s.data.network
+}
+function revokeBlob(st) { if (st.blobUrl) { URL.revokeObjectURL(st.blobUrl); st.blobUrl = '' } }
+
+let hostEl = null, listEl = null, listInner = null, sumEl = null, detailWrap = null, detailEl = null, curlBtn = null, kindBtn = null
+let filtered = [], timesOf = [0, 1]
+
+async function readSent(tabId) {
+  const st = stateOf(tabId)
+  if (st.reading) { st.readAgain = true; return }
+  st.reading = true
+  const from = performance.now(), turn = st.turn
+  const r = await rpc('tools.network.list', { tab: tabId, from: turn }).catch(() => null)
+  st.reading = !!r
+  if (!r) return
+  if (st.turn === turn) st.turn = r.turn
+  for (const x of r.all || []) {
+    x.begun ||= st.sent.get(x.key)?.begun ?? [...st.sent.values()].at(-1)?.begun ?? 0
+    st.sent.set(x.key, x)
+  }
+  for (const k of st.sent.keys()) { if (st.sent.size > MOST_ROWS) st.sent.delete(k); else break }
+  if (tabId === ctx.activeTab) {
+    drawList()
+    if ((r.all || []).some(x => x.key === st.one)) drawDetail()
+  }
+  setTimeout(() => { st.reading = false; if (st.readAgain) { st.readAgain = false; readSent(tabId) } }, Math.max(60, (performance.now() - from) * 4))
+}
+
+function drawList() {
+  if (!listEl || !listInner) return
+  const st = stateOf(ctx.activeTab), all = [...st.sent.values()], w = (st.filter || '').toLowerCase()
+  filtered = all.filter(x => (!st.kind || kindOf(x) === st.kind) && x.url.toLowerCase().includes(w))
+  const mn = Math.min(...all.map(x => x.begun)), mx = Math.max(...all.map(x => x.begun + (x.time ?? 0)))
+  timesOf = all.length ? [mn, Math.max(1, (mx - mn) * 1.02)] : [0, 1]
+  listInner.style.height = `${filtered.length * ROW}px`
+  const from = Math.max(0, Math.floor(listEl.scrollTop / ROW) - 4), to = Math.min(filtered.length, Math.ceil((listEl.scrollTop + listEl.clientHeight) / ROW) + 4)
+  const rows = []
+  for (let i = from; i < to; i++) {
+    const x = filtered[i], u = parseUrl(x.url)
+    const bar = make('i', { style: `margin-left:${(x.begun - timesOf[0]) / timesOf[1] * 100}%;width:max(2px,${(x.time ?? 0) / timesOf[1] * 100}%)` })
+    const name = (x.method === 'GET' ? '' : `${x.method} `) + (u ? u.pathname.split('/').filter(Boolean).at(-1) || '/' : x.url) + (u?.search || '')
+    const e = make('div', { className: `net-row${failed(x) ? ' bad' : ''}${x.key === st.one ? ' on' : ''}`, style: `top:${i * ROW}px`, role: 'option', 'aria-selected': x.key === st.one, title: x.url },
+      make('span', { textContent: name }), make('span', { textContent: statusTxt(x) }), make('span', { className: 'soft', textContent: kindOf(x) }),
+      make('span', { textContent: x.cached ? 'cached' : x.socket ? (x.count || '') : x.status ? sizeTxt(x.size) : '' }),
+      make('span', { textContent: x.time === null || x.served ? '' : timeTxt(x.time) }), make('span', {}, bar))
+    e.onmousedown = () => { st.one = x.key; drawList(); drawDetail() }
+    rows.push(e)
+  }
+  listInner.replaceChildren(...rows)
+  const bytes = filtered.reduce((n, x) => n + (x.cached ? 0 : x.size), 0), bad = filtered.filter(failed).length
+  if (sumEl) sumEl.textContent = `${filtered.length} req, ${sizeTxt(bytes)}${bad ? `, ${bad} failed` : ''}`
+}
+
+const line = (k, v) => make('div', {}, make('span', { className: 'name', textContent: k }), ': ', `${v}`)
+const section = (t, items) => items.length ? [make('h3', { textContent: t }), ...items] : []
+const soft = t => make('div', { className: 'soft', textContent: t })
+
+function renderJson(v, open = false) {
+  if (v === null || typeof v !== 'object') return make('span', { className: typeof v === 'string' ? 'v-text' : 'v-number', textContent: JSON.stringify(v) })
+  const entries = Object.entries(v), box = make('div', { className: 'inside', hidden: !open })
+  if (!entries.length) return document.createTextNode(Array.isArray(v) ? '[]' : '{}')
+  const fill = () => entries.slice(0, 200).forEach(([k, x]) => box.append(make('div', {}, make('span', { className: 'name', textContent: k }), ': ', renderJson(x))))
+  if (open) fill()
+  const btn = make('button', { type: 'button', className: 'opens', 'aria-expanded': open, onclick: () => { if (!box.childNodes.length) fill(); box.hidden = !box.hidden; btn.setAttribute('aria-expanded', !box.hidden) } }, Array.isArray(v) ? `[${entries.length}]` : `{${entries.slice(0, 4).map(e => e[0]).join(', ')}}`)
+  return make('span', {}, btn, box)
+}
+function renderContent(txt) {
+  try { const v = JSON.parse(txt); if (v && typeof v === 'object') return [renderJson(v, true)] } catch {}
+  return [make('div', { className: 'text', textContent: txt.slice(0, 50000) })]
+}
+
+async function drawDetail() {
+  if (!detailWrap || !detailEl) return
+  const st = stateOf(ctx.activeTab), x = st.sent.get(st.one)
+  detailWrap.hidden = !x
+  if (!x) return
+  revokeBlob(st)
+  const d = await rpc('tools.network.detail', { tab: ctx.activeTab, key: x.key, job: x.job, hop: x.hop }).catch(e => ({ why: e.message }))
+  if (st.one !== x.key) return
+  st.data = d
+  if (curlBtn) curlBtn.disabled = !d.sent
+  const out = x.error ? [make('div', { className: 'bad text', textContent: x.error })] : []
+  if (st.show === 'answer') {
+    if (x.socket) out.push(...(d.messages?.length ? d.messages.map(m => make('div', { className: 'text', textContent: m })) : [soft('No messages yet')]))
+    else if (!d.body) out.push(soft(d.why || 'No body retained'))
+    else if (d.body.binary && d.body.image) {
+      const bytes = await rpcBin('tools.network.body_binary', { tab: ctx.activeTab, job: x.job, hop: x.hop }).catch(() => null)
+      if (bytes && st.one === x.key) {
+        st.blobUrl = URL.createObjectURL(new Blob([bytes], { type: d.body.mime || 'image/png' }))
+        out.push(make('img', { src: st.blobUrl, alt: 'Response image' }))
+      } else out.push(soft('Could not load binary image body'))
+    } else if (d.body.binary && d.body.text) {
+      const bytes = await rpcBin('tools.network.body_binary', { tab: ctx.activeTab, job: x.job, hop: x.hop }).catch(() => null)
+      if (bytes && st.one === x.key) out.push(...renderContent(new TextDecoder().decode(bytes)))
+      else out.push(soft('Could not load binary response body'))
+    } else if (d.body.why) out.push(soft(d.body.why))
+    else if (d.body.text) out.push(...renderContent(d.body.text))
+    else out.push(soft('Body not kept. Reload with DevTools open.'))
+  } else if (st.show === 'headers') {
+    out.push(line('URL', x.url), line('Method', x.method), line('Status', `${x.status || statusTxt(x)} ${d.reason || ''}`))
+    if (d.protocol) out.push(line('Protocol', d.protocol))
+    if (d.sent) out.push(...section('Response headers', (d.got || []).map(h => line(h[0], h[1]))), ...section('Request headers', d.sent.map(h => line(h[0], h[1]))))
+  } else if (st.show === 'sent') {
+    const q = [...(parseUrl(x.url)?.searchParams || [])].map(p => line(p[0], p[1]))
+    out.push(...section('Query', q))
+    if (d.posted) out.push(make('h3', { textContent: 'Body' }), ...renderContent(d.posted))
+    if (!q.length && !d.posted) out.push(soft('No query or body'))
+  } else if (st.show === 'times') {
+    const [begun, linked, answered, ended] = d.times || [], from = linked || begun
+    out.push(line('Began', `${timeTxt(x.begun - timesOf[0])} after first`))
+    if (linked) out.push(line('Connect', timeTxt(linked - begun)))
+    if (answered) out.push(line('Wait (TTFB)', timeTxt(answered - from)))
+    if (answered && ended) out.push(line('Receive', timeTxt(ended - answered)))
+    if (x.time !== null) out.push(line('Total', timeTxt(x.time)))
+    if (d.wire) out.push(line('Wire size', sizeTxt(d.wire)), line('Decoded size', sizeTxt(x.size)))
+  }
+  detailEl.replaceChildren(...out)
+}
+
+function mount(container) {
+  hostEl = container
+  const st = stateOf(ctx.activeTab)
+  listInner = make('div', { className: 'long' })
+  listEl = make('div', { className: 'tools-list', style: 'flex:1;min-height:0', role: 'listbox', ariaLabel: 'Network requests', tabIndex: 0 }, listInner)
+  listEl.onscroll = drawList
+  const filterEl = make('input', { value: st.filter, placeholder: 'Filter URL', ariaLabel: 'Filter requests', spellcheck: false, autocomplete: 'off' })
+  filterEl.oninput = () => { st.filter = filterEl.value; drawList() }
+  kindBtn = make('button', { type: 'button', textContent: st.kind || 'All kinds', 'aria-haspopup': 'menu', onclick: () => {
+    const r = kindBtn.getBoundingClientRect()
+    openMenu(['', 'Page', 'Fetch', 'Script', 'Style', 'Image', 'Font', 'Media', 'Socket', 'Other'].map(k => ({
+      label: k || 'All kinds', checked: st.kind === k,
+      run: () => { st.kind = k; kindBtn.textContent = k || 'All kinds'; drawList() }
+    })), r.left, r.bottom + 4)
+  } })
+  sumEl = make('span', { className: 'soft', role: 'status' })
+  const keepBtn = make('button', { type: 'button', textContent: 'Keep', 'aria-pressed': st.keep, onclick: () => { st.keep = !st.keep; keepBtn.setAttribute('aria-pressed', st.keep) } })
+  const clearBtn = make('button', { type: 'button', textContent: 'Clear', onclick: () => { revokeBlob(st); st.sent.clear(); st.one = null; rpc('tools.network.clear', { tab: ctx.activeTab }); drawList(); drawDetail() } })
+  detailEl = make('div', { className: 'tools-shows', tabIndex: 0 })
+  curlBtn = make('button', { type: 'button', textContent: 'Copy cURL', disabled: true, onclick: () => {
+    const x = st.sent.get(st.one), s = st.data?.sent
+    if (!x || !s) return
+    const q = t => `'${t.replaceAll("'", "'\\''")}'`
+    copy([`curl ${q(x.url)}`, ...(x.method === 'GET' ? [] : [`-X ${x.method}`]), ...s.map(([k, v]) => `-H ${q(`${k}: ${v}`)}`), ...(st.data?.posted ? [`--data-raw ${q(st.data.posted)}`] : []), '--compressed'].join(' \\\n  '))
+    curlBtn.textContent = 'Copied'; setTimeout(() => curlBtn.textContent = 'Copy cURL', 1500)
+  } })
+  const subBtns = [['answer', 'Answer'], ['headers', 'Headers'], ['sent', 'Sent'], ['times', 'Times']].map(([k, lbl]) =>
+    make('button', { type: 'button', textContent: lbl, 'aria-pressed': st.show === k, onclick: () => { st.show = k; subBtns.forEach((b, i) => b.setAttribute('aria-pressed', ['answer', 'headers', 'sent', 'times'][i] === k)); drawDetail() } }))
+  const closeDetail = make('button', { type: 'button', className: 'icon-btn', ariaLabel: 'Close detail', onclick: () => { st.one = null; drawList(); drawDetail() } }, svgIcon('M4 4l8 8M12 4l-8 8'))
+  detailWrap = make('div', { className: 'tools-one', hidden: !st.one },
+    make('div', { className: 'tools-line' }, ...subBtns, make('span', { className: 'gap' }), curlBtn, closeDetail),
+    detailEl)
+  container.replaceChildren(
+    make('div', { className: 'tools-line' }, filterEl, kindBtn, make('span', { className: 'gap' }), sumEl, keepBtn, clearBtn),
+    make('div', { className: 'tools-split' },
+      make('div', { style: 'display:flex;flex-direction:column;min-height:0' },
+        make('div', { className: 'net-row net-head', 'aria-hidden': 'true' }, make('span', { textContent: 'Name' }), make('span', { textContent: 'Status' }), make('span', { textContent: 'Kind' }), make('span', { textContent: 'Size' }), make('span', { textContent: 'Time' }), make('span', {})),
+        listEl),
+      detailWrap),
+  )
+  drawList()
+  if (st.one) drawDetail()
+  readSent(ctx.activeTab)
+}
+
+return {
+  mount,
+  focus: () => listEl?.focus(),
+  onDirty: tab => readSent(tab),
+  onPage: tab => {
+    const st = stateOf(tab)
+    if (!st.keep) { revokeBlob(st); st.sent.clear(); st.one = null }
+    st.turn = 0
+    if (tab === ctx.activeTab) { drawList(); drawDetail(); readSent(tab) }
+  },
+  onCloseTab: tab => revokeBlob(stateOf(tab)),
+  onTab: tab => { if (hostEl) mount(hostEl, { tab }) },
+}
+"##

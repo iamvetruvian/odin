@@ -1,0 +1,491 @@
+/// Browser-side DevTools router: per-tab session isolation, capability manifest,
+/// Worker/iframe target resolution, edge-triggered `DIRTY_*` notifications, JSON & binary
+/// RPC (`<= 16 MiB`), and immediate `Role.Tools` teardown when the last tab closes.
+namespace odin
+
+/// Hard bounds on DevTools traffic and retained network buffers.
+const MAX_RPC_BYTES: u64 = 16 * 1024 * 1024
+const MOST_TRACED: u64 = 3000
+const MOST_SENT_BODY: u64 = 1024 * 1024
+const MOST_ANSWER: u64 = 4 * 1024 * 1024
+const MOST_BODIES: u64 = 64 * 1024 * 1024
+
+/// A pending question forwarded from `about:devtools` to a page or Worker process.
+struct ToolsQuestion { id: u32, page: u32 }
+
+/// Retained request metadata for a tab with open DevTools.
+struct TracedRequest {
+    tab: u32
+    job: u64
+    hop: u32
+    wish: net.Wish
+    told: Option<net.Told> = .None
+    begun: f64
+    linked: f64 = 0.0
+    answered: f64 = 0.0
+    ended: f64 = 0.0
+}
+
+/// The OS window hosting DevTools for tab `t` (undocked window when detached, else tab's window).
+fn Browser.tools_target_window(b: Browser, t: u64) -> u32 {
+    if b.tabs[t].tools_undocked != 0 { b.tabs[t].tools_undocked } else { b.tabs[t].window }
+}
+
+priv fn Browser.host_has_tools(b: Browser, host: u32) -> bool {
+    b.tabs.any({ x => x.has_tools && (if x.tools_undocked != 0 { x.tools_undocked } else { x.window }) == host })
+}
+
+priv fn Browser.drop_idle_tools_process(mut b: Browser, host: u32) needs { Machine } {
+    if b.host_has_tools(host) { return }
+    for n in [p.number for p in b.pages if p.role == .Tools(host)] { b.drop_page(n) }
+}
+
+/// Opens or closes DevTools for tab `id`. Kills the shared `Role.Tools` process immediately
+/// once no remaining tab uses that host window.
+pub fn Browser.open_tools(mut b: Browser, id: u32, on: bool) needs { Machine } {
+    let t = b.tab(id) ?? return
+    if b.tabs[t].has_tools == on { return }
+    let host = b.tools_target_window(t)
+    b.tabs[t].has_tools = on
+    b.tabs[t].tools_awaits = 0
+    if !b.is_watched {
+        if b.tabs.any({ x => x.has_tools }) { b.net.watch(true, 0, MOST_SENT_BODY, MOST_ANSWER, MOST_BODIES) }
+        else { b.net.watch(false, 0, 0, 0) }
+    }
+    if !on {
+        b.tabs[t].tools_undocked = 0
+        b.tabs[t].tools_left = 0.0
+        b.tabs[t].tools_right = 0.0
+        b.tabs[t].tools_below = 0.0
+        if b.page(b.tabs[t].live) is .Some(i) { b.fit(i) }
+        if b.page(b.tabs[t].page) is .Some(i) { b.fit(i) }
+        b.traced.retain({ x => x.tab != id })
+        for n in b.all_in(b.tabs[t].live) {
+            if b.page(n) is .Some(i) { b.pages[i].send(.Tools { id: 0, ask: .Leave }) }
+        }
+        b.tell_tools_window(host, "{\"name\":\"tools.tab_closed\",\"data\":{\"tab\":$id}}")
+        b.drop_idle_tools_process(host)
+    }
+}
+
+/// Rebinds a tab's DevTools between docked (`undocked_window == 0`) and an undocked OS window.
+pub fn Browser.set_tools_undocked(mut b: Browser, id: u32, undocked_window: u32) needs { Machine } {
+    let t = b.tab(id) ?? return
+    let old_host = b.tools_target_window(t)
+    b.tabs[t].tools_undocked = undocked_window
+    if undocked_window != 0 {
+        b.tabs[t].tools_left = 0.0
+        b.tabs[t].tools_right = 0.0
+        b.tabs[t].tools_below = 0.0
+        if b.page(b.tabs[t].live) is .Some(i) { b.fit(i) }
+        if b.page(b.tabs[t].page) is .Some(i) { b.fit(i) }
+    }
+    let new_host = b.tools_target_window(t)
+    if old_host != new_host {
+        b.tell_tools_window(old_host, "{\"name\":\"tools.tab_closed\",\"data\":{\"tab\":$id}}")
+        b.drop_idle_tools_process(old_host)
+    }
+}
+
+/// Reserves docked DevTools insets on the left, right, and bottom of tab `id`.
+pub fn Browser.leave_room(mut b: Browser, id: u32, left: f32, right: f32, below: f32) {
+    let t = b.tab(id) ?? return
+    if b.tabs[t].tools_left == left && b.tabs[t].tools_right == right && b.tabs[t].tools_below == below { return }
+    b.tabs[t].tools_left = left
+    b.tabs[t].tools_right = right
+    b.tabs[t].tools_below = below
+    if b.page(b.tabs[t].live) is .Some(i) { b.fit(i) }
+    if b.page(b.tabs[t].page) is .Some(i) { b.fit(i) }
+}
+
+/// Fires an edge-triggered dirty-bit notification once until the UI pulls that domain again.
+fn Browser.stir_bits(mut b: Browser, t: u64, bits: u32) {
+    let fired = b.tabs[t].tools_awaits & bits
+    if fired == 0 { return }
+    b.tabs[t].tools_awaits &= ~fired
+    let host = b.tools_target_window(t)
+    let id = b.tabs[t].id
+    let extra = if (fired & page.DIRTY_CONSOLE) != 0 {
+        ",\"errors\":${b.tabs[t].tools_errors},\"warnings\":${b.tabs[t].tools_warnings},\"issues\":${b.tabs[t].tools_issues}"
+    } else { "" }
+    b.tell_tools_window(host, "{\"name\":\"tools.dirty\",\"data\":{\"tab\":$id,\"bits\":$fired,\"url\":${in_quotes(start_of(b.tabs[t].url))}$extra}}")
+}
+
+/// Another document committed in tab `t`.
+fn Browser.stir_page(mut b: Browser, t: u64) {
+    b.tabs[t].log_since = b.tabs[t].log_gone + b.tabs[t].log.len()
+    let keep_console = if b.devtools_prefs_cache is .Some(p) { p.preserve_console } else { false }
+    if !keep_console {
+        b.tabs[t].tools_errors = 0
+        b.tabs[t].tools_warnings = 0
+    }
+    if b.tabs[t].has_tools {
+        let host = b.tools_target_window(t)
+        let id = b.tabs[t].id
+        b.tell_tools_window(host, "{\"name\":\"tools.page\",\"data\":{\"tab\":$id,\"url\":${in_quotes(start_of(b.tabs[t].url))},\"errors\":${b.tabs[t].tools_errors},\"warnings\":${b.tabs[t].tools_warnings},\"issues\":${b.tabs[t].tools_issues}}}")
+    }
+}
+
+/// Ensures `tab_id` exists, has DevTools open, and is bound to `window`.
+fn Browser.check_tools_tab(b: Browser, window: u32, tab_id: u32) -> u64 fails { Wrong } {
+    let t = b.tab(tab_id) ?? fail Wrong { why: "This tab is gone" }
+    if !b.tabs[t].has_tools { fail Wrong { why: "The tools are closed" } }
+    if b.tools_target_window(t) != window { fail Wrong { why: "Tab is not bound to this DevTools window" } }
+    t
+}
+
+/// Dispatches JSON RPC calls (`tools.*`) from `about:devtools`.
+fn Browser.run_tools_rpc(mut b: Browser, run: u32, window: u32, name: str, p: Params) needs { Machine } {
+    let r = try b.ask_tools_rpc(run, window, name, p)
+    if r is .Err(e) { b.told(run, "{\"error\":${in_quotes(e.why)}}") }
+}
+
+/// Dispatches binary RPC calls (`odin.runBinary`) from `about:devtools`.
+fn Browser.run_tools_binary(mut b: Browser, run: u32, window: u32, name: str, p: Params) needs { Machine } {
+    let r = try b.ask_tools_binary(run, window, name, p)
+    if r is .Err(e) { b.told_bytes(run, [], e.why) }
+}
+
+priv fn in_quotes(text: str) -> str { std.json.Value.Str(text.clone()).encode() }
+
+priv fn Browser.ask_tools_rpc(mut b: Browser, run: u32, window: u32, name: str, p: Params) needs { Machine } fails { Wrong } {
+    match name {
+        "tools.core.manifest" => return b.told(run, "{\"result\":${b.devtools_capabilities().to_json()}}")
+        "tools.core.part" => {
+            let part = p.text("name") ?? ""
+            let src = devtools.part_source(part) ?? fail Wrong { why: "Unknown module: $part" }
+            return b.told(run, "{\"result\":${in_quotes(src)}}")
+        }
+        "tools.core.prefs_get" => return b.told(run, "{\"result\":${b.devtools_prefs().to_json()}}")
+        "tools.core.prefs_set" => {
+            let patch = p.all.get("patch") ?? p.all.clone()
+            let next = b.devtools_prefs().apply_json(patch)
+            b.save_devtools_prefs(next.clone())
+            return b.told(run, "{\"result\":${next.to_json()}}")
+        }
+        "tools.core.targets" => {
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            return b.told(run, "{\"result\":${b.targets_json(t)}}")
+        }
+        "tools.core.counters" => {
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            b.tabs[t].tools_awaits |= page.DIRTY_CONSOLE
+            return b.told(run, "{\"result\":{\"errors\":${b.tabs[t].tools_errors},\"warnings\":${b.tabs[t].tools_warnings},\"issues\":${b.tabs[t].tools_issues}}}")
+        }
+        "tools.core.overrides" => {
+            let _ = b.check_tools_tab(window, p.count("tab"))?
+            return b.told(run, "{\"result\":[]}")
+        }
+        "tools.core.reset_override" => {
+            let _ = b.check_tools_tab(window, p.count("tab"))?
+            return b.told(run, "{\"result\":{\"ok\":true}}")
+        }
+        "tools.console.list" => {
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            b.tabs[t].tools_awaits |= page.DIRTY_CONSOLE
+            return b.told(run, "{\"result\":${b.tabs[t].console_data(p.long("from"))}}")
+        }
+        "tools.console.clear" => {
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            b.tabs[t].log_since = b.tabs[t].log_gone + b.tabs[t].log.len()
+            b.tabs[t].tools_errors = 0
+            b.tabs[t].tools_warnings = 0
+            return b.told(run, "{\"result\":{\"ok\":true}}")
+        }
+        "tools.console.eval" => {
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            let number = b.resolve_tools_target(t, p.text("target") ?? "", p.text("frame") ?? "")
+            let i = b.page(number) ?? fail Wrong { why: "This page is gone" }
+            let script = p.text("script") ?? ""
+            b.pages[i].touched = std.sys.Clock.now()
+            b.tools_asked.push(ToolsQuestion { id: run, page: number })
+            b.pages[i].send(.Tools { id: run, ask: .Run(script) })
+        }
+        "tools.console.inside" => {
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            let number = b.resolve_tools_target(t, p.text("target") ?? "", p.text("frame") ?? "")
+            let i = b.page(number) ?? fail Wrong { why: "This page is gone" }
+            b.tools_asked.push(ToolsQuestion { id: run, page: number })
+            b.pages[i].send(.Tools { id: run, ask: .Inside { object: p.count("object"), from: p.count("from") } })
+        }
+        "tools.network.list" => {
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            b.tabs[t].tools_awaits |= page.DIRTY_NETWORK
+            return b.told(run, "{\"result\":${b.requests_data(t, p.long("from"))}}")
+        }
+        "tools.network.detail" => {
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            return b.told(run, "{\"result\":${b.request_data(t, p)?}}")
+        }
+        "tools.network.clear" => {
+            let tab_id = p.count("tab")
+            let _ = b.check_tools_tab(window, tab_id)?
+            b.traced.retain({ x => x.tab != tab_id })
+            return b.told(run, "{\"result\":{\"ok\":true}}")
+        }
+        "tools.dom.rows" | "tools.dom.open" | "tools.dom.open_frame" | "tools.dom.pick" | "tools.dom.find"
+            | "tools.dom.at" | "tools.dom.where" | "tools.dom.where_frame" | "tools.dom.source" | "tools.dom.write"
+            | "tools.styles.get" | "tools.styles.declare" => {
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            let number = b.page_in(b.tabs[t].live, p.text("frame") ?? "")
+            let i = b.page(number) ?? fail Wrong { why: "This page is gone" }
+            let ask = p.tools_ask_for(name)
+            if ask is .Rows { .. } { b.tabs[t].tools_awaits |= page.DIRTY_TREE }
+            if ask is .Pick { .. } { b.tabs[t].picked_in = number }
+            b.tools_asked.push(ToolsQuestion { id: run, page: number })
+            b.pages[i].send(.Tools { id: run, ask })
+        }
+        _ => fail Wrong { why: unknown(name) }
+    }
+}
+
+priv fn Browser.ask_tools_binary(mut b: Browser, run: u32, window: u32, name: str, p: Params) fails { Wrong } {
+    match name {
+        "tools.core.ping_binary" => {
+            let _ = b.check_tools_tab(window, p.count("tab"))?
+            let n = std.num.min(p.long("n"), 4096)
+            let out: Vec<u8> = []
+            for i in 0..n { out.push((i % 256).to_u8()) }
+            b.told_bytes(run, move out, "")
+        }
+        "tools.network.body_binary" => {
+            let tab_id = p.count("tab")
+            let _ = b.check_tools_tab(window, tab_id)?
+            let (job, hop, is_sent) = (p.long("job"), p.count("hop"), p.flag("sent"))
+            if job == 0 || !b.traced.any({ x => x.tab == tab_id && x.job == job && x.hop == hop }) {
+                fail Wrong { why: "No retained body for this request" }
+            }
+            let bytes = b.net.body_of(job, is_sent) ?? fail Wrong { why: "Body was not retained" }
+            if bytes.len() > MAX_RPC_BYTES { fail Wrong { why: "Binary reply exceeds 16 MiB" } }
+            b.told_bytes(run, bytes, "")
+        }
+        _ => fail Wrong { why: unknown(name) }
+    }
+}
+
+priv fn Params.tools_ask_for(p: Params, name: str) -> page.ToolsAsk {
+    let node = p.text("node") ?? ""
+    match name {
+        "tools.dom.rows" => .Rows { from: p.count("from"), many: p.count("many") }
+        "tools.dom.open" => .Open { node, on: p.flag("on"), deep: p.flag("deep") }
+        "tools.dom.open_frame" => .OpenFrame(p.count("child"))
+        "tools.dom.pick" => .Pick { node, outer: p.flag("outer") }
+        "tools.dom.find" => .Find { text: p.text("text") ?? "", back: p.flag("back") }
+        "tools.dom.at" => .At { x: p.place("x"), y: p.place("y") }
+        "tools.dom.where" => .Where(node)
+        "tools.dom.where_frame" => .WhereFrame(p.count("child"))
+        "tools.dom.source" => .Source(node)
+        "tools.dom.write" => .Write { node, text: p.text("text") ?? "" }
+        "tools.styles.get" => .Styles(node)
+        "tools.styles.declare" => .Declare { node, key: p.text("key") ?? "", from: p.count("from"), to: p.count("to"), text: p.text("text") ?? "", off: p.flag("off") }
+        _ => .Ping
+    }
+}
+
+/// Enumerates top page, iframes, DedicatedWorkers, SharedWorkers (via `b.shared` + `b.circle`),
+/// and same-origin ServiceWorkers for tab `t`.
+priv fn Browser.targets_json(b: Browser, t: u64) -> str {
+    let top = b.tabs[t].live
+    let top_i = b.page(top) ?? return "[]"
+    let circle = b.circle(top)
+    let owner = b.pages[top_i].storage.clone()
+    let out: Vec<str> = []
+    let seen: Set<u32> = Set.new()
+    let _ = seen.insert(top)
+    out.push(target_row("top", "page", "Top", b.pages[top_i].url, b.pages[top_i].origin, top, ""))
+    // Walk same-tab frames and DedicatedWorkers with frame way paths.
+    let stack: Vec<(u32, str)> = [(top, "")]
+    while stack.try_pop() is .Some((parent, way)) {
+        for p in b.pages {
+            if p.role != .Child(parent) || !p.is_open || !seen.insert(p.number) { continue }
+            let step = if way == "" { "${p.child}" } else { "$way.${p.child}" }
+            let is_worker = p.kind is .Worker
+            let kind = if is_worker { "worker" } else { "iframe" }
+            let label = if is_worker { "Worker" } else { "Frame $step" }
+            out.push(target_row(if is_worker { "page:${p.number}" } else { "frame:$step" }, kind, label, p.url, p.origin, p.number, if is_worker { "" } else { step.clone() }))
+            stack.push((p.number, step))
+        }
+    }
+    // SharedWorkers live under the first creator tab's `.Child`, so match by `b.circle(top)`.
+    for w in b.shared {
+        if w.circle != circle || !seen.insert(w.page) { continue }
+        if b.page(w.page) is .Some(k) && b.pages[k].is_open {
+            let label = if w.name != "" { "SharedWorker (${w.name})" } else { "SharedWorker" }
+            out.push(target_row("page:${w.page}", "shared_worker", label, w.url, b.pages[k].origin, w.page, ""))
+        }
+    }
+    // Same-origin active ServiceWorkers.
+    if owner != "" {
+        for p in b.pages {
+            if !(p.role is .Service(_)) || !p.is_open || p.storage != owner || !seen.insert(p.number) { continue }
+            out.push(target_row("page:${p.number}", "service_worker", "ServiceWorker", p.url, p.origin, p.number, ""))
+        }
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+priv fn target_row(id: str, kind: str, label: str, url: str, origin: str, page_num: u32, frame: str) -> str {
+    "{\"id\":${in_quotes(id)},\"kind\":${in_quotes(kind)},\"label\":${in_quotes(label)},\"url\":${in_quotes(start_of(url))},\"origin\":${in_quotes(origin)},\"page\":$page_num,\"frame\":${in_quotes(frame)}}"
+}
+
+/// Strictly validates a target belonging to tab `t` (same tab, same `b.circle` SharedWorker,
+/// or same-origin ServiceWorker). Returns 0 on unauthorized/stale targets.
+priv fn Browser.resolve_tools_target(b: Browser, t: u64, target: str, frame: str) -> u32 {
+    let top = b.tabs[t].live
+    if target == "" || target == "top" {
+        return b.page_in(top, frame)
+    }
+    if target.starts_with("frame:") {
+        return b.page_in(top, target[6..])
+    }
+    if target.starts_with("page:") {
+        let raw = (try std.num.parse_u64(target[5..])).ok() ?? return 0
+        if raw > std.u32.MAX.to_u64() { return 0 }
+        let n = raw.to_u32()
+        let k = b.page(n) ?? return 0
+        if !b.pages[k].is_open { return 0 }
+        if b.top_of(n) is .Some((owner_top, tab_id)) && owner_top == top && tab_id == b.tabs[t].id { return n }
+        let circle = b.circle(top)
+        if b.shared.any({ w => w.page == n && w.circle == circle }) { return n }
+        let top_i = b.page(top) ?? return 0
+        let owner = b.pages[top_i].storage.clone()
+        if owner != "" && b.pages[k].role is .Service(_) && b.pages[k].storage == owner { return n }
+        return 0
+    }
+    0
+}
+
+priv fn Params.place(p: Params, name: str) -> f32 { if p.all.get_view(name) is .Some(v) { (v.as_f64() ?? 0.0).to_f32() } else { 0.0 } }
+priv fn Params.count(p: Params, name: str) -> u32 { if p.all.get_view(name) is .Some(v) { std.num.min(v.as_u64() ?? 0, std.u32.MAX.to_u64()).to_u32() } else { 0 } }
+priv fn Params.long(p: Params, name: str) -> u64 { if p.all.get_view(name) is .Some(v) { v.as_u64() ?? 0 } else { 0 } }
+
+/// A frame in a page, by the numbers that the pages around it have for each on the way there: `3.1`.
+priv fn Browser.page_in(b: Browser, number: u32, way: str) -> u32 {
+    let n = number
+    if way == "" { return n }
+    for x in way.split(".") { n = b.pages[b.child(n, (std.num.min(std.num.parse_u64(x) ?? 0, std.u32.MAX.to_u64())).to_u32()) ?? return 0].number }
+    n
+}
+
+/// Handles typed `Out.Tools` replies and edge-triggered `DirtyBits` from a page or Worker.
+fn Browser.hear_tools_reply(mut b: Browser, number: u32, id: u32, move reply: page.ToolsReply) {
+    if id == 0 {
+        if reply is .Dirty(bits) {
+            if b.top_of(number) is .Some((_, tab)) && b.tab(tab) is .Some(t) { b.stir_bits(t, bits) }
+        }
+        return
+    }
+    let k = b.tools_asked.find_index({ q => q.id == id && q.page == number }) ?? return
+    let _ = b.tools_asked.try_remove(k)
+    match move reply {
+        .Ok => b.told(id, "{\"result\":\"{}\"}")
+        .Json(text) => b.told(id, if text.len() > MAX_RPC_BYTES { "{\"error\":\"This is too much to show\"}" } else { "{\"result\":${in_quotes(text)}}" })
+        .Err(msg) => b.told(id, "{\"error\":${in_quotes(cut(msg, 4000))}}")
+        .Bytes(data) => {
+            if b.tools_asks_binary.contains(id) { b.told_bytes(id, move data, "") }
+            else { b.told(id, "{\"error\":\"Unexpected binary reply\"}") }
+        }
+        .Dirty(_) => b.told(id, "{\"result\":\"{}\"}")
+    }
+}
+
+/// A page is gone, and gives no more answers.
+fn Browser.end_questions(mut b: Browser, number: u32) {
+    for q in std.mem.take(mut b.tools_asked) {
+        if q.page == number {
+            if b.tools_asks_binary.contains(q.id) { b.told_bytes(q.id, [], "This page is gone") }
+            else { b.told(q.id, "{\"error\":\"This page is gone\"}") }
+        } else { b.tools_asked.push(ToolsQuestion { id: q.id, page: q.page }) }
+    }
+}
+
+/// What the page wrote to its console from message `from` on.
+fn Tab.console_data(t: Tab, from: u64) -> str {
+    let at = from.saturating_sub(t.log_gone)
+    let out: Vec<str> = []
+    if at < t.log.len() {
+        for m in t.log[at..] {
+            let level = match m.level { .Debug => "debug", .Log => "log", .Info => "info", .Warning => "warning", .Error => "error" }
+            out.push("{\"level\":\"$level\",\"text\":${in_quotes(if m.calls == "" { m.text.clone() } else { "${m.text}\n${m.calls}" })},\"url\":${in_quotes(m.url)},\"line\":${m.line},\"column\":${m.column}}")
+        }
+    }
+    "{\"first\":${t.log_gone + at},\"since\":${t.log_since},\"errors\":${t.tools_errors},\"warnings\":${t.tools_warnings},\"issues\":${t.tools_issues},\"all\":[${std.text.join(out, ",")}]}"
+}
+
+// --- Requests -----------------------------------------------------------------------------------
+
+fn Browser.trace_request(mut b: Browser, move s: net.Sighting) {
+    let t = if b.top_of(s.page) is .Some((_, id)) { b.tab(id) } else { Option<u64>.None }
+    let .Some(t) = t else { return }
+    if !b.tabs[t].has_tools {
+        if s.what is .Ended(_) | .Failed(_) { for of_request in [true, false] { b.net.drop_body(s.id, of_request) } }
+        return
+    }
+    let (job, hop) = (s.id, s.wish.hop)
+    let k = b.traced.find_index({ x => x.job == job && x.hop == hop }) ?? {
+        if b.traced.len() >= MOST_TRACED { let _ = b.traced.try_remove(0) }
+        b.traced.push(TracedRequest { tab: b.tabs[t].id, job, hop, wish: s.wish.clone(), begun: s.begun })
+        b.traced.len() - 1
+    }
+    b.traced[k].linked = s.linked
+    match s.what {
+        .Sent => {}
+        .Answered(told) | .Login(told) => {
+            b.traced[k].answered = s.time
+            b.traced[k].told = .Some(told.clone())
+        }
+        .Ended(told) => {
+            b.traced[k].ended = s.time
+            b.traced[k].told = .Some(told.clone())
+        }
+        .Failed(_) => { b.traced[k].ended = s.time }
+    }
+    b.stir_bits(t, page.DIRTY_NETWORK)
+}
+
+priv fn Browser.requests_data(b: Browser, t: u64, from: u64) -> str {
+    let (out, turn): (Vec<str>, u64) = ([], from)
+    for n in b.all_in(b.tabs[t].live) { for e in b.net.log_since(n, from) {
+        turn = std.num.max(turn, e.turn)
+        let time = if e.time is .Some(ms) { "$ms" } else { "null" }
+        let what = "\"method\":${in_quotes(e.method)},\"url\":${in_quotes(e.url)},\"status\":${e.status},\"kind\":${in_quotes(e.kind)},\"size\":${e.size},\"time\":$time,\"error\":${in_quotes(e.error)}"
+        out.push("{\"key\":${e.key},\"job\":${e.job},\"hop\":${e.hop},$what,\"by\":\"${page.Purpose.name(page.Purpose.index(e.purpose))}\",\"begun\":${(e.begun / 1000).to_f64() / 1000.0},\"socket\":${e.is_socket},\"served\":${e.is_served},\"cached\":${e.is_cached},\"count\":${e.count}}")
+    } }
+    "{\"turn\":$turn,\"all\":[${std.text.join(out, ",")}]}"
+}
+
+priv fn Browser.request_data(b: Browser, t: u64, p: Params) -> str fails { Wrong } {
+    let (key, job, hop) = (p.long("key"), p.long("job"), p.count("hop"))
+    let logged: Option<net.Entry> = .None
+    for n in b.all_in(b.tabs[t].live) { if logged.is_none() { logged = b.net.log(n).find({ e => e.key == key }) } }
+    let messages = if logged is .Some(e) { [in_quotes(m) for m in e.messages] } else { [] }
+    let k = b.traced.find_index({ x => job != 0 && x.job == job && x.hop == hop && x.tab == b.tabs[t].id }) ?? {
+        let e = logged ?? fail Wrong { why: "Nothing was kept of it" }
+        return "{\"posted\":${in_quotes(e.sent)},\"body\":{\"text\":${in_quotes(e.got)}},\"messages\":[${std.text.join(messages, ",")}]}"
+    }
+    let x: view TracedRequest = b.traced[k]
+    let posted_bytes = b.net.body_of(job, true)
+    let has_posted = posted_bytes is .Some(bs) && !bs.is_empty()
+    let posted = if posted_bytes is .Some(bytes) { if bytes.is_empty() { "" } else { std.text.from_utf8_lossy(bytes) } } else { "" }
+    let (came, body) = ("", "null")
+    if x.told is .Some(told) {
+        came = "\"got\":${headers_data(told.headers)},\"status\":${told.status},\"reason\":${in_quotes(told.reason)},\"protocol\":${in_quotes(told.protocol)},\"cached\":${told.from_cache},\"wire\":${told.size},"
+        let is_last = !b.traced.any({ y => y.job == job && y.hop > hop })
+        if x.ended != 0.0 && is_last && told.decoded > 0 { body = body_meta(told.kind, b.net.body_of(job, false)) }
+    }
+    let times = "[${x.begun},${x.linked},${x.answered},${x.ended}]"
+    "{\"sent\":${headers_data(x.wish.headers)},$came\"times\":$times,\"posted\":${in_quotes(posted)},\"hasPostedBinary\":$has_posted,\"body\":$body,\"messages\":[${std.text.join(messages, ",")}]}"
+}
+
+priv fn headers_data(all: Vec<(str, str)>) -> str { "[${std.text.join(["[${in_quotes(x.0)},${in_quotes(x.1)}]" for x in all], ",")}]" }
+
+/// Body metadata for JSON detail replies; raw bytes travel via `tools.network.body_binary`.
+priv fn body_meta(kind: str, bytes: Option<Vec<u8>>) -> str {
+    let .Some(bytes) = bytes else { return "{\"why\":\"It was too long to keep, or nobody read it to the end\"}" }
+    let type = if url.media_type(kind) is .Some(m) { m.essence.clone() } else { "" }
+    let is_image = type.starts_with("image/") && type != "image/svg+xml"
+    let is_text = type.starts_with("text/") || ["json", "xml", "javascript", "ecmascript", "urlencoded", "mpegurl"].any({ x => type.contains(x) })
+    if is_image { return "{\"binary\":true,\"image\":true,\"mime\":${in_quotes(type)},\"size\":${bytes.len()}}" }
+    if is_text { return "{\"binary\":true,\"text\":true,\"mime\":${in_quotes(type)},\"size\":${bytes.len()}}" }
+    "{\"binary\":true,\"mime\":${in_quotes(type)},\"size\":${bytes.len()},\"why\":\"${bytes_text(bytes.len())} of ${if type == "" { "something without a type" } else { type }}\"}"
+}

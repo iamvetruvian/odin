@@ -822,7 +822,7 @@ pub fn run_hook(mut p: page.Page, h: Hook, args: [js.Value]) -> js.Outcome {
 priv fn hook(mut p: page.Page, h: Hook) -> js.Value {
     let i = Hook.index(h)
     if p.web.hooks[i].is_undefined() {
-        let part = match h { .Mouse | .Files | .Wheel | .Key | .Paste | .Compose | .MouseTaken => "input", .ChildFocus | .WindowFocus => "focus", .FullScreen => "fullscreen", .Film => "media", .PortPosted => "messages", .Act => "act", .Drive => "driver", .Picked | .Chosen | .Login => "forms", .Told => "odin", .Service => "service", .Reveals => "transitions", .Posted | .WorkerEnded | .WorkerThrew => "remotes", _ => { return js.UNDEFINED } }
+        let part = match h { .Mouse | .Files | .Wheel | .Key | .Paste | .Compose | .MouseTaken => "input", .ChildFocus | .WindowFocus => "focus", .FullScreen => "fullscreen", .Film => "media", .PortPosted => "messages", .Act => "act", .Drive => "driver", .Picked | .Chosen | .Login => "forms", .Told => "odin", .ToldBytes => "odin", .Service => "service", .Reveals => "transitions", .Posted | .WorkerEnded | .WorkerThrew => "remotes", _ => { return js.UNDEFINED } }
         if find_part(part) is .Some(k) { let _ = use_part(mut p, k) }
     }
     p.web.hooks[i]
@@ -962,6 +962,11 @@ pub fn user_did(mut p: page.Page, m: page.In) -> Option<js.Outcome> {
         .Told { id, text } => {
             let v = text_value(mut p, text.clone())
             run_hook(mut p, .Told, [js.Value.int(id.to_u64()), v])
+        }
+        .ToldBytes { id, data, error } => {
+            let bytes = if error == "" { new_bytes(mut p, data.clone()) } else { js.UNDEFINED }
+            let err = text_value(mut p, error.clone())
+            run_hook(mut p, .ToldBytes, [js.Value.int(id.to_u64()), bytes, err])
         }
         .Posted { from, data, origin, ports } => {
             let (bytes, sender, lines) = (new_bytes(mut p, data.clone()), text_value(mut p, origin.clone()), port_numbers(mut p, ports))

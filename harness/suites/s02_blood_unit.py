@@ -13,7 +13,7 @@ OK_RE = re.compile(
 TEST_DECL_RE = re.compile(r'^test\s+"', re.MULTILINE)
 PAGE_REF_RE = re.compile(r"\b(page\.Page|Page\.new|eval_text)\b")
 
-NON_ENGINE_DIRS = ("access", "adblock", "agent", "browser", "desk", "driver", "fido", "net", "plugin", "processes", "profile", "sound", "system", "ui", "user32", "window")
+NON_ENGINE_DIRS = ("access", "adblock", "agent", "browser", "desk", "devtools", "driver", "fido", "net", "plugin", "processes", "profile", "sound", "system", "ui", "user32", "window")
 
 # Subsystems whose Blood tests reach `page.Page.new()` / `odin` (~10-12 GiB in Blood 0.0.25 `dispatch`).
 HEAVY_DIRS = {"engine/web", "engine/page", "ui", "desk", "sound", "user32"}
@@ -79,7 +79,7 @@ def _plan_dir_chunks(repo_root: pathlib.Path, rel_dir: str) -> list[tuple[str, l
     dpath = repo_root / rel_dir
     if not dpath.is_dir():
         return []
-    blood_files = sorted(p for p in dpath.glob("*.blood") if _has_tests(p))
+    blood_files = sorted(p for p in dpath.rglob("*.blood") if _has_tests(p))
     if not blood_files:
         return []
     test_files = [p.relative_to(repo_root).as_posix() for p in blood_files if p.name.endswith("_tests.blood")]

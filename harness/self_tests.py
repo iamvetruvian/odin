@@ -27,6 +27,7 @@ from harness.suites.s06_perf_memory import check_crawl_parity
 from harness.suites.s07_agent_mcp import count_tokens_v1, evaluate_agent_metrics, word_recall_pct
 from harness.suites.s08_conformance import evaluate_conformance, parse_html5lib_dat
 from harness.suites.s11_sanitizers_fuzz import parse_sanitizer_bugs
+from harness.suites.s14_devtools import evaluate_devtools_static
 
 
 def _assert(cond: bool, msg: str) -> None:
@@ -144,7 +145,7 @@ def test_bugs_markdown_dedup() -> None:
 def test_suite_discovery() -> None:
     suites = discover_suites()
     ids = {s.id for s in suites}
-    for req in ("s01_lint", "s02_blood_unit", "s03_kept_guard", "s04_linux_e2e", "s05_microbench", "s06_perf_memory", "s07_agent_mcp", "s08_conformance", "s09_driver_compat", "s10_visual_reftest", "s11_sanitizers_fuzz", "s12_replay_corpus"):
+    for req in ("s01_lint", "s02_blood_unit", "s03_kept_guard", "s04_linux_e2e", "s05_microbench", "s06_perf_memory", "s07_agent_mcp", "s08_conformance", "s09_driver_compat", "s10_visual_reftest", "s11_sanitizers_fuzz", "s12_replay_corpus", "s14_devtools"):
         _assert(req in ids, f"missing expected suite {req} (found {ids})")
 
 
@@ -267,6 +268,52 @@ def test_memory_cap_and_chunking() -> None:
         rel = tf.relative_to(repo_root).as_posix()
         parent = tf.parent.relative_to(repo_root).as_posix()
         _assert(rel in covered_files or parent in covered_dirs, f"test file not covered by chunks: {rel}")
+    _assert("devtools" in covered_dirs or "devtools/devtools_tests.blood" in covered_files, "devtools tests must be covered by plan_workspace_chunks")
+    _assert("engine/page/devtools/router_tests.blood" in covered_files or "engine/page" in covered_dirs, "engine/page/devtools/router_tests.blood must be covered by plan_workspace_chunks")
+
+
+def test_devtools_static_and_kept_fault_injection() -> None:
+    def make_tree(root: pathlib.Path, core_js: str, elements_js: str, kept_has_dt: bool = True) -> None:
+        for rel in (
+            "devtools/registry.blood", "devtools/router.blood", "devtools/ui/parts.blood",
+            "devtools/ui/settings.blood", "devtools/ui/console.blood", "devtools/ui/network.blood",
+            "engine/page/devtools/router.blood", "engine/page/devtools/dom.blood", "engine/page/devtools/styles.blood",
+        ):
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text('const X: str = r##""##\n', encoding="utf-8")
+        (root / "engine/package.blood").write_text("caps: []\n", encoding="utf-8")
+        (root / "engine/page/protocol.blood").write_text("pub const TOOLS_PROTO_VER: u32 = 1\n", encoding="utf-8")
+        (root / "devtools/prefs.blood").write_text("const DEVTOOLS_FORMAT: u8 = 1\n", encoding="utf-8")
+        (root / "devtools/ui/core.blood").write_text(f"<script>{core_js}</script>\n", encoding="utf-8")
+        (root / "devtools/ui/elements.blood").write_text(f'const PART_ELEMENTS: str = r##"{elements_js}"##\n', encoding="utf-8")
+        (root / "profile").mkdir(parents=True, exist_ok=True)
+        dt_line = "assert DEVTOOLS_FORMAT == 1\n" if kept_has_dt else ""
+        (root / "profile/kept_tests.blood").write_text(
+            'assert is_read<Vec<(net.Cookie, i64)>>("00")\n'
+            'assert is_read<Vec<(net.Cookie, i64, str)>>("00")\n'
+            'assert (CACHE_FORMAT, DB_FORMAT, FILE_FORMAT, SERVICE_FORMAT) == (1, 1, 1, 3)\n'
+            + dt_line,
+            encoding="utf-8",
+        )
+
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        make_tree(root, "x" * 36_864, "const ok = 1;")
+        ok, details, _bugs, _m = evaluate_devtools_static(root)
+        _assert(not ok and any("35 KB" in d for d in details), f"36 KB core.blood must fail: {details}")
+
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        make_tree(root, "const ok = 1;", "el.innerHTML = 'bad';")
+        ok, details, _bugs, _m = evaluate_devtools_static(root)
+        _assert(not ok and any("innerHTML" in d for d in details), f"innerHTML sink must fail: {details}")
+
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        make_tree(root, "const ok = 1;", "const ok = 1;", kept_has_dt=False)
+        ok, details, _bugs, _m = check_persistence_tree(root)
+        _assert(not ok and any("DEVTOOLS_FORMAT" in d for d in details), f"missing DEVTOOLS_FORMAT in kept_tests.blood must fail: {details}")
 
 
 def run_all_self_tests() -> int:
@@ -282,6 +329,7 @@ def run_all_self_tests() -> int:
         ("crawl_parity_and_agent_gates", test_crawl_parity_and_agent_gates),
         ("conformance_and_html5lib_parser", test_conformance_and_html5lib_parser),
         ("png_diff_and_sanitizer_parser", test_png_diff_and_sanitizer_parser),
+        ("devtools_static_and_kept_fault_injection", test_devtools_static_and_kept_fault_injection),
     ]
     failed = 0
     for name, fn in tests:

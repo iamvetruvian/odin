@@ -1,0 +1,23 @@
+/// Registry of lazy-loaded `about:devtools` UI modules fetched on demand via `tools.core.part`.
+namespace odin.devtools
+
+/// Returns the JS source string for a lazy DevTools module, or `None` if unknown.
+pub fn part_source(name: str) -> Option<str> {
+    match name {
+        "elements" => .Some(PART_ELEMENTS)
+        "console" => .Some(PART_CONSOLE)
+        "network" => .Some(PART_NETWORK)
+        "settings" => .Some(PART_SETTINGS)
+        _ => .None
+    }
+}
+
+/// Byte length of the inline `<script>` body inside `CORE_HTML` (hard cap: 35 KB).
+pub fn core_js_len() -> u64 {
+    let start_tag = "<script>"
+    let end_tag = "</script>"
+    let a = CORE_HTML.find(start_tag) ?? return 0
+    let from = a + start_tag.len()
+    let b = CORE_HTML[from..].find(end_tag) ?? return 0
+    b
+}

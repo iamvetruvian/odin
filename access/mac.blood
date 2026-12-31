@@ -114,6 +114,7 @@ fn Access.parts(a: Access, b: odin.Browser, p: desk.Place) -> Vec<desk.Place> {
     if p.page == 0 {
         let out = if a.sight.face == 0 { [] } else { a.parts(b, desk.Place { page: a.sight.face, item: page.FIRST_ITEM }) }
         if a.sight.shown != 0 { out.push(desk.Place { page: a.sight.shown, item: page.FIRST_ITEM }) }
+        if a.sight.tools != 0 { out.push(desk.Place { page: a.sight.tools, item: page.FIRST_ITEM }) }
         return out
     }
     if p.piece != 0 { return [] }
@@ -457,7 +458,7 @@ fn Access.answer_asks(mut a: Access, mut b: odin.Browser) needs { odin.Machine }
 
 /// Whether the pages that show have yet to say what is on them, which they get a moment for.
 priv fn Access.waits_for_trees(mut a: Access, b: odin.Browser) -> bool needs { std.sys.Clock } {
-    for number in [a.sight.face, a.sight.shown] {
+    for number in [a.sight.face, a.sight.shown, a.sight.tools] {
         if a.tree(number) is .Some(i) && !a.trees[i].is_there && std.sys.Clock.now() < a.trees[i].asked_at + PATIENCE {
             a.question.until = a.trees[i].asked_at + PATIENCE
             return true

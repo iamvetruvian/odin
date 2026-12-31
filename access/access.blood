@@ -29,6 +29,13 @@ pub struct Sight {
     pub above: i32 = 0
     /// VoiceOver or Narrator is on, or something like them that wants to hear all the time what happens. Linux doesn't tell.
     pub is_read: bool = false
+    /// Docked `about:devtools` page exposed as the 3rd window child (0 when closed or undocked).
+    pub tools: u32 = 0
+    pub tools_x: f32 = 0.0
+    pub tools_y: f32 = 0.0
+    pub tools_w: f32 = 0.0
+    pub tools_h: f32 = 0.0
+    pub tools_zoom: f32 = 1.0
 }
 
 pub struct Access {
@@ -291,6 +298,11 @@ priv fn Access.look(mut a: Access, mut b: odin.Browser, sight: Sight) needs { od
             if was.shown != 0 { a.tell(.Window, "Object", "ChildrenChanged", "remove", 1, 0, .Thing(.Item(was.shown, page.FIRST_ITEM))) }
             if sight.shown != 0 { a.tell(.Window, "Object", "ChildrenChanged", "add", 1, 0, .Thing(.Item(sight.shown, page.FIRST_ITEM))) }
         }
+        if was.tools != sight.tools {
+            let slot: i32 = if sight.shown != 0 { 2 } else { 1 }
+            if was.tools != 0 { a.tell(.Window, "Object", "ChildrenChanged", "remove", slot, 0, .Thing(.Item(was.tools, page.FIRST_ITEM))) }
+            if sight.tools != 0 { a.tell(.Window, "Object", "ChildrenChanged", "add", slot, 0, .Thing(.Item(sight.tools, page.FIRST_ITEM))) }
+        }
         if was.title != sight.title { a.tell(.Window, "Object", "PropertyChange", "accessible-name", 0, 0, .Text(sight.title.clone())) }
         if was.is_active != sight.is_active {
             a.tell(.Window, "Window", if sight.is_active { "Activate" } else { "Deactivate" }, "", 0, 0, .Text(sight.title.clone()))
@@ -300,13 +312,14 @@ priv fn Access.look(mut a: Access, mut b: odin.Browser, sight: Sight) needs { od
     if a.is_seen {
         let there = b.all_in(sight.face)
         there.append_move(b.all_in(sight.shown))
+        if sight.tools != 0 { there.append_move(b.all_in(sight.tools)) }
         for t in a.trees {
             if there.contains(t.page) { continue }
             if b.has_page(t.page) { b.send(t.page, .Access(.Watch(false))) }
             if a.window != 0 { a.orders.push(.Gone { id: a.window, page: t.page, items: [] }) }
         }
         a.trees.retain({ t => there.contains(t.page) })
-        for n in [sight.face, sight.shown] { if n != 0 { a.know(mut b, n) } }
+        for n in [sight.face, sight.shown, sight.tools] { if n != 0 { a.know(mut b, n) } }
     }
     a.tell_focus(b)
 }
@@ -384,9 +397,15 @@ pub fn Access.hear_page(mut a: Access, mut b: odin.Browser, number: u32, move ne
             let i = a.tree(number) ?? return a.found(mut b, .None)
             let inner: Option<u32> = if a.trees[i].at(item) is .Some(found) { page_in(b, number, found) } else { .None }
             if inner is .Some(n) { return a.ask(mut b, n, .At { ask: a.question.ask + 1, x, y }) }
-            // Where the interface has nothing the page is seen.
-            if number == a.sight.face && item == page.FIRST_ITEM && a.sight.shown != 0 {
-                return a.ask(mut b, a.sight.shown, .At { ask: a.question.ask + 1, x: (a.question.x - a.sight.side) / a.sight.zoom, y: (a.question.y - a.sight.top) / a.sight.zoom })
+            // Where the interface has nothing, check docked DevTools first, then the inspected page.
+            if number == a.sight.face && item == page.FIRST_ITEM {
+                if a.sight.tools != 0 && a.question.x >= a.sight.tools_x && a.question.x < a.sight.tools_x + a.sight.tools_w && a.question.y >= a.sight.tools_y && a.question.y < a.sight.tools_y + a.sight.tools_h {
+                    let tz = if a.sight.tools_zoom > 0.0 { a.sight.tools_zoom } else { 1.0 }
+                    return a.ask(mut b, a.sight.tools, .At { ask: a.question.ask + 1, x: (a.question.x - a.sight.tools_x) / tz, y: (a.question.y - a.sight.tools_y) / tz })
+                }
+                if a.sight.shown != 0 {
+                    return a.ask(mut b, a.sight.shown, .At { ask: a.question.ask + 1, x: (a.question.x - a.sight.side) / a.sight.zoom, y: (a.question.y - a.sight.top) / a.sight.zoom })
+                }
             }
             a.question.item = .Item(number, item)
             a.question.letter = letter
@@ -409,7 +428,7 @@ fn Access.inside(a: Access, b: odin.Browser, x: Thing) -> Vec<Thing> {
     match x {
         .Nothing => []
         .App => [.Window]
-        .Window => [Thing.Item(n, page.FIRST_ITEM) for n in [a.sight.face, a.sight.shown] if n != 0]
+        .Window => [Thing.Item(n, page.FIRST_ITEM) for n in [a.sight.face, a.sight.shown, a.sight.tools] if n != 0]
         .Item(number, id) => {
             let i = a.tree(number) ?? return []
             if a.trees[i].at(id) is .Some(item) && item.frame.is_some() { return if page_in(b, number, item) is .Some(n) { [.Item(n, page.FIRST_ITEM)] } else { [] } }
@@ -433,7 +452,7 @@ fn Access.parent(a: Access, b: odin.Browser, x: Thing) -> (Thing, i32) {
     match x {
         .Nothing | .App => (.Nothing, -1)
         .Window => (.App, 0)
-        .Item(number, page.FIRST_ITEM) => match a.around(b, number) { .Nothing => (.Window, if number == a.sight.face { 0 } else { 1 }), up => (up, 0) }
+        .Item(number, page.FIRST_ITEM) => match a.around(b, number) { .Nothing => (.Window, if number == a.sight.face { 0 } else if number == a.sight.shown { 1 } else if a.sight.shown != 0 { 2 } else { 1 }), up => (up, 0) }
         .Item(number, id) => {
             let i = a.tree(number) ?? return (.Nothing, -1)
             let (up, place) = a.trees[i].up.get_cloned(id) ?? return (.Nothing, -1)
@@ -459,7 +478,7 @@ priv fn Thing.at_path(path: str) -> Thing {
 }
 
 priv fn Access.has_item(a: Access, number: u32, id: u64) -> bool {
-    id == page.FIRST_ITEM && (number == a.sight.face || number == a.sight.shown) || a.tree(number) is .Some(i) && a.trees[i].items.contains(id)
+    id == page.FIRST_ITEM && (number == a.sight.face || number == a.sight.shown || number == a.sight.tools) || a.tree(number) is .Some(i) && a.trees[i].items.contains(id)
 }
 
 /// A reference to something: the name of its program, and its path there.
@@ -525,11 +544,17 @@ fn Access.area_around(mut a: Access, mut b: odin.Browser, number: u32, parts: Ve
     let q = a.take_answer()?
     let r = q.area ?? return .Some(.None)
     if a.is_in_face(b, number) { return .Some(.Some(r)) }
+    if a.is_in_tools(b, number) {
+        let tz = if a.sight.tools_zoom > 0.0 { a.sight.tools_zoom } else { 1.0 }
+        return .Some(.Some(page.ItemArea { x: r.x * tz + a.sight.tools_x, y: r.y * tz + a.sight.tools_y, width: r.width * tz, height: r.height * tz }))
+    }
     let z = a.sight.zoom
     .Some(.Some(page.ItemArea { x: r.x * z + a.sight.side, y: r.y * z + a.sight.top, width: r.width * z, height: r.height * z }))
 }
 
 priv fn Access.is_in_face(a: Access, b: odin.Browser, number: u32) -> bool { b.all_in(a.sight.face).contains(number) }
+
+priv fn Access.is_in_tools(a: Access, b: odin.Browser, number: u32) -> bool { a.sight.tools != 0 && b.all_in(a.sight.tools).contains(number) }
 
 /// What is at a point of the window. Nothing as long as nobody knows.
 fn Access.look_at(mut a: Access, mut b: odin.Browser, x: f32, y: f32) -> Option<(Thing, Option<u32>)> needs { odin.Machine } {

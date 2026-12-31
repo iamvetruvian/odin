@@ -5,7 +5,7 @@ fn Browser.obey(mut b: Browser, number: u32, move x: Letter) needs { Machine } {
     let i = b.page(number) ?? return
     if b.pages[i].in_parts.size != 0 && !(x.message is .SavePart { at, .. } && at != 0) { b.pages[i].in_parts = InParts {} }
     if x.message is .WantsSheet { return b.stand(number) }
-    if b.pages[i].role is .Interface(_) | .Plugin { return b.serve_trusted(number, move x) }
+    if b.pages[i].role is .Interface(_) | .Plugin | .Tools(_) { return b.serve_trusted(number, move x) }
     if b.pages[i].role is .Service(worker) { return b.obey_service(number, worker, move x) }
     if b.sleeper(number) is .Some(top) { return b.obey_sleeper(top, number, move x) }
     // A page without a document has nothing to ask for, and one that was replaced has nothing left to say.
@@ -290,7 +290,7 @@ priv fn Browser.obey_anywhere(mut b: Browser, number: u32, move message: page.Ou
         .SocketClose { id: socket, code, reason } => b.net.close_socket(number, socket, code, reason)
         .Call { id: call, wish } => b.hear_call(number, call, wish)
         .Reply { id: run, reply } => b.hear_reply(number, run, reply)
-        .Tools { id, text } => b.hear_tools(number, id, text)
+        .Tools { id, reply } => b.hear_tools_reply(number, id, reply)
         .Traced { from, to } => if b.top_of(number) is .Some((_, id)) && b.tab(id) is .Some(t) && b.tabs[t].traces.len() < 1000 { b.tabs[t].traces.insert(cut(from, MAX_TITLE), one_line(cut(to, 1000))) }
         .Event { name, text } => driver.note(mut b, number, "", .Says { name, text })
         .Gone(why) => b.lose_page(number, why)
@@ -348,8 +348,10 @@ priv fn Browser.hear_console(mut b: Browser, number: u32, m: page.Message) {
     let m = page.Message { text: cut(m.text, 100_000), url: cut(m.url, MAX_TITLE), calls: cut(m.calls, 20_000), elsewhere, ..m.clone() }
     // Requests that failed are told anyway.
     if m.level is .Error && !elsewhere && !m.text.starts_with("Failed to load ") { b.tabs[t].note(console_line(m)) }
+    if m.level is .Error { b.tabs[t].tools_errors = b.tabs[t].tools_errors.saturating_add(1) }
+    else if m.level is .Warning { b.tabs[t].tools_warnings = b.tabs[t].tools_warnings.saturating_add(1) }
     b.tabs[t].say(m)
-    b.stir(t, NEW_CONSOLE)
+    b.stir_bits(t, page.DIRTY_CONSOLE)
 }
 
 /// `Out.Caret`. The page around a frame knows where that is.
@@ -393,16 +395,39 @@ priv fn Browser.serve_trusted(mut b: Browser, number: u32, move x: Letter) needs
         .Console(m) => if m.level is .Error { b.news.push(.Notice("${b.plugin_name(number)}: ${cut(m.text, 2000)}")) }
         .Ask { id, text } => {
             let asked = Params { all: std.json.Value.parse(text) ?? std.json.Value.Null }
-            if id == 0 { return b.hear_plugin(number, asked) }
+            if id == 0 {
+                if b.page(number) is .Some(i) && b.pages[i].role is .Tools(_) { return }
+                return b.hear_plugin(number, asked)
+            }
             let run = b.take_number()
             b.asks.push((run, number, id))
             let name = asked.text("name") ?? ""
             let params = Params { all: asked.all.get("params") ?? std.json.Value.Null }
-            // `data` is what the developer tools say. "Clear" has a field of that name, too.
-            if name.starts_with("ui.") { b.news.push(.Asked { page: number, id: run, name, params: params.all.encode() }) }
-            else if params.flag("data") && b.page(number) is .Some(i) && b.pages[i].role is .Interface(_) { b.run_tools(run, name, params) }
+            let role = if b.page(number) is .Some(i) { b.pages[i].role } else { Role.Nobody }
+            if role is .Tools(window) {
+                if name.starts_with("tools.") { b.run_tools_rpc(run, window, name, params) }
+                else if name.starts_with("ui.tools.") { b.news.push(.Asked { page: number, id: run, name, params: params.all.encode() }) }
+                else { b.told(run, "{\"error\":\"Not allowed from about:devtools\"}") }
+            } else if name.starts_with("ui.") { b.news.push(.Asked { page: number, id: run, name, params: params.all.encode() }) }
             else if name == "command" { b.add_command(run, number, params) }
             else { b.run_as(run, name, params.all.encode()) }
+        }
+        .AskBinary { id, text } => {
+            if id == 0 { return }
+            let run = b.take_number()
+            b.asks.push((run, number, id))
+            let _ = b.tools_asks_binary.insert(run)
+            let i = b.page(number) ?? return b.told_bytes(run, [], "This page is gone")
+            let .Tools(window) = b.pages[i].role else {
+                return b.told_bytes(run, [], "Binary RPC is restricted to about:devtools")
+            }
+            if text.len() > 1024 * 1024 {
+                return b.told_bytes(run, [], "Binary RPC request exceeds 1 MiB")
+            }
+            let asked = Params { all: std.json.Value.parse(text) ?? std.json.Value.Null }
+            let name = asked.text("name") ?? ""
+            let params = Params { all: asked.all.get("params") ?? std.json.Value.Null }
+            b.run_tools_binary(run, window, name, params)
         }
         .Gone(why) => b.lose_page(number, why)
         _ => {}
@@ -729,7 +754,8 @@ fn Browser.note(mut b: Browser, id: u32, text: str) {
     let t = b.tab(id) ?? return
     b.tabs[t].note(text)
     b.tabs[t].say(page.Message { level: .Warning, text: text.clone(), url: "", line: 0, column: 0 })
-    b.stir(t, NEW_CONSOLE)
+    b.tabs[t].tools_warnings += 1
+    b.stir_bits(t, page.DIRTY_CONSOLE)
 }
 
 /// A file was saved, which is nothing for the console.
@@ -820,7 +846,7 @@ priv fn Browser.show_picture(mut b: Browser, number: u32) needs { std.sys.Clock 
     let is_same = slid.is_none() && parts.is_empty() && !is_other && b.pages[i].coast.by == by && !box_is_new
     // Also with nothing new its window may still have the last one to draw, and once we answer the page paints over that.
     if is_same && !(b.pages[i].role is .Tab(id) && b.is_up(id)) || b.pages[i].role is .Tab(id) && b.tab(id) is .Some(t) && !b.has_window(t) { return b.painted(number) }
-    if !(b.pages[i].role is .Interface(_) || b.pages[i].role is .Tab(id) && b.is_up(id)) {
+    if !(b.pages[i].role is .Interface(_) | .Tools(_) || b.pages[i].role is .Tab(id) && b.is_up(id)) {
         if b.pages[i].role is .Tab(_) { b.pages[i].pack_at = std.sys.Clock.now() + PACKED_AFTER }
         b.painted(number)
     }

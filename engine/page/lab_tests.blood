@@ -540,8 +540,15 @@ fn Lab.hear(mut l: Lab) {
                 l.data = data
             }
             .Ask { id, text } => l.said.push("ask $id $text")
+            .AskBinary { id, text } => l.said.push("ask_binary $id $text")
             .Access(news) => l.told.push(news)
-            .Tools { id, text } => l.tools.push((id, text))
+            .Tools { id, reply } => match reply {
+                .Json(text) => l.tools.push((id, text))
+                .Dirty(bits) => l.tools.push((id, "dirty:$bits"))
+                .Ok => l.tools.push((id, "{}"))
+                .Err(e) => l.tools.push((id, "{\"error\":${std.json.Value.Str(e).encode()}}"))
+                .Bytes(b) => l.tools.push((id, "bytes:${b.len()}"))
+            }
             .Took { ask, used } => l.said.push("took $ask ${if used is .Some(x) { "$x" } else { "soon" }}")
             .Cursor { look, own, at } => l.pointer = "${css.Cursor.name(look.to_u64())} ${own.across}x${if own.across == 0 { 0 } else { own.pixels.len() / own.across.to_u64() }} at ${at.0} ${at.1}"
             .Zooms(by) => l.said.push("zooms $by")
@@ -6500,6 +6507,18 @@ test "the interface talks to the browser" {
     l.run(100.0)
     assert l.said.contains("ask 0 {\"reply\":9,\"result\":4}")
     assert l.log() == "tabs 3\nok [1]\nThere is no command no"
+}
+
+test "odin.runBinary round-trips Uint8Array and rejects errors, and is hidden from untrusted pages" {
+    let l = lab_of([("about:devtools", "<script>odin.runBinary('tools.core.ping_binary', { n: 3 }).then(b => console.log('len', b.length, b[0], b[1], b[2], b instanceof Uint8Array)); odin.runBinary('bad').catch(e => console.log('err', e.message))</script>")], Opening { trusted: true, ..Opening.blank() })
+    l.run(100.0)
+    assert l.said.contains("ask_binary 1 {\"name\":\"tools.core.ping_binary\",\"params\":{\"n\":3}}")
+    l.p.hear(.ToldBytes { id: 1, data: [7, 8, 9], error: "" }, l.now)
+    l.p.hear(.ToldBytes { id: 2, data: [], error: "Denied" }, l.now)
+    l.run(100.0)
+    assert l.log() == "len 3 7 8 9 true\nerr Denied"
+    let u = played("<script>console.log(typeof odin)</script>")
+    assert u.log() == "undefined"
 }
 
 test "finding text goes from place to place" {

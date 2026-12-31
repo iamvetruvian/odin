@@ -215,7 +215,19 @@ fn serve_session(args: [str]) -> u8 needs { ui.Desk, std.sys.Unix, std.tasks.Tas
         b.host.last = std.sys.Clock.now()
         while !b.is_through() {
             for n in b.wait([], .Some(b.idles_until())) {
-                if n is .Opens(id) { ui.show(mut b, id, { _, move n => .Some(n) }) catch { window.NoDisplay { why } => b.stay_in(why) } }
+                if n is .Opens(id) {
+                    match try ui.open_show(id) {
+                        .Ok(r) => {
+                            let go = true
+                            while go {
+                                let news = r.wait(mut b)
+                                go = r.step(mut b, move news)
+                            }
+                            r.finish(mut b)
+                        }
+                        .Err(window.NoDisplay { why }) => b.stay_in(why)
+                    }
+                }
             }
         }
         b.ends_all = true
@@ -226,6 +238,8 @@ fn serve_session(args: [str]) -> u8 needs { ui.Desk, std.sys.Unix, std.tasks.Tas
 // --- In the browser -----------------------------------------------------------------------------
 
 pub fn Browser.look_at(mut b: Browser, fd: i32) { b.host.input = fd }
+
+pub fn Browser.is_host_fd(b: Browser, fd: i32) -> bool { fd >= 0 && fd == b.host.input }
 
 /// When a session ends that nobody uses. One with a window stays.
 pub fn Browser.idles_until(b: Browser) -> u64 { if b.options.window || b.host.listener < 0 || b.host.guests.any({ g => g.script.is_some() }) { std.u64.MAX } else { b.host.last + IDLE } }

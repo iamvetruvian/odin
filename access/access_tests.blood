@@ -297,3 +297,57 @@ test "AT-SPI recognizes embedded content unless the author gives it another role
     x.traits.push(("xml-roles", "image"))
     assert role_number(x) == 27
 }
+
+@target(os: "linux")
+test "docked DevTools is exposed as the 3rd window child with offset and zoom hit-testing" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, odin.Sockets, odin.Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        let a = Access.new(odin.window.Bus.new(-1))
+        a.is_known = true
+        a.is_seen = true
+        a.bus = odin.window.Bus.new(1000)
+        a.bus.is_open = true
+        odin.with_lab(true) { mut b =>
+            let (_, shown) = b.pretend_tab("https://a.example/")
+            let win = b.tabs[0].window
+            let face = b.pretend(.Interface(win), 0, "about:interface")
+            let tools = b.pretend(.Tools(win), 0, "about:devtools")
+            let sight = Sight {
+                face, shown, tools,
+                width: 1200.0, height: 800.0, side: 0.0, top: 64.0, zoom: 1.0,
+                tools_x: 800.0, tools_y: 64.0, tools_w: 400.0, tools_h: 736.0, tools_zoom: 2.0,
+            }
+            a.work(mut b, sight)
+            assert a.trees.any({ t => t.page == tools })
+            assert b.sent(tools).any({ m => m is .Access(.Watch(true)) })
+            a.bus.inbox.push_bytes(a.bus.outbox)
+            a.bus.outbox.clear()
+            let signals = a.bus.digest() ?? []
+            assert signals.any({ m => let g = m.given(); m.name == "ChildrenChanged" && g.text() == "add" })
+            // Hit-testing inside docked DevTools translates coordinates by tools_x/y and tools_zoom.
+            let ft = Tree.new(face, 0)
+            let _ = ft.take([item(1, "page", "", [])])
+            ft.is_there = true
+            a.trees.retain({ t => t.page != face })
+            a.trees.push(move ft)
+            a.question = Question { ask: 5, page: face, is_asked: true, x: 900.0, y: 164.0 }
+            let _ = b.sent(tools)
+            a.hear_page(mut b, face, .There { ask: 5, item: 1, letter: .None, x: 900.0, y: 164.0 })
+            let routed = b.sent(tools)
+            assert routed.any({ m => m is .Access(.At { ask: 6, x, y }) && x == 50.0 && y == 50.0 })
+        }
+    } }
+}
+
+test "undocked DevTools window exposes its tools page as Sight.face with shown 0" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, odin.Sockets, odin.Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        let a = Access.new(odin.window.Bus.new(-1))
+        a.is_known = true
+        a.is_seen = true
+        odin.with_lab(true) { mut b =>
+            let tools = b.pretend(.Tools(b.front()), 0, "about:devtools")
+            a.work(mut b, Sight { face: tools, shown: 0, tools: 0, width: 960.0, height: 680.0 })
+            assert a.sight.face == tools && a.sight.shown == 0 && a.sight.tools == 0
+            assert a.trees.any({ t => t.page == tools })
+        }
+    } }
+}

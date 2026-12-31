@@ -1,0 +1,283 @@
+/// Capability-advertised Domain Registry for Odin DevTools.
+/// Future browser features register additively by adding a `Cap` bit, a `DomainSpec`
+/// entry in `registered_domains()`, a domain file in `devtools/domains/`, and a lazy
+/// UI module in `devtools/ui/`. Unset bits stay completely hidden from the shell.
+namespace odin
+
+/// Feature capability bits grouped in `[u64; 4]` (256 slots) so future additions
+/// never break packed `Capabilities` layout.
+@derive(Copy, Eq)
+pub enum Cap {
+    Core            // 0  SPEC-01
+    Dom             // 1  SPEC-01/02
+    Css             // 2  SPEC-01/03
+    Console         // 3  SPEC-01/04
+    Network         // 4  SPEC-01/05
+    LayoutOverlay   // 5  SPEC-03
+    Fonts           // 6  SPEC-03
+    NetworkThrottle // 7  SPEC-05
+    AdblockInspect  // 8  SPEC-05
+    Sources         // 9  SPEC-06
+    DebuggerJs      // 10 SPEC-06
+    DebuggerWasm    // 11 SPEC-06
+    Overrides       // 12 SPEC-06
+    Search          // 13 SPEC-06
+    Changes         // 14 SPEC-06
+    Snippets        // 15 SPEC-06
+    Storage         // 16 SPEC-07
+    Cookies         // 17 SPEC-07
+    IndexedDb       // 18 SPEC-07
+    CacheStorage    // 19 SPEC-07
+    Opfs            // 20 SPEC-07
+    ServiceWorkers  // 21 SPEC-07
+    Workers         // 22 SPEC-07
+    Locks           // 23 SPEC-07
+    BfCache         // 24 SPEC-07
+    Frames          // 25 SPEC-07
+    Emulation       // 26 SPEC-08
+    Sensors         // 27 SPEC-08
+    Rendering       // 28 SPEC-08
+    Accessibility   // 29 SPEC-09
+    Audit           // 30 SPEC-09
+    Perf            // 31 SPEC-10
+    PerfMonitor     // 32 SPEC-10
+    HeapProfiler    // 33 SPEC-11
+    EventListeners  // 34 SPEC-12
+    DomBreakpoints  // 35 SPEC-12
+    XhrBreakpoints  // 36 SPEC-12
+    Security        // 37 SPEC-13
+    Coverage        // 38 SPEC-14
+    CssOverview     // 39 SPEC-14
+    Issues          // 40 SPEC-14
+    Animations      // 41 SPEC-15
+    Layers          // 42 SPEC-16
+    Media           // 43 SPEC-17
+    WebAudio        // 44 SPEC-17
+    WebRtc          // 45 SPEC-17
+    WebGl           // 46 SPEC-17
+    LinearMemory    // 47 SPEC-18
+    WebAuthn        // 48 SPEC-19
+    Autofill        // 49 SPEC-19
+    Recorder        // 50 SPEC-20
+    ProtocolMonitor // 51 SPEC-20
+    McpBridge       // 52 SPEC-20
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub struct CapMask {
+    pub w0: u64 = 0
+    pub w1: u64 = 0
+    pub w2: u64 = 0
+    pub w3: u64 = 0
+}
+
+priv fn cap_index(c: Cap) -> u64 {
+    match c {
+        .Core => 0, .Dom => 1, .Css => 2, .Console => 3, .Network => 4,
+        .LayoutOverlay => 5, .Fonts => 6, .NetworkThrottle => 7, .AdblockInspect => 8,
+        .Sources => 9, .DebuggerJs => 10, .DebuggerWasm => 11, .Overrides => 12,
+        .Search => 13, .Changes => 14, .Snippets => 15, .Storage => 16,
+        .Cookies => 17, .IndexedDb => 18, .CacheStorage => 19, .Opfs => 20,
+        .ServiceWorkers => 21, .Workers => 22, .Locks => 23, .BfCache => 24,
+        .Frames => 25, .Emulation => 26, .Sensors => 27, .Rendering => 28,
+        .Accessibility => 29, .Audit => 30, .Perf => 31, .PerfMonitor => 32,
+        .HeapProfiler => 33, .EventListeners => 34, .DomBreakpoints => 35, .XhrBreakpoints => 36,
+        .Security => 37, .Coverage => 38, .CssOverview => 39, .Issues => 40,
+        .Animations => 41, .Layers => 42, .Media => 43, .WebAudio => 44,
+        .WebRtc => 45, .WebGl => 46, .LinearMemory => 47, .WebAuthn => 48,
+        .Autofill => 49, .Recorder => 50, .ProtocolMonitor => 51, .McpBridge => 52,
+    }
+}
+
+@overflow(wrap)
+priv fn cap_word_bit(c: Cap) -> (u64, u64) {
+    let i = cap_index(c)
+    (i / 64, 1u64 << (i % 64))
+}
+
+@overflow(wrap)
+pub fn CapMask.empty() -> CapMask { CapMask {} }
+
+@overflow(wrap)
+pub fn CapMask.with(m: CapMask, c: Cap) -> CapMask {
+    let (w, bit) = cap_word_bit(c)
+    let (w0, w1, w2, w3) = (m.w0, m.w1, m.w2, m.w3)
+    match w {
+        0 => w0 |= bit
+        1 => w1 |= bit
+        2 => w2 |= bit
+        3 => w3 |= bit
+        _ => {}
+    }
+    CapMask { w0, w1, w2, w3 }
+}
+
+@overflow(wrap)
+pub fn CapMask.has(m: CapMask, c: Cap) -> bool {
+    let (w, bit) = cap_word_bit(c)
+    match w {
+        0 => (m.w0 & bit) != 0
+        1 => (m.w1 & bit) != 0
+        2 => (m.w2 & bit) != 0
+        3 => (m.w3 & bit) != 0
+        _ => false
+    }
+}
+
+@overflow(wrap)
+pub fn CapMask.has_all(m: CapMask, req: CapMask) -> bool {
+    (m.w0 & req.w0) == req.w0
+        && (m.w1 & req.w1) == req.w1
+        && (m.w2 & req.w2) == req.w2
+        && (m.w3 & req.w3) == req.w3
+}
+
+/// Advertised by the browser process to `about:devtools` via `tools.core.manifest`.
+@derive(bind.Pack)
+pub struct Capabilities {
+    pub proto_ver: u32
+    pub w0: u64 = 0
+    pub w1: u64 = 0
+    pub w2: u64 = 0
+    pub w3: u64 = 0
+    pub domains: Vec<(str, u16)>
+    pub is_private: bool
+}
+
+@overflow(wrap)
+pub fn Capabilities.set(mut c: Capabilities, cap: Cap) {
+    let (w, bit) = cap_word_bit(cap)
+    match w {
+        0 => c.w0 |= bit
+        1 => c.w1 |= bit
+        2 => c.w2 |= bit
+        3 => c.w3 |= bit
+        _ => {}
+    }
+}
+
+@overflow(wrap)
+pub fn Capabilities.has(c: Capabilities, cap: Cap) -> bool {
+    let (w, bit) = cap_word_bit(cap)
+    match w {
+        0 => (c.w0 & bit) != 0
+        1 => (c.w1 & bit) != 0
+        2 => (c.w2 & bit) != 0
+        3 => (c.w3 & bit) != 0
+        _ => false
+    }
+}
+
+@overflow(wrap)
+pub fn Capabilities.has_all(c: Capabilities, req: CapMask) -> bool {
+    (c.w0 & req.w0) == req.w0
+        && (c.w1 & req.w1) == req.w1
+        && (c.w2 & req.w2) == req.w2
+        && (c.w3 & req.w3) == req.w3
+}
+
+@derive(Copy, Eq)
+pub enum Slot {
+    MainPanel
+    Drawer
+    ElementsSidebar
+    AppSection
+    RenderToggle
+    StatusPill
+}
+
+priv fn slot_index(s: Slot) -> u64 {
+    match s {
+        .MainPanel => 0
+        .Drawer => 1
+        .ElementsSidebar => 2
+        .AppSection => 3
+        .RenderToggle => 4
+        .StatusPill => 5
+    }
+}
+
+priv fn slot_name(s: Slot) -> str {
+    match s {
+        .MainPanel => "main"
+        .Drawer => "drawer"
+        .ElementsSidebar => "elements_sidebar"
+        .AppSection => "app_section"
+        .RenderToggle => "render_toggle"
+        .StatusPill => "status_pill"
+    }
+}
+
+/// Declarative registration entry for a DevTools panel, drawer, or section.
+pub struct DomainSpec {
+    pub id: str
+    pub title: str
+    pub slot: Slot
+    pub needs_caps: CapMask
+    pub lazy_module: str
+    pub order: u16
+    pub default_visible: bool
+    pub shortcut: str
+}
+
+/// Active `SPEC-01` registered surfaces. Later specs append entries here additively.
+pub fn registered_domains() -> Vec<DomainSpec> {
+    [
+        DomainSpec {
+            id: "elements", title: "Elements", slot: .MainPanel,
+            needs_caps: CapMask.empty().with(.Dom), lazy_module: "elements",
+            order: 10, default_visible: true, shortcut: "Ctrl+Shift+C",
+        },
+        DomainSpec {
+            id: "console", title: "Console", slot: .MainPanel,
+            needs_caps: CapMask.empty().with(.Console), lazy_module: "console",
+            order: 20, default_visible: true, shortcut: "Ctrl+Shift+J",
+        },
+        DomainSpec {
+            id: "network", title: "Network", slot: .MainPanel,
+            needs_caps: CapMask.empty().with(.Network), lazy_module: "network",
+            order: 30, default_visible: true, shortcut: "",
+        },
+        DomainSpec {
+            id: "drawer-console", title: "Console", slot: .Drawer,
+            needs_caps: CapMask.empty().with(.Console), lazy_module: "console",
+            order: 10, default_visible: true, shortcut: "Escape",
+        },
+    ]
+}
+
+/// Capabilities currently implemented by this Odin build.
+pub fn Browser.devtools_capabilities(b: Browser) -> Capabilities {
+    let caps = Capabilities {
+        proto_ver: page.TOOLS_PROTO_VER,
+        domains: [("core", 1), ("dom", 1), ("styles", 1), ("console", 1), ("network", 1)],
+        is_private: b.is_private(),
+    }
+    for c in [Cap.Core, Cap.Dom, Cap.Css, Cap.Console, Cap.Network] { caps.set(c) }
+    caps
+}
+
+/// Filters registered domains by `caps` and returns deterministic JSON sorted by `(slot, order)`.
+pub fn manifest_domains_json(caps: Capabilities) -> str {
+    let shown: Vec<DomainSpec> = []
+    for d in move registered_domains() {
+        if caps.has_all(d.needs_caps) { shown.push(move d) }
+    }
+    js.sort_by(mut shown, { a, b =>
+        let sa = slot_index(a.slot)
+        let sb = slot_index(b.slot)
+        if sa != sb { sa.cmp(sb) } else { a.order.cmp(b.order) }
+    })
+    let out: Vec<str> = []
+    for d in shown {
+        out.push("{\"id\":${json_str(d.id)},\"title\":${json_str(d.title)},\"slot\":${json_str(slot_name(d.slot))},\"module\":${json_str(d.lazy_module)},\"order\":${d.order},\"defaultVisible\":${d.default_visible},\"shortcut\":${json_str(d.shortcut)}}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+pub fn Capabilities.to_json(c: Capabilities) -> str {
+    let doms = ["[${json_str(d.0)},${d.1}]" for d in c.domains]
+    "{\"protoVer\":${c.proto_ver},\"domains\":[${std.text.join(doms, ",")}],\"isPrivate\":${c.is_private},\"panels\":${manifest_domains_json(c)}}"
+}
+
+priv fn json_str(text: str) -> str { std.json.Value.Str(text.clone()).encode() }

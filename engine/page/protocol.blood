@@ -288,6 +288,8 @@ pub enum In {
     Halt
     /// For the interface and plugins only: the answer to `Out.Ask`, or news with the number 0.
     Told { id: u32, text: str }
+    /// For `about:devtools` only: the raw bytes answering `Out.AskBinary`.
+    ToldBytes { id: u32, data: Vec<u8>, error: str }
     /// Something an agent, a plugin or the command line wants. `Out.Reply` answers it.
     Do { id: u32, command: Command }
     /// From now on whoever sends commands hears nothing of what a person types: an agent showed them this tab.
@@ -530,6 +532,8 @@ pub enum Out {
     SavePart { at: u64, size: u64, data: Vec<u8>, last: Option<(str, str)> }
     /// `odin.run(..)`: from the interface and plugins only. `In.Told` answers it.
     Ask { id: u32, text: str }
+    /// `odin.runBinary(..)`: from `about:devtools` only. `In.ToldBytes` answers it.
+    AskBinary { id: u32, text: str }
     /// Starts an `<iframe>` or a Worker, in a process of its own.
     Child(Child)
     ChildView { id: u32, view: View }
@@ -658,8 +662,8 @@ pub enum Out {
     Reply { id: u32, reply: Reply }
     /// For whoever sent `In.Access`.
     Access(AccessNews)
-    /// For the developer tools, as JSON.
-    Tools { id: u32, text: str }
+    /// For the developer tools: typed replies and edge-triggered dirty bits.
+    Tools { id: u32, reply: ToolsReply }
     /// The page can't go on: out of memory, or a script that won't stop.
     Gone(str)
     /// Open a connection if there is room. Nothing is asked or answered yet.
@@ -2188,7 +2192,35 @@ pub enum Reply {
     FramesFirst
 }
 
-/// What the developer tools of a window ask of a page: `tools.blood`.
+/// Version of the `ToolsAsk`/`ToolsReply` protocol between engine and browser.
+pub const TOOLS_PROTO_VER: u32 = 1
+
+/// Edge-triggered dirty-bit flags carried in `ToolsReply.Dirty`.
+pub const DIRTY_TREE: u32        = 1 << 0
+pub const DIRTY_CONSOLE: u32     = 1 << 1
+pub const DIRTY_NETWORK: u32     = 1 << 2
+pub const DIRTY_STYLES: u32      = 1 << 3
+pub const DIRTY_ANIMATIONS: u32  = 1 << 4
+pub const DIRTY_MEDIA: u32       = 1 << 5
+pub const DIRTY_PERF: u32        = 1 << 6
+pub const DIRTY_DEBUG_PAUSE: u32 = 1 << 7
+pub const DIRTY_ISSUES: u32      = 1 << 8
+pub const DIRTY_WORKERS: u32     = 1 << 9
+pub const DIRTY_OVERLAY: u32     = 1 << 10
+pub const DIRTY_ACCESS: u32      = 1 << 11
+pub const DIRTY_COVERAGE: u32    = 1 << 12
+
+/// What a page sends back to the browser's developer tools router.
+@derive(bind.Pack)
+pub enum ToolsReply {
+    Dirty(u32)
+    Ok
+    Json(str)
+    Bytes(Vec<u8>)
+    Err(str)
+}
+
+/// What the developer tools of a window ask of a page: `engine/page/devtools/router.blood`.
 @derive(bind.Pack)
 pub enum ToolsAsk {
     /// Nobody looks any more.
@@ -2221,6 +2253,8 @@ pub enum ToolsAsk {
     Write { node: str, text: str }
     /// Writes a declaration in the place of what is between two bytes of a block: `web.change_block`.
     Declare { node: str, key: str, from: u32, to: u32, text: str, off: bool }
+    /// Liveness and protocol check.
+    Ping
 }
 
 /// What assistive programs ask of a page: `access.blood`. `item`: `Item.id`. What people do is done as with a mouse and a keyboard.

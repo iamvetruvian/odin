@@ -139,7 +139,7 @@ test "the tree says once that the document is another, and what somebody picked 
     let before = l.tool_data(.Rows { from: 0, many: 50 })
     l.tools = []
     for i in 0..3u64 { let _ = l.eval("document.body.prepend(document.createElement('hr')); $i") }
-    assert l.tools == [(0u32, "tree")]
+    assert l.tools == [(0u32, "dirty:${DIRTY_TREE}")]
     let after = l.tool_data(.Rows { from: 0, many: 50 })
     assert in_it(before, "version") != in_it(after, "version") && in_it(before, "picked").as_u64() == .Some(4) && in_it(after, "picked").as_u64() == .Some(7)
     // One that is gone has no row, and is nothing that agents could mean.

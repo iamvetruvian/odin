@@ -25,6 +25,7 @@ from harness.ratchet import compare_metric, load_baseline, promote_metric_baseli
 from harness.registry import BugRecord, RunContext, SuiteResult, SuiteSpec
 
 BASELINE_NAME = "perf_memory"
+PRE_SPEC01_BINARY_BYTES = 37_155_288  # Measured pre-SPEC-01 release binary (35.434 MiB).
 
 # Offline Speedometer-style DOM/JS benchmark (higher score = faster).
 JS_DOM_BENCH_HTML = """<!doctype html>
@@ -258,7 +259,10 @@ def run(ctx: RunContext) -> SuiteResult:
     improvements: list[str] = []
     measured: list[tuple[str, float, str, float]] = []  # (name, val, direction, tol_pct)
 
-    binary_mb = odin.stat().st_size / (1024.0 * 1024.0)
+    binary_bytes = odin.stat().st_size
+    binary_mb = binary_bytes / (1024.0 * 1024.0)
+    spec01_delta_kb = (binary_bytes - PRE_SPEC01_BINARY_BYTES) / 1024.0
+    details.append(f"INFO SPEC-01 binary delta={spec01_delta_kb:+.1f} KB (budget <= +150.0 KB vs pre-SPEC-01 {PRE_SPEC01_BINARY_BYTES} B)")
     measured.append(("binary_size_mb", round(binary_mb, 3), "lower_is_better", 5.0))
 
     with tempfile.TemporaryDirectory(prefix="odin-perf-") as td:

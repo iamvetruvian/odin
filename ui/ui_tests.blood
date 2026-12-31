@@ -552,7 +552,7 @@ priv fn interface_told(news: [str], answers: [(str, str)], places: [(f32, f32)],
             now = if status is .Idle(at) && is_calm { std.num.clamp(at ?? end, now + 0.05, now.max(end) + 0.05) } else { now + 0.05 }
         }
     }
-    let panel = p.css.select(mut p.dom, dom.DOCUMENT, "#tools, #hint[role=alert]:not([hidden])", true) ?? []
+    let panel = p.css.select(mut p.dom, dom.DOCUMENT, "#hint[role=alert]:not([hidden])", true) ?? []
     let shows = if !panel.is_empty() { web.text_to_read(mut p, panel[0]) } else if p.dom.focus.is_none() { "" } else { p.called(p.dom.focus) }
     for n in p.css.select(mut p.dom, dom.DOCUMENT, "[role=status]:not([hidden])", false) ?? [] {
         let text = web.text_to_read(mut p, n)
@@ -615,9 +615,12 @@ test "restart waits for a yes; Escape and the first Return cancel it" {
     }
 }
 
-test "no two things in the interface have the same id" {
-    let ids = [x[..x.find("\"") ?? 0].clone() for x in "$INTERFACE$TOOLS".split(" id=\"")[1..]]
-    for id in ids { assert ids.count({ x => x == id }) == 1 }
+test "no two things in the interface or devtools core have the same id" {
+    assert !INTERFACE.contains("id=\"tools\"") && !INTERFACE.contains("make_tools")
+    for html in [INTERFACE, odin.devtools.CORE_HTML] {
+        let ids = [x[..x.find("\"") ?? 0].clone() for x in html.split(" id=\"")[1..]]
+        for id in ids { assert ids.count({ x => x == id }) == 1 }
+    }
 }
 
 test "the interface starts, has its bar, and shows whatever a tab can be" {
@@ -1234,56 +1237,114 @@ test "what is ticked is cleared, and with nothing ticked there is nothing to pre
     }
 }
 
-test "the developer tools come when somebody wants them, take room from the page, and show what it says as text" {
+/// Runs standalone `about:devtools` (`CORE_HTML`), serving lazy modules via `tools.core.part`
+/// and recording which module names were requested.
+priv fn devtools_told(news: [str], keys: [str] = [], extra_answers: [(str, str)] = [], wide: f32 = 900.0, high: f32 = 600.0) -> (Vec<str>, Vec<str>, str, str) {
+    let (p, now): (page.Page, f64) = (page.Page.new(), 1.0e12)
+    let (asked, loaded, wrong): (Vec<str>, Vec<str>, str) = ([], [], "")
+    let view = page.View { width: wide, height: high, scale: 1.0, dark: false, reduced_motion: false, touch: false }
+    let manifest = "{\"protoVer\":1,\"domains\":[[\"core\",1],[\"dom\",1],[\"styles\",1],[\"console\",1],[\"network\",1]],\"isPrivate\":false,\"panels\":[{\"id\":\"elements\",\"title\":\"Elements\",\"slot\":\"main\",\"module\":\"elements\",\"order\":10,\"defaultVisible\":true,\"shortcut\":\"Ctrl+Shift+C\"},{\"id\":\"console\",\"title\":\"Console\",\"slot\":\"main\",\"module\":\"console\",\"order\":20,\"defaultVisible\":true,\"shortcut\":\"Ctrl+Shift+J\"},{\"id\":\"network\",\"title\":\"Network\",\"slot\":\"main\",\"module\":\"network\",\"order\":30,\"defaultVisible\":true,\"shortcut\":\"\"},{\"id\":\"drawer-console\",\"title\":\"Console\",\"slot\":\"drawer\",\"module\":\"console\",\"order\":10,\"defaultVisible\":true,\"shortcut\":\"Escape\"}]}"
+    let prefs = "{\"dock\":\"right\",\"lastDocked\":\"right\",\"rightWidth\":420,\"leftWidth\":420,\"bottomHeight\":280,\"undockedWidth\":960,\"undockedHeight\":680,\"drawerOpen\":false,\"drawerPanel\":\"drawer-console\",\"drawerSize\":220,\"drawerOrient\":\"horizontal\",\"panelOrder\":[],\"theme\":\"system\",\"zoom\":1,\"tabSize\":2,\"wordWrap\":false,\"preserveConsole\":false,\"preserveNetwork\":false,\"shortcutPreset\":\"default\",\"customShortcuts\":{},\"ignorePatterns\":[],\"ignoreThirdParty\":false,\"ignoreAnonymous\":false,\"allowPasting\":false}"
+    p.hear(.Start { view, seed: [1, 2, 3], picture: .Frames, around: .None }, now)
+    p.hear(.Open(page.Opening { url: "about:devtools", trusted: true, ..page.Opening.blank() }), now)
+    p.hear(.Head(page.Head { id: 0, url: "about:devtools", redirected: false, status: 200, status_text: "", headers: [("content-type", "text/html;charset=utf-8")], visibility: .Basic }), now)
+    p.hear(.Body { id: 0, data: std.bytes.of_str(odin.devtools.CORE_HTML), done: true }, now)
+    p.hear(.Shown(true), now)
+    p.hear(.Focused(true), now)
+    let steps = 1 + news.len() + keys.len()
+    for i in 0..steps {
+        if i > 0 && i <= news.len() { p.hear(.Told { id: 0, text: news[i - 1].clone() }, now) }
+        if i > news.len() {
+            let k = keys[i - news.len() - 1].clone()
+            let (key, mods, text) = match k {
+                "Ctrl+Shift+P" => ("p", page.CONTROL | page.SHIFT, "")
+                "Esc" => ("Escape", 0u8, "")
+                "F1" => ("F1", 0u8, "")
+                "Ctrl+]" => ("]", page.CONTROL, "")
+                _ => (k.clone(), 0u8, k.clone())
+            }
+            for down in [true, false] {
+                p.hear(.Key(page.KeyPress { down, key: key.clone(), code: "", text: if down { text.clone() } else { "" }, mods, repeat: false }), now)
+            }
+        }
+        let end = now + 250.0
+        while now < end {
+            let status = p.work(now)
+            let is_calm = p.out.is_empty()
+            for m in std.mem.take(mut p.out) {
+                match m {
+                    .Console(c) => if c.level is .Error { wrong.push("${c.text}\n") }
+                    .Ask { id, text } => {
+                        asked.push(text.clone())
+                        if text.contains("\"tools.core.manifest\"") { p.hear(.Told { id, text: "{\"result\":$manifest}" }, now) }
+                        else if text.contains("\"tools.core.prefs_get\"") { p.hear(.Told { id, text: "{\"result\":$prefs}" }, now) }
+                        else if text.contains("\"tools.core.counters\"") { p.hear(.Told { id, text: "{\"result\":{\"errors\":0,\"warnings\":0,\"issues\":0}}" }, now) }
+                        else if text.contains("\"tools.core.overrides\"") { p.hear(.Told { id, text: "{\"result\":[]}" }, now) }
+                        else if text.contains("\"tools.core.targets\"") { p.hear(.Told { id, text: "{\"result\":[{\"id\":\"top\",\"kind\":\"page\",\"label\":\"Top\",\"url\":\"https://a.example/\",\"origin\":\"https://a.example\",\"page\":1,\"frame\":\"\"}]}" }, now) }
+                        else if text.contains("\"tools.core.part\"") {
+                            let part_name = if (try std.json.Value.parse(text)).ok() is .Some(v) && v.get_view("params") is .Some(ps) && ps.get_view("name") is .Some(nm) && nm.as_str() is .Some(s) { s.clone() } else { "" }
+                            loaded.push(part_name.clone())
+                            if odin.devtools.part_source(part_name) is .Some(src) {
+                                p.hear(.Told { id, text: "{\"result\":${quote(src)}}" }, now)
+                            } else {
+                                p.hear(.Told { id, text: "{\"error\":\"unknown part\"}" }, now)
+                            }
+                        } else if extra_answers.find_index({ a => text.contains(a.0) }) is .Some(k) {
+                            p.hear(.Told { id, text: "{\"result\":${extra_answers[k].1}}" }, now)
+                        } else {
+                            p.hear(.Told { id, text: "{\"result\":\"{}\"}" }, now)
+                        }
+                    }
+                    .Font { id, .. } => p.hear(.Font { id, data: [], like: .None, lacks: .None }, now)
+                    _ => {}
+                }
+            }
+            now = if status is .Idle(at) && is_calm { std.num.clamp(at ?? end, now + 0.05, now.max(end) + 0.05) } else { now + 0.05 }
+        }
+    }
+    let shows = if (try p.css.select(mut p.dom, dom.DOCUMENT, "body", true)).ok() is .Some(body) && !body.is_empty() { web.text_to_read(mut p, body[0]) } else { "" }
+    (asked, loaded, wrong, shows)
+}
+
+test "about:devtools core stays under 35 KB JS, lazy-loads modules, and handles commands, crash banner, and shortcuts" {
+    assert odin.devtools.core_js_len() > 0 && odin.devtools.core_js_len() <= 35 * 1024
+    // Attaching Elements loads only `elements`.
+    let attach = "{\"name\":\"tools.attach\",\"data\":{\"tab\":4,\"panel\":\"elements\",\"dock\":\"right\"}}"
+    let (_, loaded_el, wrong_el, _) = devtools_told([attach.clone()])
+    assert wrong_el == "" && loaded_el == ["elements"]
+    // Pressing Esc opens the Split Console drawer and lazy-loads `console`.
+    let (_, loaded_con, wrong_con, _) = devtools_told([attach.clone()], ["Esc"])
+    assert wrong_con == "" && loaded_con == ["elements", "console"]
+    // Pressing F1 opens Settings modal and lazy-loads `settings`.
+    let (_, loaded_set, wrong_set, _) = devtools_told([attach.clone()], ["F1"])
+    assert wrong_set == "" && loaded_set == ["elements", "settings"]
+    // Opening Network loads only `network`.
+    let (_, loaded_net, wrong_net, _) = devtools_told(["{\"name\":\"tools.attach\",\"data\":{\"tab\":4,\"panel\":\"network\",\"dock\":\"bottom\"}}"])
+    assert wrong_net == "" && loaded_net == ["network"]
+    // Command Menu `?` shows help and Esc closes the modal without opening the drawer.
+    let (_, loaded_cmd, wrong_cmd, shows_cmd) = devtools_told([attach.clone()], ["Ctrl+Shift+P", "?", "Esc"])
+    assert wrong_cmd == "" && loaded_cmd == ["elements"] && !shows_cmd.contains("Close drawer")
+    // Dirty counter update and tab crash banner render via textContent.
+    let (_, _, wrong_dirty, shows_dirty) = devtools_told([attach.clone(), "{\"name\":\"tools.dirty\",\"data\":{\"tab\":4,\"bits\":2,\"errors\":3,\"warnings\":2,\"issues\":1}}"])
+    assert wrong_dirty == "" && shows_dirty.contains("3") && shows_dirty.contains("2")
+    let (_, _, wrong_crash, shows_crash) = devtools_told([attach, "{\"name\":\"tools.tab_crashed\",\"data\":{\"tab\":4,\"why\":\"boom\"}}"])
+    assert wrong_crash == "" && shows_crash.contains("Reload tab")
+    // New DevTools shortcuts in keys.blood.
+    if !std.os.macos() {
+        assert shortcut(page.KeyPress { down: true, key: "D", code: "KeyD", text: "", mods: page.CONTROL | page.SHIFT, repeat: false }) == "tools dock"
+        assert shortcut(page.KeyPress { down: true, key: "M", code: "KeyM", text: "", mods: page.CONTROL | page.SHIFT, repeat: false }) == "tools device"
+        assert shortcut(page.KeyPress { down: true, key: "P", code: "KeyP", text: "", mods: page.CONTROL | page.SHIFT, repeat: false }) == "tools command"
+        assert shortcut(page.KeyPress { down: true, key: "]", code: "BracketRight", text: "", mods: page.CONTROL, repeat: false }) == "tools next"
+        assert shortcut(page.KeyPress { down: true, key: "[", code: "BracketLeft", text: "", mods: page.CONTROL, repeat: false }) == "tools prev"
+    }
+}
+
+test "the interface delegates Inspect to ui.tools.inspect and forwards passive #glass events" {
     let t = odin.Tab { id: 4, page: 1, live: 1, url: "https://a.example/", title: "A", session: Map.new(), told: Set.new() }
-    let state = "{\"name\":\"state\",\"data\":${describe(0, [t.clone()], [], 4, false, false, false, [])}}"
-    let console = "{\"first\":3,\"since\":4,\"all\":[{\"level\":\"log\",\"text\":\"before\",\"url\":\"\",\"line\":0,\"column\":0},{\"level\":\"error\",\"text\":\"<img src=x onerror=run()>\",\"url\":\"https://a.example/js/app.js?x\",\"line\":7,\"column\":2},{\"level\":\"error\",\"text\":\"<img src=x onerror=run()>\",\"url\":\"https://a.example/js/app.js?x\",\"line\":7,\"column\":2}]}"
-    let gave = quote("{\"threw\":false,\"value\":{\"kind\":\"object\",\"text\":\"{a: 1}\",\"object\":0}}")
-    let answers = [("\"name\":\"ui.tools\",\"params\":{}", "[${quote(TOOLS)},\"below 500 200\"]"), ("\"ui.tools\"", "null"), ("\"console\"", console.clone()), ("\"script\"", gave)]
-    let news = [state.clone(), "{\"name\":\"open tools\",\"data\":\"console\"}"]
-    let (asked, wrong, shows) = interface_told(news, answers, [], 1000.0, "a+1\n")
-    assert wrong == ""
-    // Equal ones are counted, and those of the page before aren't there.
-    assert shows.contains("2\n<img src=x onerror=run()>\napp.js:7") && !shows.contains("before") && shows.contains("a+1") && shows.contains("{a: 1}")
-    assert asked.any({ x => x.contains("\"eval\"") && x.contains("\"script\":\"a+1\"") && x.contains("\"tab\":4") })
-    let covers = [std.json.Value.parse(x)?.get("params")? for x in asked if x.contains("ui.cover")]
-    let last = covers[covers.len() - 1].clone()
-    assert last.get("below")?.as_u64() == .Some(200) && last.get("right")?.as_u64() == .Some(0) && last.get("rects")?.len() == 2
-    let network = "{\"turn\":9,\"all\":[{\"key\":5,\"job\":5,\"hop\":0,\"method\":\"GET\",\"url\":\"https://a.example/\",\"status\":200,\"kind\":\"text/html\",\"size\":2048,\"time\":120,\"error\":\"\",\"by\":\"document\",\"begun\":1000,\"socket\":false,\"served\":false,\"cached\":false,\"count\":0},{\"key\":6,\"job\":6,\"hop\":0,\"method\":\"POST\",\"url\":\"https://b.example/api/<b>?q=1\",\"status\":0,\"kind\":\"\",\"size\":0,\"time\":30,\"error\":\"CORS: no\",\"by\":\"fetch\",\"begun\":1100,\"socket\":false,\"served\":false,\"cached\":false,\"count\":0}]}"
-    let (_, wrong, shows) = interface_told([state.clone(), "{\"name\":\"open tools\",\"data\":\"network\"}"], [answers[0].clone(), ("\"network\"", network), ("\"console\"", console), ("\"ui.tools\"", "null")], [])
-    assert wrong == "" && shows.contains("2 requests, 2.05 kB, 1 failed") && shows.contains("POST %3Cb%3E?q=1") && shows.contains("failed\nFetch") && shows.contains("200\nPage") && shows.contains("120 ms")
-    // The tree of the page with one element that is picked, and what makes that look so.
-    let row = "{\"node\":\"3.0\",\"depth\":1,\"kind\":\"element\",\"name\":\"body\",\"attrs\":[[\"title\",\"<img src=x onerror=run()>\",false]],\"hides\":false,\"opens\":true,\"open\":false}"
-    let rows = "{\"version\":\"1.0\",\"url\":\"https://a.example/\",\"count\":3,\"from\":0,\"rows\":[{\"node\":\"2.0\",\"depth\":0,\"kind\":\"element\",\"name\":\"html\",\"attrs\":[],\"hides\":false,\"opens\":true,\"open\":true},$row,{\"node\":\"2.0\",\"depth\":0,\"kind\":\"end\",\"name\":\"html\"}],\"frames\":[],\"picked\":1}"
-    let rule = "{\"by\":\"rule\",\"key\":\"1.2:3\",\"selectors\":[[\"body\",true]],\"around\":[\"@media print\"],\"url\":\"https://a.example/x.css\",\"sheet\":\"\",\"line\":4,\"column\":1,\"claims\":[{\"name\":\"color\",\"value\":\"<b>red\",\"whole\":true,\"important\":true,\"fate\":\"counts\",\"lost\":[],\"from\":1,\"to\":25},{\"name\":\"colour\",\"value\":\"x\",\"important\":false,\"fate\":\"noSuchProperty\",\"lost\":[]}]}"
-    let looks = "{\"node\":\"3.0\",\"box\":null,\"why\":\"\",\"own\":[$rule],\"parts\":[],\"from\":[],\"unset\":[],\"computed\":[]}"
-    let of_tree = [answers[0].clone(), ("\"do\":\"pick\"", quote("{\"node\":\"3.0\",\"row\":1}")), ("\"html\"", quote(rows)), ("\"styles\"", quote(looks)), ("\"console\"", "{\"first\":0,\"since\":0,\"all\":[]}"), ("\"network\"", "{\"turn\":0,\"all\":[]}"), ("\"ui.tools\"", "null")]
-    let (_, wrong, _) = interface_told([state.clone(), "{\"name\":\"open tools\",\"data\":\"elements\"}", "{\"name\":\"tools\",\"data\":{\"tab\":4,\"new\":\"page\",\"url\":\"https://b.example/\"}}"], of_tree, [])
-    assert wrong == ""
-    let (asked, wrong, shows) = interface_told([state.clone(), "{\"name\":\"open tools\",\"data\":\"elements\"}"], of_tree, [])
-    assert wrong == "" && shows.contains("<html>") && shows.contains("<body title=\"<img src=x onerror=run()>\">…</body>") && shows.contains("</html>")
-    assert shows.contains("@media print") && shows.contains("x.css:4") && shows.contains("color: <b>red !important;") && shows.contains("no such property")
-    // Until the user picks something it is the body, and nobody asks for it twice.
-    assert asked.count({ x => x.contains("\"do\":\"pick\"") && x.contains("\"node\":\"3.0\"") }) == 1
-    // One that a script gave is picked at once by a click, and not the body behind it.
-    let given: Vec<(str, str)> = [("\"script\"", quote("{\"threw\":false,\"value\":{\"kind\":\"node\",\"text\":\"<p></p>\",\"object\":0,\"node\":\"9.0\"}}"))]
-    for x in of_tree { given.push(x.clone()) }
-    let (asked, wrong, _) = interface_told([state.clone(), "{\"name\":\"open tools\",\"data\":\"console\"}"], given, [], 1000.0, "x\n", 1, .Some((60.0, 502.0)))
-    let picks = [x.clone() for x in asked if x.contains("\"do\":\"pick\"")]
-    assert wrong == "" && picks.len() == 1 && picks[0].contains("\"node\":\"9.0\"")
-    // One can write there: Enter takes the attributes of the element, and Tab leads to the first declaration, which the page gets with each letter.
-    let answers_there: Vec<(str, str)> = [("\"do\":\"read\"", quote("{\"text\":\"title=y\"}")), ("\"key\":\"1.2:", quote("{\"key\":\"1.2:4\",\"from\":1,\"to\":9}"))]
-    for x in of_tree { answers_there.push(x.clone()) }
-    let (asked, wrong, _) = interface_told([state.clone(), "{\"name\":\"open tools\",\"data\":\"elements\"}"], answers_there, [], 1000.0, "\nid=x\n\t\t\t\t\t\n12\n")
-    assert wrong == "" && asked.any({ x => x.contains("\"do\":\"write\"") && x.contains("\"text\":\"id=x\"") && x.contains("\"node\":\"3.0\"") })
-    let said = [x.clone() for x in asked if x.contains("\"key\":\"1.2:")]
-    assert said[0].contains("\"key\":\"1.2:3\",\"from\":1,\"to\":25,\"text\":\"color: 1 !important\"") && said[1].contains("\"key\":\"1.2:4\",\"from\":1,\"to\":9,\"text\":\"color: 12 !important\"")
-    // Whoever never opens them has nothing of them.
-    let (_, _, none) = interface_told([state.clone()], answers, [])
-    assert none == ""
-    // Once more, and they are closed.
-    let (asked, wrong, _) = interface_told([state.clone(), news[1].clone(), "{\"name\":\"open tools\",\"data\":\"\"}"], answers, [])
-    assert wrong == "" && asked.any({ x => x.contains("\"on\":false") }) && asked[asked.len() - 2..].any({ x => x.contains("\"below\":0") || x.contains("ui.focus") })
+    let state = "{\"name\":\"state\",\"data\":${describe(0, [t], [], 4, false, false, false, [])}}"
+    let (asked, wrong, _) = interface_told([state, "{\"name\":\"tools_glass\",\"data\":{\"on\":true,\"tab\":4}}"], [], [], 1000.0, "", 1, .Some((120.0, 200.0)))
+    assert wrong == "" && asked.any({ x => x.contains("ui.tools.glass_event") })
+    assert INTERFACE.contains("ui.tools.inspect") && !INTERFACE.contains("open_tools")
 }
 
 test "an agent comes in by a click on the question, but not by one that came for something else, and nobody loses the keyboard" {
@@ -1479,16 +1540,13 @@ test "of more tabs than there is room for, the open one stands beside the window
     }
 }
 
-test "finding and the developer tools stay with their tab, and whoever was in there goes on in the page of another one" {
+test "finding stays with its tab, and whoever was in there goes on in the page of another one" {
     let tabs = [odin.Tab { id, page: id, live: id, url: "https://$id.example/", title: "$id", session: Map.new(), told: Set.new() } for id in 1..=2u32]
-    let answers = [("\"name\":\"ui.tools\",\"params\":{}", "[${quote(TOOLS)},\"below 500 200\"]"), ("\"ui.tools\"", "null"), ("\"console\"", "{\"first\":0,\"since\":0,\"all\":[]}"), ("\"network\"", "{\"turn\":0,\"all\":[]}")]
-    for (opens, is) in [("find", "x"), ("open tools", "console")] {
-        for (shows, last) in [(2u32, "\"page\""), (1, "\"interface\"")] {
-            let (one, next) = (describe(0, tabs, [], 1, false, false, false, []), describe(0, tabs, [1], shows, false, false, false, []))
-            let (asked, wrong, _) = interface_told(["{\"name\":\"state\",\"data\":$one}", "{\"name\":\"$opens\",\"data\":\"$is\"}", "{\"name\":\"state\",\"data\":$next}"], answers, [])
-            let to = [x.clone() for x in asked if x.contains("\"ui.focus\"")]
-            assert "$opens $wrong${!to.is_empty() && to[to.len() - 1].contains(last)}" == "$opens true"
-        }
+    for (shows, last) in [(2u32, "\"page\""), (1, "\"interface\"")] {
+        let (one, next) = (describe(0, tabs, [], 1, false, false, false, []), describe(0, tabs, [1], shows, false, false, false, []))
+        let (asked, wrong, _) = interface_told(["{\"name\":\"state\",\"data\":$one}", "{\"name\":\"find\",\"data\":\"x\"}", "{\"name\":\"state\",\"data\":$next}"], [], [])
+        let to = [x.clone() for x in asked if x.contains("\"ui.focus\"")]
+        assert "$wrong${!to.is_empty() && to[to.len() - 1].contains(last)}" == "true"
     }
 }
 
