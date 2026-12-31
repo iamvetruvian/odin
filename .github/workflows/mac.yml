@@ -27,12 +27,12 @@ jobs:
           # The label of the machine with macOS 27.
           - { name: locks, os: xcode-27, what: processes/seatbelt_tests.blood processes/sandbox_tests.blood }
           # Every file of the browser process that has tests.
-          - { name: browser, os: macos-15, what: adblock browser processes profile system }
+          - { name: browser, os: macos-15, what: adblock browser devtools processes profile system }
           # The rest of window/ is about X11, Wayland and D-Bus.
           - { name: around, os: macos-15, what: net agent driver plugin sound window/cocoa_tests.blood desk cocoa ui }
           # Written on x86-64 so far. One test of WebGL takes 70 to 95 seconds there.
           - { name: engine, os: macos-15, what: engine/js engine/wasm engine/dom engine/html engine/css engine/font engine/paint engine/pdf engine/media engine/url engine/audio engine/crypto engine/gl --timeout 180 }
-          - { name: pages, os: macos-15, what: engine/layout engine/web engine/page --timeout 180 }
+          - { name: pages, os: macos-15, what: engine/layout engine/web engine/page engine/page/devtools --timeout 180 }
     name: ${{ matrix.name }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90

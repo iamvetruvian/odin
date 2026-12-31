@@ -20,6 +20,7 @@ jobs:
       - run: python3 tools/rebrand_check.py
       - run: python3 -m harness.self_tests
       - run: python3 harness/verify.py --suite s13_brand_audit
+      - run: python3 harness/verify.py --tier A --suite s14_devtools
 
   check:
     strategy:
@@ -65,7 +66,7 @@ jobs:
           import json, os, subprocess
 
           ALL_CHUNKS = [
-              {"name": "engine-page", "cmd": "blood test engine/page --timeout 90"},
+              {"name": "engine-page", "cmd": "blood test engine/page engine/page/devtools --timeout 90"},
               {"name": "engine-web-layout", "cmd": "blood test engine/web engine/layout --timeout 90"},
               {"name": "engine-css-font-js", "cmd": "blood test engine/css engine/font engine/js --timeout 90"},
               {"name": "net-fido", "cmd": "blood test net fido --timeout 90"},
@@ -114,6 +115,9 @@ jobs:
                       run_build = True
                   elif f.startswith(("profile/", "adblock/", "agent/", "driver/")):
                       selected.update({"profile-adblock-agent-driver", "browser", "root-and-ui"})
+                      run_build = True
+                  elif f.startswith("devtools/"):
+                      selected.update({"root-and-ui", "browser", "profile-adblock-agent-driver"})
                       run_build = True
                   elif f.startswith(("ui/", "window/", "access/", "desk/", "cocoa/", "user32/", "brand/", "packaging/")) or f == "main.blood":
                       selected.add("root-and-ui")
@@ -225,6 +229,8 @@ jobs:
       - name: Check persistence guard
         continue-on-error: true
         run: python3 harness/verify.py --suite s03_kept_guard
+      - name: Run DevTools lifecycle and static gates
+        run: python3 harness/verify.py --odin ./odin --suite s14_devtools
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

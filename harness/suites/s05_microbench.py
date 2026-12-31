@@ -29,6 +29,9 @@ STANDARD_BENCHES: tuple[tuple[str, str], ...] = (
 HEAVY_BENCHES: tuple[tuple[str, str], ...] = (
     ("bench_web_start", "engine/web/node_bench.blood"),
     ("bench_web_rows", "engine/web/node_bench.blood"),
+    ("bench_devtools_manifest", "devtools/devtools_bench.blood"),
+    ("bench_devtools_prefs_pack", "devtools/devtools_bench.blood"),
+    ("bench_devtools_part_lookup", "devtools/devtools_bench.blood"),
 )
 
 
@@ -173,6 +176,6 @@ SUITE = SuiteSpec(
     id="s05_microbench",
     name="Blood engine microbenchmarks & allocation ratchets",
     tiers=("C", "D"),
-    description="Measures min_ns/iter, allocs/iter, heap_bytes/iter, and buffer_copies/iter across 6 low-RAM engine benchmarks (+ web_bench when heavy RAM allowed).",
+    description="Measures min_ns/iter, allocs/iter, heap_bytes/iter, and buffer_copies/iter across 6 low-RAM engine benchmarks (+ web_bench and devtools_bench when heavy RAM allowed).",
     run=run,
 )
