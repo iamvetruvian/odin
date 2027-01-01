@@ -597,6 +597,36 @@ pub fn full_names(data: [u8], index: u32) -> Vec<str> {
     out
 }
 
+/// Returns the OpenType `name` record (`4` = Full Name, `6` = PostScript Name), preferring Windows English.
+pub fn Font.name_record(f: Font, name_id: u64) -> str {
+    let d = f.table(NAME)
+    let count = u16_at(d, 2)
+    let fallback = ""
+    for i in 0..count {
+        if u16_at(d, 12 + 12 * i) != name_id || u16_at(d, 14 + 12 * i) > 400 { continue }
+        let text = name_at(d, i)
+        if text == "" { continue }
+        if u16_at(d, 6 + 12 * i) == 3 && u16_at(d, 10 + 12 * i) == 0x409 { return text }
+        if fallback == "" { fallback = text }
+    }
+    fallback
+}
+
+/// Returns `(tag, min, default, max)` for every OpenType `fvar` axis (bounded by `MAX_AXES`).
+pub fn Font.fvar_axes(f: Font) -> Vec<(u32, f32, f32, f32)> {
+    let d = f.table(FVAR)
+    let out: Vec<(u32, f32, f32, f32)> = []
+    if d.len() < 16 { return out }
+    let (axes, count, size) = (u16_at(d, 4), std.num.min(u16_at(d, 8), MAX_AXES), u16_at(d, 10))
+    if size < 16 { return out }
+    for i in 0..count {
+        let at = axes + i * size
+        if at + 16 > d.len() { break }
+        out.push((u32_at(d, at).to_u32(), long_fixed_at(d, at + 4), long_fixed_at(d, at + 8), long_fixed_at(d, at + 12)))
+    }
+    out
+}
+
 /// Whether the font at `index` in a file has a glyph for `c`.
 pub fn covers(data: [u8], index: u32, c: u32) -> bool {
     let starts = font_starts(data) catch { BadFont { .. } => [] }

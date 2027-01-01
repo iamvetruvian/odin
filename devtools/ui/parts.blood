@@ -6,6 +6,8 @@ pub fn part_source(name: str) -> Option<str> {
     match name {
         "elements" => .Some(PART_ELEMENTS)
         "styles" => .Some(PART_STYLES)
+        "layout" => .Some(PART_LAYOUT)
+        "css_editors" => .Some(PART_CSS_EDITORS)
         "console" => .Some(PART_CONSOLE)
         "network" => .Some(PART_NETWORK)
         "settings" => .Some(PART_SETTINGS)
@@ -15,6 +17,15 @@ pub fn part_source(name: str) -> Option<str> {
 
 /// Byte length of the lazy Elements module payload (hard cap: 28 KB).
 pub fn elements_js_len() -> u64 { PART_ELEMENTS.len() }
+
+/// Byte length of the resident Styles/Computed/Box-Model module payload (hard cap: 32 KB).
+pub fn styles_js_len() -> u64 { PART_STYLES.len() }
+
+/// Byte length of the lazy Layout sub-pane payload (hard cap: 12 KB).
+pub fn layout_js_len() -> u64 { PART_LAYOUT.len() }
+
+/// Byte length of the lazy CSS visual editors payload (hard cap: 28 KB).
+pub fn css_editors_js_len() -> u64 { PART_CSS_EDITORS.len() }
 
 /// Byte length of the inline `<script>` body inside `CORE_HTML` (hard cap: 35 KB).
 pub fn core_js_len() -> u64 {

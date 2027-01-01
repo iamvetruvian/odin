@@ -469,3 +469,88 @@ test "DOM screenshot binary security, save_screenshot via Browser.save_file, and
         }
     } }
 }
+
+test "targets arm DIRTY_WORKERS, stir_page clears overlay page, and SPA/frame events stir DIRTY_TREE and DIRTY_WORKERS" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (id, top) = b.pretend_tab("https://a.example/")
+            let tools = b.pretend_tools(b.tabs[0].window)
+            b.open_tools(id, true)
+            let _ = b.told_to(tools)
+            // tools.core.targets arms DIRTY_WORKERS.
+            let _ = b.tools_rpc(tools, "tools.core.targets", "\"tab\":$id")
+            assert (b.tabs[0].tools_awaits & page.DIRTY_WORKERS) != 0
+            // stir_page resets tools_overlay_page and sends tools.page.
+            b.tabs[0].tools_overlay_page = top
+            b.stir_page(0)
+            assert b.tabs[0].tools_overlay_page == 0
+            assert b.told_to(tools).contains("\"name\":\"tools.page\"")
+            // Re-arm both DIRTY_TREE and DIRTY_WORKERS, then trigger SPA history navigation.
+            let _ = b.tools_rpc(tools, "tools.dom.rows", "\"tab\":$id,\"from\":0,\"many\":10")
+            let _ = b.tools_rpc(tools, "tools.core.targets", "\"tab\":$id")
+            let _ = b.told_to(tools)
+            b.say(top, .History { url: "https://a.example/video", state: .Some([]), replace: false, key: "k1", id: "v1", from: "" })
+            let spa_dirty = b.told_to(tools)
+            assert spa_dirty.contains("\"name\":\"tools.dirty\"") && spa_dirty.contains("\"bits\":${page.DIRTY_TREE | page.DIRTY_WORKERS}")
+            // Re-arm and trigger child frame commit.
+            let _ = b.tools_rpc(tools, "tools.dom.rows", "\"tab\":$id,\"from\":0,\"many\":10")
+            let _ = b.tools_rpc(tools, "tools.core.targets", "\"tab\":$id")
+            let _ = b.told_to(tools)
+            let frame = b.pretend(.Child(top), 5, "https://a.example/f")
+            b.commit_child(frame, "https://a.example/f2")
+            let child_dirty = b.told_to(tools)
+            assert child_dirty.contains("\"name\":\"tools.dirty\"") && child_dirty.contains("\"bits\":${page.DIRTY_TREE | page.DIRTY_WORKERS}")
+        }
+    } }
+}
+
+test "SPEC-03 capabilities, key-by-key devtools_guise merge, OOPIF layout containers, and CSS bounds" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (id, top) = b.pretend_tab("https://a.example/")
+            let f1 = b.pretend(.Child(top), 4, "https://b.example/sub")
+            let tools = b.pretend_tools(b.tabs[0].window)
+            let caps = b.devtools_capabilities()
+            assert caps.has(.LayoutOverlay) && caps.has(.Fonts)
+            let cjson = caps.to_json()
+            assert cjson.contains("\"layout\"") && cjson.contains("\"fonts\"") && cjson.contains("\"computed\"")
+            b.open_tools(id, true)
+            // Seed BiDi guise override; Quick Render must preserve unrelated BiDi feature key.
+            b.tabs[0].guise.features = .Some([("prefers-contrast", "more"), ("prefers-color-scheme", "light")])
+            let _ = b.tools_rpc(tools, "tools.styles.emulate_quick", "\"tab\":$id,\"key\":\"prefers-color-scheme\",\"value\":\"dark\"")
+            let merged = b.guise(0).features ?? []
+            assert merged.any({ x => x.0 == "prefers-contrast" && x.1 == "more" })
+            assert merged.any({ x => x.0 == "prefers-color-scheme" && x.1 == "dark" })
+            let ov = b.tools_rpc(tools, "tools.core.overrides", "\"tab\":$id")
+            assert ov.contains("prefers-color-scheme: dark")
+            let _ = b.tools_rpc(tools, "tools.styles.emulate_quick", "\"tab\":$id,\"key\":\"auto_dark\",\"value\":true")
+            assert b.view_of(id).night
+            let _ = b.tools_rpc(tools, "tools.styles.emulate_quick", "\"tab\":$id,\"key\":\"emulate_focused\",\"value\":true")
+            assert b.costume(0, b.page(top) ?? 0).emulate_focused
+            // Resetting single override preserves others.
+            let _ = b.tools_rpc(tools, "tools.core.reset_override", "\"tab\":$id,\"id\":\"auto_dark\"")
+            assert b.tabs[0].devtools_guise.auto_dark.is_none() && b.tabs[0].devtools_guise.emulate_focused == .Some(true)
+            // Parallel OOPIF fan-out for tools.layout.containers.
+            let _ = (b.sent(top), b.sent(f1))
+            assert b.tools_rpc(tools, "tools.layout.containers", "\"tab\":$id") == ""
+            let s_top = b.sent(top)
+            let s_f1 = b.sent(f1)
+            assert s_top.len() == 1 && s_f1.len() == 1
+            let .Tools { id: id0, ask: .LayoutContainers } = s_top[0] else { assert false; return }
+            let .Tools { id: id1, ask: .LayoutContainers } = s_f1[0] else { assert false; return }
+            b.say(f1, .Tools { id: id1, reply: .Json("{\"grids\":[{\"node\":\"2.0\",\"label\":\"div\",\"kind\":\"grid\",\"pinned\":false,\"color\":0}],\"flexes\":[],\"containers\":[],\"snaps\":[],\"anchors\":[]}") })
+            assert b.told_to(tools) == ""
+            b.say(top, .Tools { id: id0, reply: .Json("{\"gridOpts\":{\"lineNumbers\":true},\"grids\":[],\"flexes\":[],\"containers\":[],\"snaps\":[],\"anchors\":[]}") })
+            let lc = b.told_to(tools)
+            assert lc.contains("\"frames\":[") && lc.contains("\"frame\":\"4\"") && lc.contains("\"gridOpts\"")
+            // 64 KiB CSS edit bound enforced before reaching page.
+            let huge = "a".repeat(MAX_CSS_EDIT_BYTES + 1)
+            let _ = b.sent(top)
+            let rej = b.tools_rpc(tools, "tools.styles.add_rule", "\"tab\":$id,\"node\":\"1.0\",\"selector\":\"$huge\"")
+            assert rej.contains("64 KiB") && b.sent(top).is_empty()
+            // Closing DevTools auto-clears devtools_guise.
+            b.open_tools(id, false)
+            assert b.tabs[0].devtools_guise.is_empty()
+        }
+    } }
+}

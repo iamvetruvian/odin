@@ -73,3 +73,52 @@ test "Ping replies Ok, Dirty(DIRTY_TREE) fires once until Rows re-arms, and Leav
     assert l.p.tools.kept.is_empty() && l.p.tools.open.is_empty() && l.p.tools.rows.is_empty() && !l.p.tools.waits
     assert l.p.picked().is_some()
 }
+
+test "live DOM updates survive early empty Rows, Pick between mutation and step, CSSOM edits, and picked removal" {
+    // 1. Early Rows before Body arrives still auto-expands <html> and <body> once parsed, while manual collapse persists.
+    let early = Lab { p: Page.new(), files: [] }
+    early.p.hear(.Start { view: LAB_VIEW, seed: [1, 2, 3], picture: .Frames, around: .None }, early.now)
+    early.p.hear(.Open(Opening { url: "https://a.example/", local_shelf: "local", session_shelf: "session", ..Opening.blank() }), early.now)
+    early.p.hear(.Head(Head { id: 0, url: "https://a.example/", redirected: false, status: 200, status_text: "", headers: [("content-type", "text/html")], visibility: .Basic }), early.now)
+    let r0 = std.json.Value.parse(early.send_tool(.Rows { from: 0, many: 20 })) ?? std.json.Value.Null
+    assert (r0.get("count") ?? std.json.Value.Null).as_u64() == .Some(0)
+    early.tools = []
+    early.p.hear(.Body { id: 0, data: std.bytes.of_str("<!doctype html><html><body><p id=x>hi</p></body></html>"), done: true }, early.now)
+    early.run(5000.0)
+    assert early.tools == [(0u32, "dirty:${DIRTY_TREE}")]
+    let r1_str = early.send_tool(.Rows { from: 0, many: 20 })
+    assert r1_str.contains("\"name\":\"html\"") && r1_str.contains("\"name\":\"body\"") && r1_str.contains("\"name\":\"p\"")
+    let body_node = web.node_called(early.p, early.p.dom.body())
+    let _ = early.send_tool(.Open { node: body_node.clone(), on: false, deep: false })
+    let r2_str = early.send_tool(.Rows { from: 0, many: 20 })
+    assert !r2_str.contains("\"name\":\"p\"")
+    let _ = early.eval("document.body.append(document.createElement('span')); 0")
+    let r3_str = early.send_tool(.Rows { from: 0, many: 20 })
+    assert !r3_str.contains("\"name\":\"span\"")
+
+    // 2. Pick after a mutation (before tools_step runs) does not swallow Dirty(DIRTY_TREE).
+    let l = played("<style>p { color: blue }</style><p id=a>hi</p>")
+    let _ = l.send_tool(.Rows { from: 0, many: 20 })
+    let found = std.json.Value.parse(l.send_tool(.Find { text: "#a", back: false })) ?? std.json.Value.Null
+    let node = (found.get("node") ?? std.json.Value.Null).as_str() ?? ""
+    l.tools = []
+    l.p.dom.set_attr(l.p.node_called(node), "data-m", "1")
+    l.p.hear(.Tools { id: 9, ask: .Pick { node: node.clone(), outer: false } }, l.now)
+    l.run(5000.0)
+    assert l.tools.any({ x => x.0 == 0 && x.1 == "dirty:${DIRTY_TREE}" })
+
+    // 3. CSSOM stylesheet edit emits Dirty(DIRTY_TREE) and advances Rows version.
+    let jb = std.json.Value.parse(l.send_tool(.Rows { from: 0, many: 20 })) ?? std.json.Value.Null
+    let v_before = (jb.get("version") ?? std.json.Value.Null).as_str() ?? ""
+    l.tools = []
+    let _ = l.eval("document.styleSheets[0].insertRule('p { color: red }', 0); 0")
+    assert l.tools.any({ x => x.0 == 0 && x.1 == "dirty:${DIRTY_TREE}" })
+    let ja = std.json.Value.parse(l.send_tool(.Rows { from: 0, many: 20 })) ?? std.json.Value.Null
+    let v_after = (ja.get("version") ?? std.json.Value.Null).as_str() ?? ""
+    assert v_before != "" && v_after != "" && v_before != v_after
+
+    // 4. Removing the picked node reports pickedGone: true.
+    let _ = l.eval("document.getElementById('a').remove(); 0")
+    let after_rm = l.send_tool(.Rows { from: 0, many: 20 })
+    assert after_rm.contains("\"pickedGone\":true")
+}

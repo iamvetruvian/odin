@@ -285,3 +285,55 @@ pub fn paste_html(mut p: page.Page, parent: dom.NodeId, before: dom.NodeId, html
     changed(mut p)?
     inserted
 }
+
+/// Hard byte cap for DevTools CSS edits (new rules, selectors, preludes).
+pub const MAX_CSS_EDIT: u64 = 64 * 1024
+
+/// Inserts an editable rule into the ephemeral `+` `inspector-stylesheet` for `n`'s root.
+pub fn add_inspector_rule(mut p: page.Page, n: dom.NodeId, selector: str) -> Option<(u32, u32)> {
+    let sel = selector.trim()
+    if n.is_none() || sel == "" || sel.len() > MAX_CSS_EDIT || sel.starts_with("@") || sel.contains("{") || sel.contains("}") || sel.contains("\0") { return .None }
+    let sheet = p.css.inspector_sheet_for(mut p.dom, p.dom.root(n))
+    let idx = p.css.cascade.sheets[sheet].top.len().to_u32()
+    let added = try insert_rule(mut p, sheet, css.NO_RULE, "$sel { }", idx)
+    match added {
+        .Ok(r) => .Some((sheet, r))
+        .Err(_) => .None
+    }
+}
+
+/// Live-edits a rule's selector or at-rule prelude (`@media`, `@container`, `@supports`, `@scope`, `@keyframes`).
+pub fn edit_rule_head(mut p: page.Page, n: dom.NodeId, sheet: u32, rule: u32, text: str) -> bool {
+    if text.len() > MAX_CSS_EDIT || text.contains("\0") || sheet >= p.css.cascade.sheets.len() { return false }
+    if p.css.cascade.hide_sheet != 0 && sheet == p.css.cascade.hide_sheet { return false }
+    if rule >= p.css.cascade.sheets[sheet].rules.len() { return false }
+    let target = sheet
+    if p.css.cascade.sheets[target].base != "inspector-stylesheet" {
+        let root = p.dom.root(n)
+        if p.css.cascade.owned.find_index({ o => o.sheet == target && o.on && p.dom.root(o.node) == root }) is .Some(k) {
+            target = own_sheet(mut p, p.css.cascade.owned[k].node) ?? target
+        }
+    }
+    if rule >= p.css.cascade.sheets[target].rules.len() { return false }
+    set_rule_head(mut p, target, rule, text)
+}
+
+/// Updates a whitelisted Box Model side or content `width`/`height` inline declaration on `n`.
+pub fn set_box_side(mut p: page.Page, n: dom.NodeId, prop: str, value: str) -> bool fails { js.Throw } {
+    if n.is_none() || !p.dom.is_element(n) || value.len() > 128 || value.contains(";") || value.contains("}") || value.contains("\0") { return false }
+    let name = prop.trim().ascii_lower_str()
+    let ok_prop = name is "margin-top" | "margin-right" | "margin-bottom" | "margin-left"
+        | "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width"
+        | "padding-top" | "padding-right" | "padding-bottom" | "padding-left"
+        | "width" | "height"
+    if !ok_prop { return false }
+    let val = value.trim()
+    let old = p.dom.attr_or_empty(n, "style")
+    let key = key_of("style", old)
+    let x = p.css.scratch()
+    let claims = x.claims_of(mut p.css, old)
+    let hit = claims.find_index({ cl => cl.fate != .Off && cl.name.ascii_lower_str() == name })
+    let (from, to) = if hit is .Some(i) { (claims[i].from.to_u64(), claims[i].to.to_u64()) } else { (old.len(), old.len()) }
+    let decl = if val == "" || val == "-" { "" } else { "$name: $val" }
+    change_block(mut p, n, key, from, to, decl, false)?.is_some()
+}

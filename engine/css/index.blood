@@ -97,6 +97,7 @@ pub fn Cascade.build(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fon
     k.tries = Map.new()
     k.plain_poses = Map.new()
     k.trees = Map.new()
+    k.layer_trees.clear()
     c.feature_values.clear()
     let palettes: Vec<font.PaletteRule> = []
     let faces: Vec<Face> = []
@@ -264,6 +265,17 @@ fn Cascade.standing(k: Cascade, d: dom.Dom) -> Vec<(dom.NodeId, Vec<Stood>)> {
         }
         out.push((root, move all))
     }
+    if !k.inspector_sheets.is_empty() {
+        for (root_i, sheet) in k.inspector_sheets.entries() {
+            if sheet >= k.sheets.len() || k.sheets[sheet].off { continue }
+            if root_i >= d.nodes.len() || d.nodes[root_i].kind == .Free { continue }
+            let root = dom.NodeId { i: root_i }
+            if !marks.contains(sheet) { marks.insert(sheet, k.mark_of(sheet)) }
+            let (mark, is_plain, names, is_local) = marks.get_cloned(sheet) ?? (0, false, [], false)
+            let stood = Stood { sheet, around: dom.NONE, mark, is_plain, names: move names, is_local, blocks: Span { from: 0, to: 0 } }
+            if out.find_index({ x => x.0 == root }) is .Some(idx) { out[idx].1.push(stood) } else { out.push((root, [stood])) }
+        }
+    }
     out
 }
 
@@ -351,6 +363,11 @@ fn Cascade.gather_tree(mut k: Cascade, mut c: Css, i: u32, kept: Vec<Option<u64>
     let next: u64 = 0
     place_layers(mut g.layers, 0, mut next)
     g.layers[0].place = LAYER_MASK
+    if g.layers.len() > 1 {
+        k.layer_trees.insert(i, [LayerInfo { parent: x.parent, name: x.name, place: x.place } for x in g.layers])
+    } else {
+        let _ = k.layer_trees.remove(i)
+    }
     for j in blocks..k.blocks.len() { k.built.layers[j] = g.layers[k.built.layers[j]].place }
     for j in first..g.slots.len() {
         if g.slots[j].slot.about != .Rule { continue }

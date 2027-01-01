@@ -677,3 +677,323 @@ pub fn Css.highlight_name(mut c: Css, mut d: dom.Dom, selector: str) -> Option<d
 pub struct BadSelector {
     pub message: str
 }
+
+/// One step in DevTools `CSSValueTrace` evaluation (`var()`, `env()`, `attr()`, `if()`, `calc()`/`min()`/`max()`/`clamp()`).
+pub struct TraceStep {
+    pub expr: str
+    pub resolved: str
+    pub source: str
+    pub ok: bool
+}
+
+/// Traces step-by-step substitution and math simplification for `authored` on node `n`.
+pub fn Css.trace_value(mut c: Css, d: dom.Dom, n: dom.NodeId, prop_name: str, authored: str) -> Vec<TraceStep> {
+    let steps: Vec<TraceStep> = []
+    let raw = authored.trim()
+    if raw == "" || raw.len() > 4096 || raw.contains("\0") { return steps }
+    let set = if n.is_some() && n.i < c.of_node.len() && c.of_node[n.i] != 0 { c.style(n).vars } else { 0 }
+    let seen: Vec<str> = []
+    let (resolved, ok) = c.trace_expand(d, n, set, raw, mut seen, mut steps, 0)
+    if resolved != raw && ok && steps.len() < 32 {
+        steps.push(TraceStep { expr: raw.clone(), resolved: resolved.clone(), source: "substituted", ok: true })
+    }
+    let prop = c.find_prop(prop_name.trim()) ?? .Width
+    if ok && (resolved.contains("calc(") || resolved.contains("min(") || resolved.contains("max(") || resolved.contains("clamp(") || resolved.contains("-webkit-calc(")) {
+        let toks = tokenize(mut c.words, resolved)
+        if !toks.is_empty() && c.written_math(prop, toks, false) is .Some(simp) && simp != resolved && steps.len() < 32 {
+            steps.push(TraceStep { expr: resolved, resolved: simp, source: "math", ok: true })
+        }
+    }
+    steps
+}
+
+priv fn find_matching_paren(s: str, open: u64) -> Option<u64> {
+    let bytes: [u8] = s
+    let depth: u32 = 1
+    let i = open + 1
+    let quote: u8 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if quote != 0 {
+            if b == '\\' { i += 2; continue }
+            if b == quote { quote = 0 }
+        } else if b is '"' | '\'' {
+            quote = b
+        } else if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn split_top_comma(s: str) -> (str, Option<str>) {
+    let bytes: [u8] = s
+    let depth: u32 = 0
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if quote != 0 {
+            if b == '\\' { i += 2; continue }
+            if b == quote { quote = 0 }
+        } else if b is '"' | '\'' {
+            quote = b
+        } else if b == '(' {
+            depth += 1
+        } else if b == ')' && depth > 0 {
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            return (s[..i].trim().clone(), .Some(s[i + 1..].trim().clone()))
+        }
+        i += 1
+    }
+    (s.trim().clone(), .None)
+}
+
+priv fn Css.trace_expand(
+    mut c: Css, d: dom.Dom, n: dom.NodeId, set: u32, input: str,
+    mut seen: Vec<str>, mut steps: Vec<TraceStep>, depth: u32,
+) -> (str, bool) {
+    if depth > 12 || steps.len() >= 32 { return (input.clone(), false) }
+    let out = ""
+    let ok = true
+    let i: u64 = 0
+    let len = input.len()
+    while i < len {
+        let ch = input.byte(i)
+        let fn_name = ""
+        if (ch is 'v' | 'V' | 'e' | 'E' | 'a' | 'A' | 'i' | 'I') && (i == 0 || !is_name(input.byte(i - 1))) {
+            let head = input[i..std.num.min(i + 5, len)].ascii_lower_str()
+            if head.starts_with("var(") { fn_name = "var" }
+            else if head.starts_with("env(") { fn_name = "env" }
+            else if head.starts_with("attr(") { fn_name = "attr" }
+            else if head.starts_with("if(") { fn_name = "if" }
+        }
+        if fn_name == "" {
+            out.push_byte(input.byte(i))
+            i += 1
+            continue
+        }
+        let open = i + fn_name.len()
+        let .Some(close) = find_matching_paren(input, open) else {
+            out.push(input[i..].clone())
+            return (out, false)
+        }
+        let whole = input[i..close + 1].clone()
+        let inner = input[open + 1..close].trim().clone()
+        let (rep, good) = match fn_name {
+            "var" => c.trace_var(d, n, set, whole, inner, mut seen, mut steps, depth)
+            "env" => c.trace_env(d, n, set, whole, inner, mut seen, mut steps, depth)
+            "attr" => c.trace_attr(d, n, set, whole, inner, mut seen, mut steps, depth)
+            _ => c.trace_if(d, n, set, whole, inner, mut seen, mut steps, depth)
+        }
+        out.push(rep)
+        ok = ok && good
+        i = close + 1
+    }
+    (out, ok)
+}
+
+priv fn Css.trace_var(
+    mut c: Css, d: dom.Dom, n: dom.NodeId, set: u32, whole: str, inner: str,
+    mut seen: Vec<str>, mut steps: Vec<TraceStep>, depth: u32,
+) -> (str, bool) {
+    let (name, fallback) = split_top_comma(inner)
+    if !name.starts_with("--") {
+        if steps.len() < 32 { steps.push(TraceStep { expr: whole, resolved: "", source: "invalid var()", ok: false }) }
+        return ("", false)
+    }
+    if seen.contains(name) {
+        if steps.len() < 32 { steps.push(TraceStep { expr: whole, resolved: "", source: "cycle", ok: false }) }
+        return ("", false)
+    }
+    let val = c.variable(set, name)
+    if val != "" {
+        seen.push(name.clone())
+        let (exp, ok) = c.trace_expand(d, n, set, val.trim(), mut seen, mut steps, depth + 1)
+        let _ = seen.try_pop()
+        if steps.len() < 32 { steps.push(TraceStep { expr: whole, resolved: exp.clone(), source: "custom property $name", ok }) }
+        return (exp, ok)
+    }
+    if fallback is .Some(fb) {
+        let (exp, ok) = c.trace_expand(d, n, set, fb, mut seen, mut steps, depth + 1)
+        if steps.len() < 32 { steps.push(TraceStep { expr: whole, resolved: exp.clone(), source: "fallback", ok }) }
+        return (exp, ok)
+    }
+    if steps.len() < 32 { steps.push(TraceStep { expr: whole, resolved: "", source: "undefined", ok: false }) }
+    ("", false)
+}
+
+priv fn Css.trace_env(
+    mut c: Css, d: dom.Dom, n: dom.NodeId, set: u32, whole: str, inner: str,
+    mut seen: Vec<str>, mut steps: Vec<TraceStep>, depth: u32,
+) -> (str, bool) {
+    let (name, fallback) = split_top_comma(inner)
+    if is_inset(name.ascii_lower_str()) {
+        if steps.len() < 32 { steps.push(TraceStep { expr: whole, resolved: "0px", source: "env($name)", ok: true }) }
+        return ("0px", true)
+    }
+    if fallback is .Some(fb) {
+        let (exp, ok) = c.trace_expand(d, n, set, fb, mut seen, mut steps, depth + 1)
+        if steps.len() < 32 { steps.push(TraceStep { expr: whole, resolved: exp.clone(), source: "env fallback", ok }) }
+        return (exp, ok)
+    }
+    if steps.len() < 32 { steps.push(TraceStep { expr: whole, resolved: "", source: "undefined env()", ok: false }) }
+    ("", false)
+}
+
+priv fn Css.trace_attr(
+    mut c: Css, d: dom.Dom, n: dom.NodeId, set: u32, whole: str, inner: str,
+    mut seen: Vec<str>, mut steps: Vec<TraceStep>, depth: u32,
+) -> (str, bool) {
+    let (spec, fallback) = split_top_comma(inner)
+    let parts = spec.split_whitespace()
+    if parts.is_empty() {
+        if steps.len() < 32 { steps.push(TraceStep { expr: whole, resolved: "", source: "invalid attr()", ok: false }) }
+        return ("", false)
+    }
+    let attr_name = parts[0].clone()
+    let unit = if parts.len() > 1 { parts[1].clone() } else { "raw-string" }
+    if n.is_some() && d.has_attr(n, attr_name) {
+        let raw_val = d.attr_or_empty(n, attr_name)
+        let res = if unit == "raw-string" || unit.starts_with("type(") {
+            if unit == "raw-string" { "\"$raw_val\"" } else { raw_val }
+        } else if unit == "number" {
+            raw_val.trim().clone()
+        } else {
+            "${raw_val.trim()}$unit"
+        }
+        if steps.len() < 32 { steps.push(TraceStep { expr: whole, resolved: res.clone(), source: "attr($attr_name)", ok: true }) }
+        return (res, true)
+    }
+    if fallback is .Some(fb) {
+        let (exp, ok) = c.trace_expand(d, n, set, fb, mut seen, mut steps, depth + 1)
+        if steps.len() < 32 { steps.push(TraceStep { expr: whole, resolved: exp.clone(), source: "attr fallback", ok }) }
+        return (exp, ok)
+    }
+    if steps.len() < 32 { steps.push(TraceStep { expr: whole, resolved: "", source: "missing attribute $attr_name", ok: false }) }
+    ("", false)
+}
+
+priv fn Css.trace_if(
+    mut c: Css, d: dom.Dom, n: dom.NodeId, set: u32, whole: str, inner: str,
+    mut seen: Vec<str>, mut steps: Vec<TraceStep>, depth: u32,
+) -> (str, bool) {
+    let branches = inner.split(";")
+    for raw_b in branches {
+        let b = raw_b.trim()
+        if b == "" { continue }
+        let .Some(colon) = b.find(":") else { continue }
+        // Find top-level colon outside `style(...)` parentheses.
+        let (p_depth, split_at) = (0u32, std.u64.MAX)
+        for j in 0..b.len() {
+            let ch = b.byte(j)
+            if ch == '(' { p_depth += 1 }
+            else if ch == ')' && p_depth > 0 { p_depth -= 1 }
+            else if ch == ':' && p_depth == 0 {
+                split_at = j
+                break
+            }
+        }
+        let _ = colon
+        if split_at == std.u64.MAX { continue }
+        let cond = b[..split_at].trim()
+        let val = b[split_at + 1..].trim()
+        let matched = cond.eq_ignore_ascii_case("else")
+        if !matched && cond.ascii_lower_str().starts_with("style(") && cond.ends_with(")") {
+            let sc = cond[6..cond.len() - 1].trim()
+            if sc.find(":") is .Some(sc_at) {
+                let lhs = sc[..sc_at].trim()
+                let rhs = sc[sc_at + 1..].trim()
+                if lhs.starts_with("--") { matched = c.variable(set, lhs).trim() == rhs }
+            }
+        }
+        if matched {
+            let (exp, ok) = c.trace_expand(d, n, set, val, mut seen, mut steps, depth + 1)
+            if steps.len() < 32 { steps.push(TraceStep { expr: whole, resolved: exp.clone(), source: "if($cond)", ok }) }
+            return (exp, ok)
+        }
+    }
+    if steps.len() < 32 { steps.push(TraceStep { expr: whole, resolved: "", source: "no matching if() branch", ok: false }) }
+    ("", false)
+}
+
+/// Property-name autocomplete sourced directly from Odin's compiled `c.props` table.
+pub fn Css.complete_properties(c: Css, prefix: str, limit: u64) -> Vec<str> {
+    let cap = std.num.min(limit, 128)
+    let p = prefix.trim().ascii_lower_str()
+    let out: Vec<str> = []
+    for k in c.props.keys() {
+        if p == "" || k.starts_with(p) { out.push(k.clone()) }
+    }
+    out.sort()
+    if out.len() > cap { out.truncate(cap) }
+    out
+}
+
+priv fn enum_words<T: js.Builtins>() -> Vec<str> { [kebab(T.name(i)) for i in 0..T.count()] }
+
+priv fn push_cand(prefix: str, w: str, mut seen: Set<str>, mut out: Vec<str>, cap: u64) {
+    if (prefix == "" || w.ascii_lower_str().starts_with(prefix)) && seen.insert(w.clone()) && out.len() < cap {
+        out.push(w)
+    }
+}
+
+/// Value autocomplete sourced from global keywords, compiled CSS enum tables, colors, and in-scope `--vars`.
+pub fn Css.complete_values(c: Css, set: u32, prop_name: str, prefix: str, limit: u64) -> Vec<str> {
+    let cap = std.num.min(limit, 128)
+    let p = prefix.trim().ascii_lower_str()
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    // Global CSS keywords.
+    for kw in ["inherit", "initial", "unset", "revert", "revert-layer", "revert-rule"] { push_cand(p, kw, mut seen, mut out, cap) }
+    // In-scope custom properties (when prefix starts with `var(` or `--`, or empty).
+    let wants_var = p == "" || p.starts_with("var") || p.starts_with("--")
+    if wants_var {
+        let vars: view Vars = c.cascade.vars
+        let var_names: Vec<str> = []
+        if set < vars.sets.len() {
+            for item in vars.sets[set].items { var_names.push(c.words.text(item.name).to_owned()) }
+        }
+        for name_w in vars.registered.keys() {
+            let s = c.words.text(name_w).to_owned()
+            if !var_names.contains(s) { var_names.push(s) }
+        }
+        var_names.sort()
+        for vn in var_names {
+            if p.starts_with("--") { push_cand(p, vn, mut seen, mut out, cap) } else { push_cand(p, "var($vn)", mut seen, mut out, cap) }
+        }
+    }
+    let pn = prop_name.trim().ascii_lower_str()
+    if c.find_prop(pn) is .Some(prop) {
+        let kws: Vec<str> = match prop {
+            .Display => enum_words<Display>()
+            .Position => enum_words<Position>()
+            .Float => enum_words<Float>()
+            .Clear => enum_words<Clear>()
+            .Overflow | .OverflowX | .OverflowY => enum_words<Overflow>()
+            .BoxSizing => enum_words<BoxSizing>()
+            .Visibility => enum_words<Visibility>()
+            .FlexDirection => enum_words<FlexDirection>()
+            .FlexWrap => enum_words<FlexWrap>()
+            .JustifyContent | .AlignItems | .AlignSelf | .AlignContent | .JustifyItems | .JustifySelf => enum_words<Align>()
+            .TextAlign => enum_words<TextAlign>()
+            .TextAlignLast => enum_words<TextAlignLast>()
+            .WhiteSpace => enum_words<WhiteSpace>()
+            .Cursor => enum_words<Cursor>()
+            .MixBlendMode => enum_words<Blend>()
+            .FontStyle => ["normal", "italic", "oblique"]
+            .Color | .BackgroundColor | .BorderTopColor | .BorderRightColor | .BorderBottomColor | .BorderLeftColor
+                | .BorderColor | .OutlineColor | .TextDecorationColor | .Fill | .Stroke | .AccentColor | .CaretColor => named_color_names()
+            _ => []
+        }
+        for kw in kws { push_cand(p, kw, mut seen, mut out, cap) }
+    }
+    out.sort()
+    if out.len() > cap { out.truncate(cap) }
+    out
+}

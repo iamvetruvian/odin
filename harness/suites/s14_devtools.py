@@ -13,6 +13,9 @@ from harness.registry import BugRecord, RunContext, SuiteResult, SuiteSpec
 
 CORE_JS_BUDGET_BYTES = 35 * 1024       # 35,840 B
 ELEMENTS_JS_BUDGET_BYTES = 28 * 1024   # 28,672 B
+STYLES_JS_BUDGET_BYTES = 32 * 1024     # 32,768 B
+LAYOUT_JS_BUDGET_BYTES = 12 * 1024     # 12,288 B
+CSS_EDITORS_JS_BUDGET_BYTES = 28 * 1024  # 28,672 B
 RESIDENT_JS_BUDGET_BYTES = 150 * 1024  # 153,600 B
 COLD_OPEN_BUDGET_MS = 35.0
 WARM_OPEN_BUDGET_MS = 15.0
@@ -26,8 +29,11 @@ REQUIRED_FILES = (
     "devtools/ui/settings.blood",
     "devtools/ui/elements.blood",
     "devtools/ui/styles.blood",
+    "devtools/ui/layout.blood",
+    "devtools/ui/css_editors.blood",
     "devtools/ui/console.blood",
     "devtools/ui/network.blood",
+    "engine/css/diagnose.blood",
     "engine/page/devtools/router.blood",
     "engine/page/devtools/dom.blood",
     "engine/page/devtools/styles.blood",
@@ -101,6 +107,9 @@ def evaluate_devtools_static(repo_root: pathlib.Path) -> tuple[bool, list[str], 
     # 3. Payload budgets & 4. Forbidden DOM/XSS sinks across devtools/ui/*.blood
     core_js_bytes = 0
     elements_js_bytes = 0
+    styles_js_bytes = 0
+    layout_js_bytes = 0
+    css_editors_js_bytes = 0
     resident_js_bytes = 0
     ui_dir = repo_root / "devtools/ui"
     if ui_dir.is_dir():
@@ -115,7 +124,14 @@ def evaluate_devtools_static(repo_root: pathlib.Path) -> tuple[bool, list[str], 
             elif rel == "devtools/ui/elements.blood":
                 elements_js_bytes = pbytes
                 resident_js_bytes += pbytes
-            elif rel in ("devtools/ui/styles.blood", "devtools/ui/console.blood", "devtools/ui/network.blood"):
+            elif rel == "devtools/ui/styles.blood":
+                styles_js_bytes = pbytes
+                resident_js_bytes += pbytes
+            elif rel == "devtools/ui/layout.blood":
+                layout_js_bytes = pbytes
+            elif rel == "devtools/ui/css_editors.blood":
+                css_editors_js_bytes = pbytes
+            elif rel in ("devtools/ui/console.blood", "devtools/ui/network.blood"):
                 resident_js_bytes += pbytes
             for sink_name, pat in FORBIDDEN_SINKS:
                 if pat.search(payload):
@@ -131,6 +147,12 @@ def evaluate_devtools_static(repo_root: pathlib.Path) -> tuple[bool, list[str], 
         fail("DT-CORE-BUDGET", "Core shell JS exceeds 35 KB budget", "devtools/ui/core.blood", f"{core_js_bytes} B", f"1..={CORE_JS_BUDGET_BYTES} B")
     if elements_js_bytes == 0 or elements_js_bytes > ELEMENTS_JS_BUDGET_BYTES:
         fail("DT-ELEMENTS-BUDGET", "Elements module JS exceeds 28 KB budget", "devtools/ui/elements.blood", f"{elements_js_bytes} B", f"1..={ELEMENTS_JS_BUDGET_BYTES} B")
+    if styles_js_bytes == 0 or styles_js_bytes > STYLES_JS_BUDGET_BYTES:
+        fail("DT-STYLES-BUDGET", "Styles module JS exceeds 32 KB budget", "devtools/ui/styles.blood", f"{styles_js_bytes} B", f"1..={STYLES_JS_BUDGET_BYTES} B")
+    if layout_js_bytes == 0 or layout_js_bytes > LAYOUT_JS_BUDGET_BYTES:
+        fail("DT-LAYOUT-BUDGET", "Layout module JS exceeds 12 KB budget", "devtools/ui/layout.blood", f"{layout_js_bytes} B", f"1..={LAYOUT_JS_BUDGET_BYTES} B")
+    if css_editors_js_bytes == 0 or css_editors_js_bytes > CSS_EDITORS_JS_BUDGET_BYTES:
+        fail("DT-CSS-EDITORS-BUDGET", "CSS editors module JS exceeds 28 KB budget", "devtools/ui/css_editors.blood", f"{css_editors_js_bytes} B", f"1..={CSS_EDITORS_JS_BUDGET_BYTES} B")
     if resident_js_bytes > RESIDENT_JS_BUDGET_BYTES:
         fail("DT-RESIDENT-BUDGET", "Everyday resident JS exceeds 150 KB budget", "devtools/ui/", f"{resident_js_bytes} B", f"<= {RESIDENT_JS_BUDGET_BYTES} B")
 
@@ -172,12 +194,19 @@ def evaluate_devtools_static(repo_root: pathlib.Path) -> tuple[bool, list[str], 
         if not km or int(km.group(1)) != dt_fmt:
             fail("DT-FMT-KEPT", "DEVTOOLS_FORMAT mismatch or missing in profile/kept_tests.blood", "profile/kept_tests.blood", km.group(1) if km else "missing", f"DEVTOOLS_FORMAT == {dt_fmt}")
 
-    details.append(f"core_js_bytes={core_js_bytes}/{CORE_JS_BUDGET_BYTES}, elements_js_bytes={elements_js_bytes}/{ELEMENTS_JS_BUDGET_BYTES}, resident_js_bytes={resident_js_bytes}/{RESIDENT_JS_BUDGET_BYTES}")
+    details.append(
+        f"core={core_js_bytes}/{CORE_JS_BUDGET_BYTES}, elements={elements_js_bytes}/{ELEMENTS_JS_BUDGET_BYTES}, "
+        f"styles={styles_js_bytes}/{STYLES_JS_BUDGET_BYTES}, layout={layout_js_bytes}/{LAYOUT_JS_BUDGET_BYTES}, "
+        f"css_editors={css_editors_js_bytes}/{CSS_EDITORS_JS_BUDGET_BYTES}, resident={resident_js_bytes}/{RESIDENT_JS_BUDGET_BYTES}"
+    )
     details.append(f"TOOLS_PROTO_VER={proto_ver}, DEVTOOLS_FORMAT={dt_fmt}")
     details.extend(errors)
     metrics = {
         "core_js_bytes": core_js_bytes,
         "elements_js_bytes": elements_js_bytes,
+        "styles_js_bytes": styles_js_bytes,
+        "layout_js_bytes": layout_js_bytes,
+        "css_editors_js_bytes": css_editors_js_bytes,
         "resident_js_bytes": resident_js_bytes,
         "tools_proto_ver": proto_ver,
         "devtools_format": dt_fmt,
@@ -220,7 +249,7 @@ def _run_xvfb_lifecycle(ctx: RunContext) -> tuple[bool, list[str], list[BugRecor
                 timeout=30,
             )
             stderr = proc.stderr or ""
-            for step in ("closed", "cold_open", "closed_after", "warm_open", "overlay_paint", "overlay_clear", "teardown_done"):
+            for step in ("closed", "cold_open", "closed_after", "warm_open", "styles_inspect", "overlay_paint", "layout_overlay_paint", "overlay_clear", "teardown_done"):
                 if f"devtools_selftest={step}" not in stderr:
                     bugs.append(BugRecord(
                         id=f"DT-SELFTEST-{step.upper()}",

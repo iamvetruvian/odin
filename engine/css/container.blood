@@ -208,7 +208,7 @@ priv fn Cascade.ask_again(mut k: Cascade, mut c: Css, mut d: dom.Dom, mut fonts:
 }
 
 /// Whether each part of what stands behind `@container` is a name, a condition, or both.
-fn is_container_list(c: Css, v: [Token], from: u64, to: u64) -> bool {
+pub fn is_container_list(c: Css, v: [Token], from: u64, to: u64) -> bool {
     let at = from
     loop {
         let end = find_kind(v, at, to, .Comma)

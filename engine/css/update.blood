@@ -146,6 +146,7 @@ pub fn Cascade.start_over(mut k: Cascade, mut c: Css) {
     k.vars = Vars.new()
     k.built = Built.new()
     k.stood = []
+    k.layer_trees.clear()
     k.fresh_size = 0
     k.changed = true
 }

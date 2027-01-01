@@ -34,8 +34,168 @@ priv fn is_link(d: dom.Dom, n: dom.NodeId) -> bool {
     if e.space == .Html { e.tag is .A | .Area && d.has_attr(n, "href") } else { e.space is .Svg | .Math && d.words.text(e.name) == "a" && d.href(n).is_some() }
 }
 
+/// Ancestor propagation bits stored in `Dom.forced_ancestors`.
+pub const ANC_HOVER: u8 = 1
+pub const ANC_ACTIVE: u8 = 2
+pub const ANC_FOCUS_WITHIN: u8 = 4
+
+/// Maps a DevTools `:hov` pseudo-class name to its `State` variant.
+pub fn forced_state_of_name(name: str) -> Option<State> {
+    match name {
+        "hover" | ":hover" => .Some(.Hover)
+        "active" | ":active" => .Some(.Active)
+        "focus" | ":focus" => .Some(.Focus)
+        "focus-visible" | ":focus-visible" => .Some(.FocusVisible)
+        "focus-within" | ":focus-within" => .Some(.FocusWithin)
+        "target" | ":target" => .Some(.Target)
+        "visited" | ":visited" => .Some(.Visited)
+        "link" | ":link" => .Some(.Link)
+        "checked" | ":checked" => .Some(.Checked)
+        "indeterminate" | ":indeterminate" => .Some(.Indeterminate)
+        "disabled" | ":disabled" => .Some(.Disabled)
+        "enabled" | ":enabled" => .Some(.Enabled)
+        "valid" | ":valid" => .Some(.Valid)
+        "invalid" | ":invalid" => .Some(.Invalid)
+        "user-valid" | ":user-valid" => .Some(.UserValid)
+        "user-invalid" | ":user-invalid" => .Some(.UserInvalid)
+        "required" | ":required" => .Some(.Required)
+        "optional" | ":optional" => .Some(.Optional)
+        "read-only" | ":read-only" => .Some(.ReadOnly)
+        "read-write" | ":read-write" => .Some(.ReadWrite)
+        "in-range" | ":in-range" => .Some(.InRange)
+        "out-of-range" | ":out-of-range" => .Some(.OutOfRange)
+        "placeholder-shown" | ":placeholder-shown" => .Some(.PlaceholderShown)
+        "open" | ":open" => .Some(.Open)
+        _ => .None
+    }
+}
+
+/// Canonical `:hov` names exposed by DevTools UI and `styles_data`.
+pub const FORCED_STATE_NAMES: [str; 24] = [
+    "hover", "active", "focus", "focus-visible", "focus-within", "target", "visited", "link",
+    "checked", "indeterminate", "disabled", "enabled", "valid", "invalid", "user-valid", "user-invalid",
+    "required", "optional", "read-only", "read-write", "in-range", "out-of-range", "placeholder-shown", "open",
+]
+
+@overflow(wrap)
+priv fn state_bit(s: State) -> u64 { 1u64 << State.index(s) }
+
+/// Returns the mutually exclusive inverse bit for the 7 paired pseudo-classes, or `0`.
+priv fn forced_inverse_bit(s: State) -> u64 {
+    match s {
+        .Visited => state_bit(.Link)
+        .Link => state_bit(.Visited)
+        .Disabled => state_bit(.Enabled)
+        .Enabled => state_bit(.Disabled)
+        .Valid => state_bit(.Invalid)
+        .Invalid => state_bit(.Valid)
+        .UserValid => state_bit(.UserInvalid)
+        .UserInvalid => state_bit(.UserValid)
+        .Required => state_bit(.Optional)
+        .Optional => state_bit(.Required)
+        .ReadOnly => state_bit(.ReadWrite)
+        .ReadWrite => state_bit(.ReadOnly)
+        .InRange => state_bit(.OutOfRange)
+        .OutOfRange => state_bit(.InRange)
+        _ => 0
+    }
+}
+
+/// Rebuilds `Dom.forced_ancestors` along `beyond` chains whenever forced state changes, touching changed nodes.
+priv fn rebuild_forced_ancestors(mut d: dom.Dom) {
+    let old = std.mem.replace(mut d.forced_ancestors, Map.new())
+    let next: Map<u32, u8> = Map.new()
+    let (h_bit, a_bit) = (state_bit(.Hover), state_bit(.Active))
+    let f_mask = state_bit(.Focus) | state_bit(.FocusVisible) | state_bit(.FocusWithin)
+    let keys = d.forced_states.keys()
+    for i in keys {
+        if i >= d.nodes.len() || d.nodes[i].kind != .Element { continue }
+        let bits = d.forced_states.get_cloned(i) ?? 0
+        let mask: u8 = (if (bits & h_bit) != 0 { ANC_HOVER } else { 0 })
+            | (if (bits & a_bit) != 0 { ANC_ACTIVE } else { 0 })
+            | (if (bits & f_mask) != 0 { ANC_FOCUS_WITHIN } else { 0 })
+        if mask == 0 { continue }
+        let at = dom.NodeId { i }
+        while at.is_some() {
+            let cur = next.get_cloned(at.i) ?? 0
+            if (cur & mask) == mask { break }
+            next.insert(at.i, cur | mask)
+            at = beyond(d, at)
+        }
+    }
+    let changed: Set<u32> = Set.new()
+    for i in old.keys() {
+        if (old.get_cloned(i) ?? 0) != (next.get_cloned(i) ?? 0) { let _ = changed.insert(i) }
+    }
+    for i in next.keys() {
+        if (old.get_cloned(i) ?? 0) != (next.get_cloned(i) ?? 0) { let _ = changed.insert(i) }
+    }
+    d.forced_ancestors = move next
+    for i in changed.items() {
+        if i < d.nodes.len() && d.nodes[i].kind != .Free { d.touch(dom.NodeId { i }, .Own) }
+    }
+}
+
+/// Forces or clears a `:hov` pseudo-class on `n`, keeping inverse pairs and ancestors consistent.
+pub fn Css.set_forced_state(mut c: Css, mut d: dom.Dom, n: dom.NodeId, name: str, on: bool) -> bool {
+    if n.is_none() || n.i >= d.nodes.len() || !d.is_element(n) { return false }
+    if name == "starting-style" || name == "@starting-style" { return c.set_forced_starting(mut d, n, on) }
+    let .Some(s) = forced_state_of_name(name) else { return false }
+    let bit = state_bit(s)
+    let inv = forced_inverse_bit(s)
+    d.set_forced_state(n, bit, on, inv)
+    rebuild_forced_ancestors(mut d)
+    if s is .Visited | .Link {
+        // `:visited`/`:link` rules split into color/non-color shares at match time.
+        c.cascade.changed = true
+    }
+    true
+}
+
+/// Returns the list of actively forced pseudo-class names on `n`.
+pub fn Css.forced_states_of(c: Css, d: dom.Dom, n: dom.NodeId) -> Vec<str> {
+    let out: Vec<str> = []
+    if !d.forced_states.is_empty() {
+        let bits = d.forced_states.get_cloned(n.i) ?? 0
+        if bits != 0 {
+            for name in FORCED_STATE_NAMES {
+                if forced_state_of_name(name) is .Some(s) && (bits & state_bit(s)) != 0 { out.push(name) }
+            }
+        }
+    }
+    if !c.cascade.forced_starting.is_empty() && c.cascade.forced_starting.contains(n.i) { out.push("starting-style") }
+    out
+}
+
+/// Fast `O(1)` forced-state override (`None` = use normal DOM state). `.Visited`/`.Link` go through `is_followed`.
+@inline
+priv fn forced_state_override(state: State, d: dom.Dom, n: dom.NodeId) -> Option<bool> {
+    match state {
+        .Hover => if !d.forced_ancestors.is_empty() && ((d.forced_ancestors.get_cloned(n.i) ?? 0) & ANC_HOVER) != 0 { .Some(true) } else { .None }
+        .Active => if !d.forced_ancestors.is_empty() && ((d.forced_ancestors.get_cloned(n.i) ?? 0) & ANC_ACTIVE) != 0 { .Some(true) } else { .None }
+        .FocusWithin => if !d.forced_ancestors.is_empty() && ((d.forced_ancestors.get_cloned(n.i) ?? 0) & ANC_FOCUS_WITHIN) != 0 { .Some(true) } else { .None }
+        .Link | .Visited => .None
+        _ => {
+            let bits = d.forced_states.get_cloned(n.i) ?? 0
+            if bits == 0 { return .None }
+            if (bits & state_bit(state)) != 0 { return .Some(true) }
+            let inv = forced_inverse_bit(state)
+            if inv != 0 && (bits & inv) != 0 { return .Some(false) }
+            .None
+        }
+    }
+}
+
 /// Whether the user followed a link. One that leads nowhere always looks so, as in all browsers.
-pub fn is_followed(d: dom.Dom, n: dom.NodeId) -> bool { d.is_seen(n) || d.href(n) == .Some("") }
+pub fn is_followed(d: dom.Dom, n: dom.NodeId) -> bool {
+    if !d.forced_states.is_empty() {
+        if d.forced_states.get_cloned(n.i) is .Some(bits) {
+            if (bits & state_bit(.Visited)) != 0 { return true }
+            if (bits & state_bit(.Link)) != 0 { return false }
+        }
+    }
+    d.is_seen(n) || d.href(n) == .Some("")
+}
 
 /// Whether `n` is in a link that the user followed, or is one.
 fn is_in_followed(d: dom.Dom, n: dom.NodeId) -> bool {
@@ -46,6 +206,9 @@ fn is_in_followed(d: dom.Dom, n: dom.NodeId) -> bool {
 
 /// Whether element `n` is in this state.
 pub fn State.holds(state: State, d: dom.Dom, m: Matcher, n: dom.NodeId) -> bool {
+    if !d.forced_states.is_empty() {
+        if forced_state_override(state, d, n) is .Some(v) { return v }
+    }
     let e: view dom.Node = d.nodes[n.i]
     match state {
         .Root => is_root(d, n) || e.tag == .Other && d.words.text(e.name) == " cue"

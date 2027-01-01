@@ -1,0 +1,292 @@
+/// Lazy CSS Visual Editors loaded on first swatch/editor click (`SPEC-03`, hard cap: `<= 28 KB` JS).
+/// Provides 6 popovers: Wide-Gamut Color Picker, Angle Clock, Shadow Editor, Cubic-Bezier/`linear()`
+/// Easing Editor, Flex/Grid Alignment Icons, and Anchor `position-area` 3×3 Editor.
+/// Strictly `textContent`/`createElementNS` (zero HTML sinks).
+namespace odin.devtools
+
+const PART_CSS_EDITORS: str = r##"
+const {make,rpc}=ctx
+const pj=t=>{try{return typeof t==='string'?JSON.parse(t):t}catch{return {}}}
+const ask=(m,f,p={},t=ctx.activeTab)=>rpc(`tools.styles.${m}`,{tab:t,frame:f,...p}).then(pj)
+const SPACES=['hex','rgb','hsl','hwb','lab','lch','oklab','oklch','display-p3','srgb']
+const PRESETS={ease:[.25,.1,.25,1],'ease-in':[.42,0,1,1],'ease-out':[0,0,.58,1],'ease-in-out':[.42,0,.58,1],spring:[.34,1.56,.64,1]}
+const css=document.createElement('style')
+css.textContent=`.ce-pop{position:fixed;z-index:54;width:258px;padding:8px;border:1px solid var(--line);border-radius:7px;background:var(--raised);box-shadow:0 8px 24px var(--shade);font:11px/15px var(--face);color:var(--ink)}.ce-row{display:flex;align-items:center;gap:6px;margin-top:6px}.ce-row label{min-width:44px;color:var(--soft)}.ce-row input[type=range]{flex:1}.ce-row input[type=text],.ce-row select{flex:1;height:20px;padding:0 4px;border:1px solid var(--line);border-radius:3px;background:var(--field);font:11px var(--code)}.ce-btn{padding:2px 6px;border:1px solid var(--line);border-radius:4px;background:var(--field)}.ce-btn:hover,.ce-btn[aria-pressed="true"]{background:var(--pick);border-color:var(--number)}.ce-sw{width:16px;height:16px;border-radius:3px;border:1px solid var(--soft);cursor:pointer;flex:none}.ce-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:2px;margin-top:6px}.ce-grid button{height:28px;border:1px solid var(--line);border-radius:3px;background:var(--field);font-size:10px}.ce-grid button.on{background:var(--pick);border-color:var(--number)}.ce-grid .mid{background:var(--bar);color:var(--soft)}.ce-icons{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}.ce-icons button{display:flex;flex-direction:column;align-items:center;gap:2px;padding:4px 5px;border:1px solid var(--line);border-radius:4px;background:var(--field);font-size:10px}.ce-icons button.on{background:var(--pick);border-color:var(--number)}.ce-pad{position:relative;width:110px;height:110px;border:1px solid var(--line);border-radius:4px;background:var(--field);cursor:crosshair}.ce-dot{position:absolute;width:8px;height:8px;margin:-4px 0 0 -4px;border-radius:50%;background:var(--number)}.ce-hdr{display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;font-weight:600}.ce-cv{display:block;border:1px solid var(--line);border-radius:4px;cursor:crosshair}`
+document.head.append(css)
+
+let popEl=null,shutFn=null
+function close(){
+  if(shutFn){document.removeEventListener('pointerdown',shutFn,true);shutFn=null}
+  popEl?.remove();popEl=null
+}
+function mountPop(anchor,title,kids){
+  close()
+  const r=anchor?.getBoundingClientRect?.()||{left:40,bottom:60}
+  popEl=make('div',{className:'ce-pop',role:'dialog',ariaLabel:title},
+    make('div',{className:'ce-hdr'},title,make('button',{type:'button',textContent:'×',ariaLabel:'Close editor',onclick:close})),
+    ...(Array.isArray(kids)?kids:[kids]))
+  document.body.append(popEl)
+  const w=popEl.offsetWidth||260,h=popEl.offsetHeight||240
+  popEl.style.left=`${Math.max(4,Math.min(r.left,innerWidth-w-4))}px`
+  popEl.style.top=`${Math.max(4,Math.min(r.bottom+4,innerHeight-h-4))}px`
+  shutFn=e=>{if(popEl&&!popEl.contains(e.target)&&e.target!==anchor)close()}
+  setTimeout(()=>document.addEventListener('pointerdown',shutFn,true),0)
+}
+const clamp=(x,a,b)=>Math.max(a,Math.min(b,x))
+
+// 1. Wide-Gamut Color Picker with sRGB/P3 gamut curve, 10 formats, WCAG/APCA Lc & Eyedropper
+function openColor(anchor,{tab,frame,node,value,onApply,bgNode}){
+  let space='hex',cur=value||'#3b82f6',hue=215,alpha=1,curInfo=null,mixB='#ffffff',mixPct=50
+  const cv=make('canvas',{className:'ce-cv',width:240,height:128})
+  const g=cv.getContext('2d')
+  const hSl=make('input',{type:'range',min:0,max:360,value:hue})
+  const aSl=make('input',{type:'range',min:0,max:100,value:100})
+  const spSel=make('select',{ariaLabel:'Color space'},...SPACES.map(s=>make('option',{value:s,textContent:s})))
+  const outIn=make('input',{type:'text',value:cur,ariaLabel:'Color value'})
+  const infoEl=make('div',{className:'soft',style:'margin-top:4px;font:10px/14px var(--code)'})
+  const mixPre=make('div',{style:'flex:1;height:16px;border:1px solid var(--line);border-radius:3px'})
+  const mixIn=make('input',{type:'text',value:mixB,ariaLabel:'Mix color',style:'width:72px'})
+  const mixSl=make('input',{type:'range',min:0,max:100,value:mixPct})
+  const varRow=make('div',{style:'display:flex;flex-wrap:wrap;gap:3px;margin-top:6px'})
+  const drawSpectrum=()=>{
+    for(let x=0;x<240;x+=4){
+      const s=x/240
+      const grad=g.createLinearGradient(0,0,0,128)
+      grad.addColorStop(0,`hsl(${hue},${Math.round(s*100)}%,100%)`)
+      grad.addColorStop(.5,`hsl(${hue},${Math.round(s*100)}%,50%)`)
+      grad.addColorStop(1,'#000')
+      g.fillStyle=grad;g.fillRect(x,0,4,128)
+    }
+    const drawCurve=(pts,stroke)=>{
+      if(!pts?.length)return
+      g.save();g.strokeStyle=stroke;g.lineWidth=1.4;g.beginPath()
+      pts.forEach(([l,c],i)=>{const px=clamp(c/0.4,0,1)*240,py=(1-clamp(l,0,1))*128;i?g.lineTo(px,py):g.moveTo(px,py)})
+      g.stroke();g.restore()
+    }
+    if(curInfo){drawCurve(curInfo.gamutP3,'#f59e0b');drawCurve(curInfo.gamutSrgb,'#ffffff')}
+  }
+  const updateMix=()=>{mixPre.style.background=`color-mix(in oklch, ${cur} ${mixPct}%, ${mixB})`}
+  async function sync(text){
+    cur=text;outIn.value=text;updateMix()
+    const r=await ask('color_convert',frame,{text,targetSpace:space,bgNode:bgNode||node},tab).catch(()=>({}))
+    if(r?.ok){
+      curInfo=r
+      outIn.value=r.formatted||text
+      const lc=r.apca??0,wc=r.wcag??0,aa=wc>=4.5?'AA':'fail',aaa=wc>=7?'AAA':aa
+      const gam=r.inSrgb?'sRGB':r.inP3?'P3':'wide'
+      infoEl.textContent=`${gam} · WCAG ${wc}:1 (${aaa}) · APCA Lc ${lc}`
+      drawSpectrum()
+    }else infoEl.textContent='Invalid color'
+  }
+  const pickAt=e=>{
+    const rc=cv.getBoundingClientRect()
+    const sx=clamp((e.clientX-rc.left)/rc.width,0,1),sy=clamp((e.clientY-rc.top)/rc.height,0,1)
+    const l=Math.round((1-sy)*(100-sx*50)),s=Math.round(sx*100)
+    const cStr=alpha<1?`hsla(${hue}, ${s}%, ${l}%, ${alpha.toFixed(2)})`:`hsl(${hue}, ${s}%, ${l}%)`
+    sync(cStr);onApply(outIn.value)
+  }
+  cv.onpointerdown=e=>{cv.setPointerCapture?.(e.pointerId);pickAt(e)}
+  cv.onpointermove=e=>{if(e.buttons&1)pickAt(e)}
+  hSl.oninput=()=>{hue=+hSl.value;drawSpectrum();sync(`hsla(${hue}, 80%, 50%, ${alpha.toFixed(2)})`);onApply(outIn.value)}
+  aSl.oninput=()=>{alpha=+aSl.value/100;sync(curInfo?.formats?.hex||cur)}
+  spSel.onchange=()=>{space=spSel.value;if(curInfo?.formats?.[space]){outIn.value=curInfo.formats[space];onApply(outIn.value)}else sync(cur)}
+  outIn.onchange=()=>{sync(outIn.value);onApply(outIn.value)}
+  mixIn.oninput=()=>{mixB=mixIn.value;updateMix()}
+  mixSl.oninput=()=>{mixPct=+mixSl.value;updateMix()}
+  mixPre.onclick=()=>{const mv=`color-mix(in oklch, ${outIn.value} ${mixPct}%, ${mixB})`;outIn.value=mv;onApply(mv)}
+  const eyeBtn=make('button',{type:'button',className:'ce-btn',textContent:'Dropper',title:'Sample pixel from page',onclick:()=>{
+    close();ctx.startEyedropper?.(res=>{if(res?.hex)onApply(res.hex)})
+  }})
+  const applyBtn=make('button',{type:'button',className:'ce-btn',textContent:'Apply',onclick:()=>{onApply(outIn.value);close()}})
+  ask('complete',frame,{node,kind:'value',prop:'color',prefix:'var(--'},tab).then(r=>{
+    const vs=(r.items||[]).filter(x=>x.startsWith('var(--')).slice(0,10)
+    for(const v of vs)varRow.append(make('button',{type:'button',className:'ce-btn',textContent:v.slice(4,-1),title:v,onclick:()=>{outIn.value=v;onApply(v)}}))
+  }).catch(()=>{})
+  mountPop(anchor,'Color Picker',[
+    cv,
+    make('div',{className:'ce-row'},make('label',{textContent:'Hue'}),hSl),
+    make('div',{className:'ce-row'},make('label',{textContent:'Alpha'}),aSl),
+    make('div',{className:'ce-row'},spSel,eyeBtn),
+    make('div',{className:'ce-row'},outIn,applyBtn),
+    infoEl,
+    make('div',{className:'ce-row'},make('label',{textContent:'Mix'}),mixIn,mixSl),
+    make('div',{className:'ce-row'},mixPre,make('span',{className:'soft',textContent:'click to use'})),
+    varRow,
+  ])
+  drawSpectrum();sync(cur);updateMix()
+}
+
+// 2. Angle Clock (<canvas>, Shift snaps to 15°)
+function openAngle(anchor,{value,onApply}){
+  const m=/(-?(?:\d*\.)?\d+)(deg|rad|grad|turn)/i.exec(value||'0deg')
+  let num=m?+m[1]:0,unit=m?m[2].toLowerCase():'deg'
+  const toDeg=(v,u)=>u==='rad'?v*180/Math.PI:u==='grad'?v*0.9:u==='turn'?v*360:v
+  const fromDeg=(d,u)=>+(u==='rad'?d*Math.PI/180:u==='grad'?d/0.9:u==='turn'?d/360:d).toFixed(3)
+  let deg=toDeg(num,unit)
+  const cv=make('canvas',{className:'ce-cv',width:112,height:112,style:'margin:4px auto'})
+  const g=cv.getContext('2d'),uSel=make('select',{},...['deg','rad','grad','turn'].map(u=>make('option',{value:u,textContent:u})))
+  const numIn=make('input',{type:'text',value:`${num}${unit}`})
+  uSel.value=unit
+  const draw=()=>{
+    g.clearRect(0,0,112,112);g.strokeStyle='#888';g.lineWidth=1.5;g.beginPath();g.arc(56,56,44,0,Math.PI*2);g.stroke()
+    const a=(deg-90)*Math.PI/180,px=56+Math.cos(a)*40,py=56+Math.sin(a)*40
+    g.strokeStyle='#3b82f6';g.lineWidth=2;g.beginPath();g.moveTo(56,56);g.lineTo(px,py);g.stroke()
+    g.fillStyle='#3b82f6';g.beginPath();g.arc(px,py,5,0,Math.PI*2);g.fill()
+  }
+  const emit=()=>{const txt=`${fromDeg(deg,unit)}${unit}`;numIn.value=txt;draw();onApply(txt)}
+  const move=e=>{
+    const rc=cv.getBoundingClientRect(),dx=e.clientX-(rc.left+56),dy=e.clientY-(rc.top+56)
+    let a=Math.atan2(dy,dx)*180/Math.PI+90;if(a<0)a+=360
+    deg=e.shiftKey?Math.round(a/15)*15:Math.round(a);emit()
+  }
+  cv.onpointerdown=e=>{cv.setPointerCapture?.(e.pointerId);move(e)}
+  cv.onpointermove=e=>{if(e.buttons&1)move(e)}
+  uSel.onchange=()=>{unit=uSel.value;emit()}
+  numIn.onchange=()=>{const r=/(-?(?:\d*\.)?\d+)(deg|rad|grad|turn)?/i.exec(numIn.value);if(r){unit=(r[2]||unit).toLowerCase();uSel.value=unit;deg=toDeg(+r[1],unit);emit()}}
+  mountPop(anchor,'Angle Clock',[cv,make('div',{className:'ce-row'},numIn,uSel)])
+  draw()
+}
+
+// 3. Box / Text Shadow Editor (multi-shadow, X/Y pad, blur/spread, inset, color)
+function openShadow(anchor,{value,onApply,isText}){
+  const parsePart=s=>{
+    const inset=/\binset\b/i.test(s)
+    const col=(s.match(/#[\da-f]{3,8}\b|(?:rgb|hsl|oklch|color)a?\([^)]*\)|\b[a-z]+\b(?=\s*$)/i)||['#00000080'])[0]
+    const nums=[...(s.replace(col,'').matchAll(/(-?(?:\d*\.)?\d+)px/g))].map(x=>+x[1])
+    return {x:nums[0]||0,y:nums[1]||4,b:nums[2]||8,sp:nums[3]||0,inset,col}
+  }
+  let list=(value||'').split(/,(?![^(]*\))/).map(s=>s.trim()).filter(Boolean).map(parsePart)
+  if(!list.length)list=[{x:0,y:4,b:8,sp:0,inset:false,col:'#00000080'}]
+  let idx=0
+  const tabs=make('div',{className:'ce-row',style:'flex-wrap:wrap'})
+  const pad=make('div',{className:'ce-pad'}),dot=make('div',{className:'ce-dot'});pad.append(dot)
+  const bSl=make('input',{type:'range',min:0,max:64}),spSl=make('input',{type:'range',min:-24,max:48})
+  const insCb=make('input',{type:'checkbox'}),colIn=make('input',{type:'text'})
+  const fmt=()=>list.map(s=>`${s.inset&&!isText?'inset ':''}${s.x}px ${s.y}px ${s.b}px${isText?'':` ${s.sp}px`} ${s.col}`).join(', ')
+  const emit=()=>onApply(fmt())
+  const syncUI=()=>{
+    const s=list[idx]
+    dot.style.left=`${clamp(55+s.x*2,0,110)}px`;dot.style.top=`${clamp(55+s.y*2,0,110)}px`
+    bSl.value=s.b;spSl.value=s.sp;insCb.checked=s.inset;colIn.value=s.col
+    tabs.replaceChildren(...list.map((_,i)=>make('button',{type:'button',className:'ce-btn','aria-pressed':i===idx,textContent:`#${i+1}`,onclick:()=>{idx=i;syncUI()}})),
+      make('button',{type:'button',className:'ce-btn',textContent:'+',onclick:()=>{list.push({x:2,y:2,b:6,sp:0,inset:false,col:'#00000060'});idx=list.length-1;syncUI();emit()}}))
+  }
+  const movePad=e=>{const rc=pad.getBoundingClientRect();list[idx].x=Math.round((clamp(e.clientX-rc.left,0,110)-55)/2);list[idx].y=Math.round((clamp(e.clientY-rc.top,0,110)-55)/2);syncUI();emit()}
+  pad.onpointerdown=e=>{pad.setPointerCapture?.(e.pointerId);movePad(e)}
+  pad.onpointermove=e=>{if(e.buttons&1)movePad(e)}
+  bSl.oninput=()=>{list[idx].b=+bSl.value;emit()}
+  spSl.oninput=()=>{list[idx].sp=+spSl.value;emit()}
+  insCb.onchange=()=>{list[idx].inset=insCb.checked;emit()}
+  colIn.onchange=()=>{list[idx].col=colIn.value;emit()}
+  mountPop(anchor,isText?'Text Shadow':'Box Shadow',[
+    tabs,
+    make('div',{className:'ce-row'},pad,make('div',{style:'flex:1'},
+      make('div',{className:'ce-row'},make('label',{textContent:'Blur'}),bSl),
+      isText?null:make('div',{className:'ce-row'},make('label',{textContent:'Spread'}),spSl),
+      isText?null:make('div',{className:'ce-row'},insCb,'inset'),
+      make('div',{className:'ce-row'},colIn))),
+  ])
+  syncUI()
+}
+
+// 4. Cubic-Bezier & linear() Easing Editor (<canvas> + animated preview dot)
+function openEasing(anchor,{value,onApply}){
+  const isLin=/^linear\(/i.test(value||'')
+  let pts=[.25,.1,.25,1],stops=[[0,0],[.5,.8],[1,1]],drag=-1,raf=0,t0=performance.now()
+  if(!isLin){const m=/cubic-bezier\(([^)]+)\)/i.exec(value||'');if(m){const ns=m[1].split(',').map(Number);if(ns.length===4&&ns.every(isFinite))pts=ns}}
+  else{const m=/linear\(([^)]+)\)/i.exec(value||'');if(m){const ps=m[1].split(',').map(x=>x.trim().split(/\s+/));stops=ps.map((p,i)=>[p[1]?parseFloat(p[1])/100:i/Math.max(1,ps.length-1),parseFloat(p[0])||0])}}
+  const cv=make('canvas',{className:'ce-cv',width:220,height:130})
+  const g=cv.getContext('2d'),outIn=make('input',{type:'text',value:value||''})
+  const str=()=>isLin?`linear(${stops.map(([x,y])=>`${+y.toFixed(2)} ${Math.round(x*100)}%`).join(', ')})`:`cubic-bezier(${pts.map(n=>+n.toFixed(2)).join(', ')})`
+  const ox=26,oy=104,sz=168,sy=78
+  const draw=()=>{
+    if(!popEl){cancelAnimationFrame(raf);return}
+    g.clearRect(0,0,220,130);g.strokeStyle='#8884';g.strokeRect(ox,oy-sy,sz,sy)
+    g.strokeStyle='#3b82f6';g.lineWidth=2;g.beginPath()
+    if(isLin)stops.forEach(([x,y],i)=>{const px=ox+x*sz,py=oy-y*sy;i?g.lineTo(px,py):g.moveTo(px,py)})
+    else{g.moveTo(ox,oy);g.bezierCurveTo(ox+pts[0]*sz,oy-pts[1]*sy,ox+pts[2]*sz,oy-pts[3]*sy,ox+sz,oy-sy)}
+    g.stroke()
+    if(!isLin){
+      for(const [cx,cy] of [[pts[0],pts[1]],[pts[2],pts[3]]]){g.fillStyle='#ec4899';g.beginPath();g.arc(ox+cx*sz,oy-cy*sy,5,0,Math.PI*2);g.fill()}
+    }else for(const [sx,y] of stops){g.fillStyle='#ec4899';g.beginPath();g.arc(ox+sx*sz,oy-y*sy,4,0,Math.PI*2);g.fill()}
+    const u=((performance.now()-t0)%1400)/1400
+    g.fillStyle='#10b981';g.beginPath();g.arc(ox+u*sz,118,4,0,Math.PI*2);g.fill()
+    raf=requestAnimationFrame(draw)
+  }
+  const emit=()=>{const s=str();outIn.value=s;onApply(s)}
+  cv.onpointerdown=e=>{
+    const rc=cv.getBoundingClientRect(),mx=e.clientX-rc.left,my=e.clientY-rc.top
+    if(isLin)drag=stops.findIndex(([x,y])=>Math.hypot(ox+x*sz-mx,oy-y*sy-my)<10)
+    else drag=[[pts[0],pts[1]],[pts[2],pts[3]]].findIndex(([x,y])=>Math.hypot(ox+x*sz-mx,oy-y*sy-my)<12)
+    if(drag>=0)cv.setPointerCapture?.(e.pointerId)
+  }
+  cv.onpointermove=e=>{
+    if(drag<0||!(e.buttons&1))return
+    const rc=cv.getBoundingClientRect(),x=clamp((e.clientX-rc.left-ox)/sz,0,1),y=clamp((oy-(e.clientY-rc.top))/sy,-.5,1.5)
+    if(isLin){stops[drag][0]=drag===0?0:drag===stops.length-1?1:x;stops[drag][1]=y}
+    else{pts[drag*2]=x;pts[drag*2+1]=y}
+    emit()
+  }
+  cv.onpointerup=()=>{drag=-1}
+  const pre=make('div',{className:'ce-row',style:'flex-wrap:wrap'},...Object.entries(PRESETS).map(([n,p])=>make('button',{type:'button',className:'ce-btn',textContent:n,onclick:()=>{pts=[...p];emit()}})))
+  mountPop(anchor,isLin?'linear() Easing':'Cubic Bezier',[cv,outIn,isLin?null:pre])
+  draw()
+}
+
+// 5. Visual Flex & Grid Alignment Icon Editor (SVG via createElementNS)
+function iconSvg(kind){
+  const s=document.createElementNS('http://www.w3.org/2000/svg','svg')
+  s.setAttribute('width','22');s.setAttribute('height','14');s.setAttribute('viewBox','0 0 22 14')
+  const rect=(x,y,w,h,f='currentColor')=>{const r=document.createElementNS('http://www.w3.org/2000/svg','rect');r.setAttribute('x',x);r.setAttribute('y',y);r.setAttribute('width',w);r.setAttribute('height',h);r.setAttribute('fill',f);s.append(r)}
+  if(/start/.test(kind)){rect(1,2,4,10);rect(7,2,4,10)}
+  else if(/end/.test(kind)){rect(11,2,4,10);rect(17,2,4,10)}
+  else if(/center/.test(kind)){rect(6,2,4,10);rect(12,2,4,10)}
+  else if(/between/.test(kind)){rect(1,2,4,10);rect(17,2,4,10)}
+  else if(/around|evenly/.test(kind)){rect(3,2,4,10);rect(15,2,4,10)}
+  else if(/stretch/.test(kind)){rect(2,1,7,12);rect(13,1,7,12)}
+  else if(/column/.test(kind)){rect(4,1,14,4);rect(4,8,14,4)}
+  else{rect(1,3,8,8);rect(13,3,8,8)}
+  return s
+}
+function openAlign(anchor,{value,prop,onApply}){
+  const map={
+    display:['block','flex','grid','inline-flex','inline-grid','none'],
+    'flex-direction':['row','row-reverse','column','column-reverse'],
+    'flex-wrap':['nowrap','wrap','wrap-reverse'],
+    'justify-content':['flex-start','center','flex-end','space-between','space-around','space-evenly'],
+    'align-items':['stretch','flex-start','center','flex-end','baseline'],
+    'align-content':['stretch','flex-start','center','flex-end','space-between','space-around'],
+    'justify-items':['stretch','start','center','end'],
+  }
+  const opts=map[prop]||[]
+  const row=make('div',{className:'ce-icons'},...opts.map(o=>make('button',{type:'button',className:o===value?'on':'',onclick:()=>{onApply(o);close()}},iconSvg(o),o)))
+  mountPop(anchor,prop,row)
+}
+
+// 6. CSS Anchor `position-area` 3×3 Editor
+function openAnchor(anchor,{value,onApply}){
+  const cells=[
+    ['top left','top center','top right'],
+    ['center left','center','center right'],
+    ['bottom left','bottom center','bottom right'],
+  ]
+  const grid=make('div',{className:'ce-grid'})
+  cells.flat().forEach((lbl,i)=>{
+    if(i===4){grid.append(make('button',{type:'button',className:'mid',textContent:'anchor',disabled:true}));return}
+    grid.append(make('button',{type:'button',className:value===lbl?'on':'',textContent:lbl.replace('center ','').replace(' center',''),onclick:()=>{onApply(lbl);close()}}))
+  })
+  mountPop(anchor,'position-area',grid)
+}
+
+return {
+  open:(name,anchor,opts)=>{
+    if(name==='color')openColor(anchor,opts)
+    else if(name==='angle')openAngle(anchor,opts)
+    else if(name==='shadow')openShadow(anchor,opts)
+    else if(name==='easing')openEasing(anchor,opts)
+    else if(name==='align')openAlign(anchor,opts)
+    else if(name==='anchor')openAnchor(anchor,opts)
+  },
+  close,
+}
+"##

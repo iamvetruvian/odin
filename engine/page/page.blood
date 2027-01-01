@@ -41,6 +41,10 @@ pub struct Page {
     minds_cover: bool = false
     /// The window has the keyboard.
     pub focused: bool
+    /// Real OS window focus, separate from DevTools "Emulate a focused page".
+    pub real_focused: bool = true
+    /// DevTools "Emulate a focused page" override from `Costume`.
+    pub emulate_focused: bool = false
     /// `document.designMode` is on.
     pub design_mode: Set<u32>
     /// Elements that scrolled and whose `scroll` event is still to come. The page itself is its root.
@@ -54,6 +58,7 @@ pub struct Page {
     /// The version of the document that `css` has styles for, and those of the document and the fonts
     /// that `tree` shows.
     pub styled: u64
+    pub style_version: u64 = 0
     pub laid_out: (u64, u64)
     /// `restarts` and how many styles there were when somebody last looked which fonts their text needs.
     fonts_for: (u32, u32)
@@ -270,6 +275,7 @@ fn Page.take_styles(mut p: Page) {
     // What begins in a picture that is painted ahead begins once somebody sees it.
     p.css.frames = !p.css.still && (!p.is_unseen() || p.screen.ahead.is_some())
     p.take_fonts()
+    if p.css.cascade.changed { p.style_version = p.style_version.wrapping_add(1) }
     p.effect = std.num.max(p.effect, p.css.update(mut p.dom, mut p.fonts, p.viewport()))
     p.styled = p.dom.version
     p.dom.body_scrolls = p.dom.quirks && web.scrolls_itself(p, p.dom.body())
@@ -438,6 +444,8 @@ priv fn Page.lay_out(mut p: Page) {
     // Boxes get other numbers.
     if sees { for b in std.mem.take(mut p.screen.parts.boxes) { p.screen.parts.nodes.push(p.tree.element_of(b)) } }
     p.tree.beyond = p.spare().to_f32() / p.view.scale
+    p.tree.record_flex = p.tools.record_flex
+    if !p.tools.forced_try.is_empty() || !p.tree.forced_try.is_empty() { p.tree.forced_try = p.tools.forced_try.clone() }
     let news = p.tree.update(mut p.memory, mut p.dom, p.css, mut p.fonts, p.images, view, sees, p.loader.stage != .Loaded)
     p.screen.moved = true
     p.screen.fresh = true

@@ -699,12 +699,43 @@ priv fn set_rule_head(mut p: page.Page, i: u32, r: u32, text: str) -> bool {
     let s = std.mem.replace(mut k.sheets[i], css.Sheet.new(""))
     let all = add_text(mut s, mut p.css, text)
     let (from, to) = css.trim(s.tokens, all.from.to_u64(), all.to.to_u64())
-    // No media at all are any media.
-    let ok = (from < to || s.rules[r].kind is .Media | .Page) && css.find_kind(s.tokens, from, to, .OpenCurly) == to
-    if s.rules[r].kind == .Keyframe { ok = ok && moments(p.css.words, s.tokens.view_of()[from..to]).is_some() }
-    if s.rules[r].kind == .Page { ok = ok && css.is_sheet_list(p.css, s.tokens.view_of()[from..to]) }
-    if s.rules[r].kind == .CounterStyle { ok = ok && to == from + 1 && css.names_style(p.css, s.tokens[from]) }
-    if ok && s.rules[r].kind == .Style {
+    let kind = s.rules[r].kind
+    // No media or scope prelude at all is valid.
+    let ok = (from < to || kind is .Media | .Page | .Scope) && css.find_kind(s.tokens, from, to, .OpenCurly) == to
+    let supports_on = s.rules[r].on
+    let scope_done = false
+    if kind == .Keyframe { ok = ok && moments(p.css.words, s.tokens.view_of()[from..to]).is_some() }
+    if kind == .Page { ok = ok && css.is_sheet_list(p.css, s.tokens.view_of()[from..to]) }
+    if kind == .CounterStyle { ok = ok && to == from + 1 && css.names_style(p.css, s.tokens[from]) }
+    if ok && kind == .Container {
+        ok = css.is_container_list(p.css, s.tokens, from, to)
+        if ok {
+            k.containers.scrolls = k.containers.scrolls || s.tokens.view_of()[from..to].any({ t => t.kind == .Function && p.css.words.text(t.word).eq_ignore_ascii_case("scroll-state") })
+        }
+    }
+    if ok && kind == .Supports {
+        let x = css.Cx.new(css.Style.initial(), k.scratch.view)
+        let cond = k.condition(mut p.css, s, from, to, .Support, x, 0)
+        ok = cond.is_some()
+        supports_on = cond == .Some(true)
+    }
+    if ok && kind == .Scope {
+        let (_, parent) = place_of(s, s.rules[r].parent)
+        let (old_head, old_head_text, old_list, old_start, old_end) = (s.rules[r].head, s.rules[r].head_text, s.rules[r].list, s.rules[r].start, s.rules[r].end)
+        s.rules[r].head = css.span(from, to)
+        s.rules[r].head_text = (s.texts.len() - 1).to_u32()
+        if k.read_scope(p.css, mut p.dom, mut s, r, parent) {
+            scope_done = true
+        } else {
+            s.rules[r].head = old_head
+            s.rules[r].head_text = old_head_text
+            s.rules[r].list = old_list
+            s.rules[r].start = old_start
+            s.rules[r].end = old_end
+            ok = false
+        }
+    }
+    if ok && kind == .Style {
         let (_, parent) = place_of(s, s.rules[r].parent)
         let q = css.Source { words: p.css.words, text: s.texts[s.texts.len() - 1], v: s.tokens, spaces: s.spaces }
         let how = css.Reading { parent, start: if parent == css.NO_LIST { .Free } else { .Parent } }
@@ -713,9 +744,12 @@ priv fn set_rule_head(mut p: page.Page, i: u32, r: u32, text: str) -> bool {
         if list is .Some(new) { k.sel.lists[s.rules[r].list] = k.sel.lists[new] } else { ok = false }
     }
     if ok {
-        s.rules[r].head = css.span(from, to)
-        s.rules[r].head_text = (s.texts.len() - 1).to_u32()
-        if s.rules[r].kind == .Import { k.imports[s.rules[r].import].media = css.span(import_media(p.css.words, s, r), to) }
+        if !scope_done {
+            s.rules[r].head = css.span(from, to)
+            s.rules[r].head_text = (s.texts.len() - 1).to_u32()
+        }
+        if kind == .Supports { s.rules[r].on = supports_on }
+        if kind == .Import { k.imports[s.rules[r].import].media = css.span(import_media(p.css.words, s, r), to) }
         k.renew(mut s)
         k.changed = true
     }
@@ -723,6 +757,7 @@ priv fn set_rule_head(mut p: page.Page, i: u32, r: u32, text: str) -> bool {
     k.sheets[i] = move s
     if ok && has_inner { k.read_selectors(p.css, mut p.dom) }
     p.css.cascade = move k
+    if ok && kind == .Media { let _ = p.css.cascade.check_view(mut p.css, p.viewport()) }
     ok
 }
 

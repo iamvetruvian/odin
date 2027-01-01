@@ -21,6 +21,12 @@ pub struct Anchored {
     priv leans: Vec<BoxId> = []
 }
 
+/// Read-only inspection getters for DevTools Anchor Positioning overlays.
+pub fn Anchored.anchor_box(x: Anchored) -> BoxId { x.own }
+pub fn Anchored.is_gone(x: Anchored) -> bool { x.gone }
+pub fn Anchored.fallback_index(x: Anchored) -> u32 { x.took.1 }
+pub fn Anchored.anchor_rect(x: Anchored) -> paint.Rect { x.at }
+
 /// One way to place a box: its style, the room for it, and where it goes in there.
 priv struct Way {
     priv s: css.Style
@@ -83,12 +89,23 @@ fn Work.place_by_anchor(mut w: Work, b: BoxId, room: paint.Rect) {
         order.insert(0, before) catch { NotFound {} => {} }
     }
     let (chosen, placed, fits) = (before, std.u64.MAX, false)
-    for i in order {
-        fits = w.try_way(b, ways[i])
-        placed = i
-        if fits {
-            chosen = i
-            break
+    if !w.t.forced_try.is_empty() {
+        if w.t.forced_try.get_cloned(key.0) is .Some(forced_idx) {
+            if entries.find_index({ e => e == forced_idx }) is .Some(idx) {
+                chosen = idx
+                placed = idx
+                fits = w.try_way(b, ways[idx])
+            }
+        }
+    }
+    if placed == std.u64.MAX {
+        for i in order {
+            fits = w.try_way(b, ways[i])
+            placed = i
+            if fits {
+                chosen = i
+                break
+            }
         }
     }
     if chosen != placed { let _ = w.try_way(b, ways[chosen]) }

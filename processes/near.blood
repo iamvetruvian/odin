@@ -114,6 +114,7 @@ fn Browser.meet_child(mut b: Browser, parent: u32, c: page.Child) needs { Machin
     b.pages[i].send(.Met { window: far_number(new) })
     b.meet_look(i)
     b.show_frames(new)
+    if b.top_of(new) is .Some((_, id)) && b.tab(id) is .Some(t) && b.tabs[t].has_tools { b.stir_bits(t, page.DIRTY_TREE | page.DIRTY_WORKERS) }
 }
 
 /// An empty page is as the one at `k` that made it.

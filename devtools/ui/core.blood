@@ -384,9 +384,11 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
     session: id => getSession(id ?? activeTab),
     savePrefs,
     setCounters: (id, c) => { if (sessions.has(id)) { getSession(id).counters = { ...getSession(id).counters, ...c }; if (id === activeTab) renderCounters() } },
-    setPick: (on, mode = 'pick') => { picking = !!on; $('btn-pick').setAttribute('aria-pressed', picking); if (picking) loadPart('elements').catch(() => {}); rpc('ui.tools.pick', { tab: activeTab, on: picking, mode }) },
+    setPick: (on, mode = 'pick') => { picking = !!on; if (!picking) eyedropCb = null; $('btn-pick').setAttribute('aria-pressed', picking); if (picking) loadPart('elements').catch(() => {}); rpc('ui.tools.pick', { tab: activeTab, on: picking, mode }) },
     overlay: (method, params = {}) => rpc(`tools.overlay.${method}`, { tab: activeTab, ...params }),
-    startAreaShot: () => { picking = true; $('btn-pick').setAttribute('aria-pressed', true); loadPart('elements').catch(() => {}); rpc('ui.tools.pick', { tab: activeTab, on: true, mode: 'area' }) },
+    startAreaShot: () => { eyedropCb = null; picking = true; $('btn-pick').setAttribute('aria-pressed', true); loadPart('elements').catch(() => {}); rpc('ui.tools.pick', { tab: activeTab, on: true, mode: 'area' }) },
+    startEyedropper: cb => { eyedropCb = cb; picking = true; $('btn-pick').setAttribute('aria-pressed', true); rpc('ui.tools.pick', { tab: activeTab, on: true, mode: 'eyedropper' }) },
+    refreshPills: () => renderPills(),
     logTempGlobal: async (name, text) => {
       announce(`Stored as ${name}`)
       const mod = await loadPart('console').catch(() => null)
@@ -408,7 +410,17 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
     refreshTargets,
     setErrorCount: n => { if (session()) { session().counters.errors = n; renderCounters() } },
   }
-  let cancelEditFn = null
+  let cancelEditFn = null, eyedropCb = null
+  const parseJ = t => { try { return typeof t === 'string' ? JSON.parse(t) : t } catch { return {} } }
+  async function framePointAt(tab, x, y) {
+    let f = '', cx = x, cy = y
+    for (let i = 0; i < 20; i++) {
+      const r = parseJ(await rpc('tools.dom.at', { tab, frame: f, x: cx, y: cy }).catch(() => '{}'))
+      if (r.frame === undefined) return { frame: f, x: cx, y: cy }
+      f = f ? `${f}.${r.frame}` : `${r.frame}`; cx = r.x; cy = r.y
+    }
+    return { frame: f, x: cx, y: cy }
+  }
 
   async function loadPart(name) {
     if (parts.has(name)) return parts.get(name)
@@ -548,6 +560,10 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
       { title: 'Elements: Capture area screenshot', sub: '', run: () => ctx.startAreaShot() },
       { title: 'Elements: Capture node screenshot', sub: '', run: () => selectPanel('elements').then(() => parts.get('elements')?.captureNode?.()) },
       { title: 'Elements: Focus DOM search', sub: 'Ctrl+F', run: () => selectPanel('elements').then(() => parts.get('elements')?.focusSearch?.()) },
+      { title: 'Styles: Add new rule', sub: '', run: () => selectPanel('elements').then(() => parts.get('styles')?.addRule?.()) },
+      { title: 'Styles: Toggle :hov pane', sub: '', run: () => selectPanel('elements').then(() => parts.get('styles')?.toggleHov?.()) },
+      { title: 'Styles: Toggle .cls pane', sub: '', run: () => selectPanel('elements').then(() => parts.get('styles')?.toggleCls?.()) },
+      { title: 'Layout: Open Layout pane', sub: '', run: () => selectPanel('elements').then(() => parts.get('styles')?.openTab?.('layout')) },
       { title: 'DevTools: Close', sub: 'F12', run: () => rpc('ui.tools.close', { tab: activeTab }) },
     ]
     return out
@@ -713,7 +729,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
     activeTarget = s.target || 'top'
     if (panel) activePanel = panel
     await Promise.all([refreshTargets(), refreshCounters(tab), renderPills()])
-    await renderMain()
+    if (switched || panel || !$('main').childNodes.length || s.crashed) await renderMain()
     if (prefs.drawerOpen) openDrawer(prefs.drawerPanel)
     if (switched) for (const m of parts.values()) m.onTab?.(tab)
   }
@@ -741,6 +757,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
     }
     if (bits & 4) parts.get('network')?.onDirty?.(d.tab, bits)
     if (bits & 1) parts.get('elements')?.onDirty?.(d.tab, bits)
+    if ((bits & 512) && d.tab === activeTab) refreshTargets()
   })
   odin.on('tools.page', d => {
     if (!d?.tab || !sessions.has(d.tab)) return
@@ -751,6 +768,26 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
     for (const m of parts.values()) m.onPage?.(d.tab, d.url || '')
   })
   odin.on('tools.glass', async d => {
+    if (eyedropCb) {
+      if (d?.kind === 'cancel') {
+        const fn = eyedropCb; eyedropCb = null; picking = false; $('btn-pick').setAttribute('aria-pressed', false)
+        rpc('tools.overlay.clear', { tab: d.tab }).catch(() => {}); fn?.(null); return
+      }
+      if (d?.kind === 'move' || d?.kind === 'click') {
+        const tgt = await framePointAt(d.tab, d.x, d.y)
+        const isPick = d.kind === 'click'
+        if (!isPick && !eyedropCb) return
+        const r = parseJ(await rpc('tools.overlay.eyedropper', { tab: d.tab, frame: tgt.frame, x: tgt.x, y: tgt.y, pick: isPick, show_loupe: !tgt.frame && !isPick }).catch(() => '{}'))
+        if (isPick) {
+          const fn = eyedropCb; eyedropCb = null; picking = false; $('btn-pick').setAttribute('aria-pressed', false)
+          rpc('tools.overlay.clear', { tab: d.tab }).catch(() => {}); fn?.(r?.hex ? r : null)
+        } else if (tgt.frame && eyedropCb && Array.isArray(r?.grid) && r.grid.length === 324) {
+          rpc('tools.overlay.eyedropper_loupe', { tab: d.tab, x: d.x, y: d.y, rgba: r.rgba, grid: r.grid }).catch(() => {})
+        }
+        return
+      }
+      return
+    }
     if (d?.kind === 'cancel' || d?.kind === 'drag_end') { picking = false; $('btn-pick').setAttribute('aria-pressed', false) }
     if (d?.kind === 'click' && !parts.has('elements')) await selectPanel('elements')
     else if ((d?.kind === 'move' || d?.kind === 'drag_move' || d?.kind === 'drag_end') && !parts.has('elements')) await loadPart('elements').catch(() => {})

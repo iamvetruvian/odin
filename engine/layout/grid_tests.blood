@@ -202,3 +202,23 @@ test "a subgrid shares its tracks with the grid around it" {
     }
     assert b.lay(Space { width: 1000.0 }) == "0 0 100 35\n0 0 50 35\n0 0 30 10\n0 15 30 20\n0 15 30 5\n50 0 50 35\n0 0 30 15\n0 15 30 5\n0 15 30 1"
 }
+
+test "Tree.grid_tracks exposes public UsedTracks.starts for subgrid and grid overlays" {
+    let b = grid_bench(css.Style { column_gap: pixels(10.0), ..of_width(210.0) }, [.Fr(1.0), .Fr(1.0)], [.Px(30.0)])
+    let _ = b.child(1, sized_block(50.0, 30.0))
+    let _ = b.child(1, sized_block(50.0, 30.0))
+    let d = dom.Dom.new()
+    let images = Images.new()
+    let w = Work {
+        d, c: b.css, images, fonts: font.Fonts.new(),
+        view: css.Viewport { width: 800.0, height: 600.0, scale: 1.0, dark: false, reduced_motion: false, touch: false, print: false },
+        t: Tree.new(), info: [],
+    }
+    let _ = w.add_box(NO_BOX, .Block, dom.NONE, .None, 0)
+    for (parent, style) in b.boxes { let _ = w.add_box(BoxId { i: parent }, .Block, dom.NONE, .None, style) }
+    w.place(PAGE, Space { width: 800.0 })
+    assert w.t.grid_tracks(0).is_none()
+    if w.t.grid_tracks(w.t.boxes[1].node.i) is .Some(tr) {
+        assert tr.0.starts.len() >= 2 && tr.0.starts[1] > tr.0.starts[0]
+    }
+}

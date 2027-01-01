@@ -74,7 +74,7 @@ priv struct GridCount {
 /// has. `shared`: they are those of the grid around it.
 pub struct UsedTracks {
     pub sizes: Vec<f32>
-    starts: Vec<f32>
+    pub starts: Vec<f32>
     pub before: u32
     pub own: u32
     pub shared: bool

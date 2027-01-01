@@ -1309,10 +1309,13 @@ priv fn devtools_told(news: [str], keys: [str] = [], extra_answers: [(str, str)]
 test "about:devtools core stays under 35 KB JS, elements under 28 KB JS, lazy-loads modules, and handles commands, crash banner, and shortcuts" {
     assert odin.devtools.core_js_len() > 0 && odin.devtools.core_js_len() <= 35 * 1024
     assert odin.devtools.elements_js_len() > 0 && odin.devtools.elements_js_len() <= 28 * 1024
-    // Attaching Elements loads `elements` and its `styles` sub-pane.
+    assert odin.devtools.styles_js_len() > 0 && odin.devtools.styles_js_len() <= 32 * 1024
+    assert odin.devtools.layout_js_len() > 0 && odin.devtools.layout_js_len() <= 12 * 1024
+    assert odin.devtools.css_editors_js_len() > 0 && odin.devtools.css_editors_js_len() <= 28 * 1024
+    // Attaching Elements loads `elements` and its `styles` sub-pane (NOT lazy `layout` or `css_editors`).
     let attach = "{\"name\":\"tools.attach\",\"data\":{\"tab\":4,\"panel\":\"elements\",\"dock\":\"right\"}}"
     let (_, loaded_el, wrong_el, _) = devtools_told([attach.clone()])
-    assert wrong_el == "" && loaded_el == ["elements", "styles"]
+    assert wrong_el == "" && loaded_el == ["elements", "styles"] && !loaded_el.contains("layout") && !loaded_el.contains("css_editors")
     // Pressing Esc opens the Split Console drawer and lazy-loads `console`.
     let (_, loaded_con, wrong_con, _) = devtools_told([attach.clone()], ["Esc"])
     assert wrong_con == "" && loaded_con == ["elements", "styles", "console"]
@@ -1378,6 +1381,33 @@ test "Elements Pro UI renders adorners, breadcrumbs, Copy submenu, search, hide,
         && el_src.contains("Copy ▸") && el_src.contains("Store as global variable")
         && el_src.contains("op:'undo'") && el_src.contains("op:'redo'") && el_src.contains("op:'remove'")
         && el_src.contains("ask('hide'") && el_src.contains("find_all") && el_src.contains("setPointerCapture")
+}
+
+test "DevTools Elements refetches full window after empty count:0 page commit and refreshes targets on DIRTY_WORKERS" {
+    let empty_rows = quote("{\"version\":\"0.0.0\",\"url\":\"https://a.example/\",\"count\":0,\"from\":0,\"rows\":[],\"frames\":[],\"picked\":-1}")
+    let attach = "{\"name\":\"tools.attach\",\"data\":{\"tab\":4,\"panel\":\"elements\",\"dock\":\"right\"}}"
+    let nav = "{\"name\":\"tools.page\",\"data\":{\"tab\":4,\"url\":\"https://a.example/next\",\"errors\":0,\"warnings\":0,\"issues\":0}}"
+    let dirty_tree = "{\"name\":\"tools.dirty\",\"data\":{\"tab\":4,\"bits\":1,\"url\":\"https://a.example/next\"}}"
+    let dirty_workers = "{\"name\":\"tools.dirty\",\"data\":{\"tab\":4,\"bits\":512,\"url\":\"https://a.example/next\"}}"
+    let (asked, _, wrong, _) = devtools_told(
+        [attach, nav, dirty_tree, dirty_workers],
+        [],
+        [("\"tools.dom.rows\"", empty_rows)],
+    )
+    assert wrong == ""
+    let rows_asks = [x.clone() for x in asked if x.contains("\"tools.dom.rows\"")]
+    assert rows_asks.len() >= 3 && rows_asks.all({ x => x.contains("\"many\":200") })
+    let target_asks = [x.clone() for x in asked if x.contains("\"tools.core.targets\"")]
+    assert target_asks.len() >= 3
+}
+
+test "SPEC-03 Styles Pro, lazy Layout, and lazy CSS visual editors stay under payload caps and zero forbidden sinks" {
+    assert odin.devtools.styles_js_len() > 0 && odin.devtools.styles_js_len() <= 32 * 1024
+    assert odin.devtools.layout_js_len() > 0 && odin.devtools.layout_js_len() <= 12 * 1024
+    assert odin.devtools.css_editors_js_len() > 0 && odin.devtools.css_editors_js_len() <= 28 * 1024
+    assert odin.devtools.part_source("layout") is .Some(ly) && ly.contains("tools.layout.containers") && ly.contains("pin_ex") && ly.contains("grid_opts")
+    assert odin.devtools.part_source("css_editors") is .Some(ce) && ce.contains("Color Picker") && ce.contains("Angle Clock") && ce.contains("Box Shadow") && ce.contains("Cubic Bezier") && ce.contains("position-area")
+    assert odin.devtools.part_source("styles") is .Some(st) && st.contains("emulate_quick") && st.contains("keep_inspector") && st.contains("image_preview") && st.contains("set_box_side") && st.contains("loadPart('layout')") && st.contains("loadPart('css_editors')")
 }
 
 test "an agent comes in by a click on the question, but not by one that came for something else, and nobody loses the keyboard" {

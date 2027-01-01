@@ -480,6 +480,7 @@ priv fn Browser.commit_child(mut b: Browser, number: u32, address: str) needs { 
     b.pages[i].send(.Shown(b.is_shown(tab)))
     if (b.pages[i].out_of_view || b.pages[i].seen.is_some()) && b.pages[i].host == 0 { b.pages[i].send(.InView(b.pages[i].seen)) }
     for (data, from, ports) in move std.mem.take(mut b.pages[i].mail) { b.pages[i].send(.Posted { from: 0, data: move data, origin: move from, ports: b.land_ports(number, move ports) }) }
+    if b.tab(tab) is .Some(t) && b.tabs[t].has_tools { b.stir_bits(t, page.DIRTY_TREE | page.DIRTY_WORKERS) }
 }
 
 /// A frame goes elsewhere because page `by` wants it, often itself. Its scripts may object.
@@ -658,8 +659,10 @@ fn Browser.may_go(b: Browser, number: u32, t: u64, to: u64) -> bool needs { std.
 /// The element or the Worker is gone, and everything in it.
 fn Browser.end_child(mut b: Browser, number: u32, why: str) needs { Machine } {
     let users = b.users_of(number)
+    let owner_tab: Option<u32> = if b.top_of(number) is .Some((_, id)) { .Some(id) } else { .None }
     b.drop_page(number)
     for (user, child) in users { b.tell_ended(user, child, why) }
+    if owner_tab is .Some(id) && b.tab(id) is .Some(t) && b.tabs[t].has_tools { b.stir_bits(t, page.DIRTY_TREE | page.DIRTY_WORKERS) }
 }
 
 fn Browser.tell_ended(mut b: Browser, parent: u32, child: u32, why: str) { if b.page(parent) is .Some(p) { b.pages[p].send(.ChildEnded { id: child, why: cut(why, 1000) }) } }

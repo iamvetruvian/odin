@@ -530,7 +530,8 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
         .HasFocus => {
             let on = p.vm.arg(a, 0)
             if !on.is_undefined() {
-                p.focused = p.vm.to_bool(on)
+                p.real_focused = p.vm.to_bool(on)
+                p.focused = p.real_focused || p.emulate_focused
                 if !p.focused { close_menu(mut p) }
             }
             js.Value.bool(p.focused)
@@ -1072,7 +1073,14 @@ pub fn user_did(mut p: page.Page, m: page.In) -> Option<js.Outcome> {
             let (what, text) = (text_value(mut p, name.clone()), text_value(mut p, params.clone()))
             run_hook(mut p, .Drive, [js.Value.int(id.to_u64()), what, text])
         }
-        .Focused(on) => run_hook(mut p, .WindowFocus, [js.Value.int(if on { 1 } else { 0 })])
+        .Focused(on) => {
+            p.real_focused = on
+            if !on && p.emulate_focused {
+                p.focused = true
+                return .None
+            }
+            run_hook(mut p, .WindowFocus, [js.Value.int(if on { 1 } else { 0 })])
+        }
         .FocusGone => run_hook(mut p, .WindowFocus, [js.Value.int(2)])
         .CaretEdge(back) => run_hook(mut p, .WindowFocus, [js.Value.int(if back { 6 } else { 5 })])
         .TabEdge(back) => run_hook(mut p, .WindowFocus, [js.Value.int(if back { 8 } else { 7 })])

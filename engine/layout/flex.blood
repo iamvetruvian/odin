@@ -133,6 +133,8 @@ priv fn flex_run(mut w: Work, b: BoxId, inner: Inner, trial: bool) -> (f32, f32)
     let (need, reach) = (0.0f32, 0.0f32)
     // Where the lines and the gaps between their items are, for what is painted there.
     let (ruled, spans, seams): (bool, Vec<(f32, f32)>, Vec<Vec<(f32, f32)>>) = (s.gap_rules != 0, [], [])
+    let rec = w.t.record_flex
+    let rec_lines: Vec<FlexLineInfo> = []
     let mode = w.info[b.i].mode
     let justify: css.Align = if f.row { by_side(s.justify_content, f.rtl) } else if mode.is_vertical() { by_side(s.justify_content, axes_of(mode).back_y) }
         else if s.justify_content.plain() is .Left | .Right { .Start } else { s.justify_content }
@@ -154,15 +156,21 @@ priv fn flex_run(mut w: Work, b: BoxId, inner: Inner, trial: bool) -> (f32, f32)
             spans.push((at, at + l.cross))
             seams.push([])
         }
+        let rec_items: Vec<(f32, f32)> = []
+        let rec_free: Vec<(f32, f32)> = []
+        let last_end = 0.0f32
+        if rec && x > 0.0 { rec_free.push((0.0, x)) }
         for i in l.from..l.to {
             let item = items[i]
             let (before, after) = ends(item.wish.margin, f.row, f.main_back)
             let (auto_before, auto_after) = ends(item.autos, f.row, f.main_back)
+            let prev_edge = x
             x += before
             if auto_before {
                 x += step_of(free, had, autos)
                 had += 1
             }
+            if rec && x > prev_edge + before + 0.25 { rec_free.push((prev_edge + before, x)) }
             let y = at + flex_place(mut w, item, f, l)
             let main_at = if f.main_back { main - x - item.size } else { x }
             let placed = w.t.boxes[item.b.i]
@@ -173,16 +181,36 @@ priv fn flex_run(mut w: Work, b: BoxId, inner: Inner, trial: bool) -> (f32, f32)
             reach = reach.max(w.t.boxes[item.b.i].y - top + placed.height + item.wish.margin.bottom)
             shift_relative(mut w, item.b, inner, f.rtl)
             let end = x + item.size + after
+            if rec {
+                rec_items.push((x, x + item.size))
+                last_end = end
+            }
             x = end + gap + step_of(free, i - l.from, shares)
             if auto_after {
                 x += step_of(free, had, autos)
                 had += 1
+                if rec { last_end = x }
             }
+            if rec && i + 1 < l.to && x > end + gap + 0.25 { rec_free.push((end + gap, x)) }
             if ruled && i + 1 < l.to { seams[seams.len() - 1].push((end, x)) }
+        }
+        if rec {
+            if last_end < main - 0.25 { rec_free.push((last_end.max(0.0), main)) }
+            rec_lines.push(FlexLineInfo { cross_start: at, cross_end: at + l.cross, items: move rec_items, free_gaps: move rec_free })
         }
         at += l.cross + line_gap + step_of(left_over, k, parts)
     }
 
+    if rec {
+        let node = w.t.boxes[b.i].node
+        if node.is_some() && w.t.boxes[b.i].pseudo == .None {
+            w.t.flexes.insert(node.i, FlexInfo {
+                row: f.row, reverse: f.reverse, main_back: f.main_back, cross_back: f.cross_back,
+                content_x: left, content_y: top, main_size: main, cross_size: cross,
+                gap, line_gap, lines: move rec_lines,
+            })
+        }
+    }
     if ruled { rule_flex(mut w, b, s, f, spans, seams, main, cross) }
 
     // 4.1: an absolutely positioned child sits where it would as the only item.

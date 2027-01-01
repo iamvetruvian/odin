@@ -239,3 +239,41 @@ test "containers in containers cost no more than their number" {
     let _ = b.child(at, sized_block(10.0, 5.0))
     assert b.lay(Space { width: 1000.0 }).starts_with("0 0 1000 ")
 }
+
+priv fn flex_record_run(record: bool) -> Tree {
+    let box = css.Style { width: pixels(200.0), column_gap: pixels(10.0), ..flex_row() }
+    let b = Bench.new(box)
+    let _ = b.child(1, sized_block(40.0, 20.0))
+    let _ = b.child(1, sized_block(50.0, 20.0))
+    let t = Tree.new()
+    t.record_flex = record
+    let d = dom.Dom.new()
+    let n1 = d.new_element("div")
+    let n2 = d.new_element("span")
+    let n3 = d.new_element("span")
+    let w = Work {
+        d, c: b.css, images: Images.new(), fonts: font.Fonts.new(),
+        view: css.Viewport { width: 800.0, height: 600.0, scale: 1.0, dark: false, reduced_motion: false, touch: false, print: false },
+        t, info: [],
+    }
+    let _ = w.add_box(NO_BOX, .Block, dom.NONE, .None, 0)
+    let nodes = [n1, n2, n3]
+    for idx in 0..b.boxes.len() {
+        let (parent, style) = b.boxes[idx]
+        let _ = w.add_box(BoxId { i: parent }, .Block, nodes[idx], .None, style)
+    }
+    w.place(PAGE, Space { width: 800.0 })
+    w.t
+}
+
+test "Tree.flexes stays empty when record_flex is false and captures exact lines and gaps when true" {
+    let off = flex_record_run(false)
+    assert off.flexes.is_empty()
+    let on = flex_record_run(true)
+    assert on.flexes.len() == 1
+    if on.flexes.get_view(1) is .Some(fi) {
+        assert fi.row && fi.lines.len() == 1 && fi.lines[0].items.len() == 2
+        // Trailing gap after the last item must NOT appear in free_gaps.
+        assert fi.lines[0].free_gaps.len() == 1
+    } else { assert false }
+}

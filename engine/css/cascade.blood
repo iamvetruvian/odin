@@ -19,6 +19,12 @@ pub struct Cascade {
     pub inspector_hidden: Set<u32> = Set.new()
     pub hide_sheet: u32 = 0
     priv hide_block: Option<u32> = .None
+    /// Nodes whose `@starting-style` blocks are forced active by DevTools (`0` fields added to `css.Style`).
+    pub forced_starting: Set<u32> = Set.new()
+    /// Ephemeral `+` inspector stylesheets keyed by tree root `NodeId.i`, excluded from `owned` / `document.styleSheets`.
+    pub inspector_sheets: Map<u32, u32> = Map.new()
+    /// Retained `@layer` cascade-order trees per built tree index (populated only when a tree declares `@layer`).
+    pub layer_trees: Map<u32, Vec<LayerInfo>> = Map.new()
     priv kept: Vec<Kept> = []
     /// Which set counts of those with a title. See `note_set`.
     priv set: str = ""
@@ -1049,11 +1055,72 @@ pub fn Css.clear_inspector_hidden(mut c: Css, mut d: dom.Dom) {
     }
 }
 
+/// Retained node of a tree's `@layer` hierarchy (`0 B` when a document declares no `@layer` rules).
+@derive(Copy, Eq)
+pub struct LayerInfo {
+    pub parent: u32
+    pub name: dom.Word
+    pub place: u64
+}
+
 /// Whether `n` has a matched `@starting-style` block (zero extra per-node storage).
 pub fn Css.has_starting_style(c: Css, n: dom.NodeId) -> bool {
     let k: view Cascade = c.cascade
     if n.i >= k.rows.len() || k.rows[n.i].from == NOTHING { return false }
     k.lists[k.rows[n.i].list].flags & STARTS != 0
+}
+
+/// Forces or clears `@starting-style` evaluation on `n` (zero fields added to `css.Style`).
+pub fn Css.set_forced_starting(mut c: Css, mut d: dom.Dom, n: dom.NodeId, on: bool) -> bool {
+    if n.is_none() || n.i >= d.nodes.len() || !d.is_element(n) { return false }
+    let had = c.cascade.forced_starting.contains(n.i)
+    if had == on { return on }
+    if on { let _ = c.cascade.forced_starting.insert(n.i) } else { let _ = c.cascade.forced_starting.remove(n.i) }
+    if n.i < c.cascade.rows.len() { c.cascade.rows[n.i].from = NOTHING }
+    d.touch(n, .Own)
+    on
+}
+
+/// Clears all forced `@starting-style` entries and invalidates their cached rows.
+pub fn Css.clear_forced_starting(mut c: Css, mut d: dom.Dom) {
+    if c.cascade.forced_starting.is_empty() { return }
+    let ids = c.cascade.forced_starting.items()
+    c.cascade.forced_starting.clear()
+    for i in ids {
+        if i < c.cascade.rows.len() { c.cascade.rows[i].from = NOTHING }
+        if i < d.nodes.len() && d.nodes[i].kind != .Free { d.touch(dom.NodeId { i }, .Own) }
+    }
+}
+
+/// Returns (creating if absent) the editable ephemeral `+` inspector stylesheet for `root`.
+pub fn Css.inspector_sheet_for(mut c: Css, mut d: dom.Dom, root: dom.NodeId) -> u32 {
+    let k = c.take_cascade()
+    k.start(mut c, mut d)
+    let key = if root.is_some() { root.i } else { dom.DOCUMENT.i }
+    let existing = k.inspector_sheets.get_cloned(key)
+    let out = if existing is .Some(idx) && idx < k.sheets.len() && k.sheets[idx].base == "inspector-stylesheet" && idx != k.hide_sheet {
+        idx
+    } else {
+        let s = Sheet.new("inspector-stylesheet")
+        let idx = k.put_sheet(move s)
+        k.inspector_sheets.insert(key, idx)
+        idx
+    }
+    c.cascade = move k
+    out
+}
+
+/// Removes all ephemeral `+` inspector stylesheets (excluded from `document.styleSheets`).
+pub fn Css.clear_inspector_sheets(mut c: Css, mut d: dom.Dom) {
+    if c.cascade.inspector_sheets.is_empty() { return }
+    let entries: Vec<(u32, u32)> = []
+    for (root_i, sheet) in c.cascade.inspector_sheets.entries() { entries.push((root_i, sheet)) }
+    c.cascade.inspector_sheets.clear()
+    for (root_i, sheet) in entries {
+        if sheet < c.cascade.sheets.len() { c.cascade.drop_sheet(sheet) }
+        if root_i < d.nodes.len() && d.nodes[root_i].kind != .Free { d.touch(dom.NodeId { i: root_i }, .Own) }
+    }
+    c.cascade.changed = true
 }
 
 /// The number of `list` with what the `style` of `n` says by now, where all else that matched still does.

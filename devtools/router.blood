@@ -6,6 +6,8 @@ namespace odin
 /// Hard bounds on DevTools traffic and retained network buffers.
 const MAX_RPC_BYTES: u64 = 16 * 1024 * 1024
 const MAX_DOM_EDIT_BYTES: u64 = 1024 * 1024
+const MAX_CSS_EDIT_BYTES: u64 = 64 * 1024
+const MAX_IMAGE_PREVIEW_BYTES: u64 = 256 * 1024
 const MOST_FIND_ALL_MATCHES: u64 = 10_000
 const MOST_TRACED: u64 = 3000
 const MOST_SENT_BODY: u64 = 1024 * 1024
@@ -21,6 +23,14 @@ struct PendingFindAll {
     run: u32
     tab: u32
     frames: Vec<(u32, u32, str, bool, Vec<str>)>
+}
+
+/// Tracks a parallel cross-OOPIF `tools.layout.containers` fan-out.
+/// Each frame tuple: `(sub_id, page_num, frame_way, done, raw_json)`.
+struct PendingLayoutContainers {
+    run: u32
+    tab: u32
+    frames: Vec<(u32, u32, str, bool, str)>
 }
 
 /// Tracks a `tools.dom.save_screenshot` capture awaiting PNG bytes to save via `Browser.save_file`.
@@ -80,10 +90,14 @@ pub fn Browser.open_tools(mut b: Browser, id: u32, on: bool) needs { Machine } {
         if b.page(b.tabs[t].page) is .Some(i) { b.fit(i) }
         b.traced.retain({ x => x.tab != id })
         b.tools_find_all.retain({ x => x.tab != id })
+        b.tools_layout_containers.retain({ x => x.tab != id })
         b.tools_save_shots.retain({ x => x.tab != id })
+        let had_guise = !b.tabs[t].devtools_guise.is_empty()
+        b.tabs[t].devtools_guise = Guise {}
         for n in b.all_in(b.tabs[t].live) {
             if b.page(n) is .Some(i) { b.pages[i].send(.Tools { id: 0, ask: .Leave }) }
         }
+        if had_guise { b.dress_all() }
         b.tell_tools_window(host, "{\"name\":\"tools.tab_closed\",\"data\":{\"tab\":$id}}")
         b.drop_idle_tools_process(host)
     }
@@ -149,6 +163,7 @@ fn Browser.stir_bits(mut b: Browser, t: u64, bits: u32) {
 /// Another document committed in tab `t`.
 fn Browser.stir_page(mut b: Browser, t: u64) {
     b.tabs[t].log_since = b.tabs[t].log_gone + b.tabs[t].log.len()
+    b.tabs[t].tools_overlay_page = 0
     let keep_console = if b.devtools_prefs_cache is .Some(p) { p.preserve_console } else { false }
     if !keep_console {
         b.tabs[t].tools_errors = 0
@@ -205,6 +220,7 @@ priv fn Browser.ask_tools_rpc(mut b: Browser, run: u32, window: u32, name: str, 
         }
         "tools.core.targets" => {
             let t = b.check_tools_tab(window, p.count("tab"))?
+            b.tabs[t].tools_awaits |= page.DIRTY_WORKERS
             return b.told(run, "{\"result\":${b.targets_json(t)}}")
         }
         "tools.core.counters" => {
@@ -213,12 +229,20 @@ priv fn Browser.ask_tools_rpc(mut b: Browser, run: u32, window: u32, name: str, 
             return b.told(run, "{\"result\":{\"errors\":${b.tabs[t].tools_errors},\"warnings\":${b.tabs[t].tools_warnings},\"issues\":${b.tabs[t].tools_issues}}}")
         }
         "tools.core.overrides" => {
-            let _ = b.check_tools_tab(window, p.count("tab"))?
-            return b.told(run, "{\"result\":[]}")
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            return b.told(run, "{\"result\":${b.overrides_json(t)}}")
         }
         "tools.core.reset_override" => {
-            let _ = b.check_tools_tab(window, p.count("tab"))?
-            return b.told(run, "{\"result\":{\"ok\":true}}")
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            b.reset_override(t, p.text("id") ?? "all")
+            return b.told(run, "{\"result\":{\"ok\":true,\"overrides\":${b.overrides_json(t)}}}")
+        }
+        "tools.styles.emulate_quick" => {
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            let key = p.text("key") ?? ""
+            let val = p.all.get("value")
+            b.apply_emulate_quick(t, key, val)
+            return b.told(run, "{\"result\":{\"ok\":true,\"overrides\":${b.overrides_json(t)}}}")
         }
         "tools.console.list" => {
             let t = b.check_tools_tab(window, p.count("tab"))?
@@ -291,6 +315,23 @@ priv fn Browser.ask_tools_rpc(mut b: Browser, run: u32, window: u32, name: str, 
             }
             b.tools_find_all.push(PendingFindAll { run, tab: tab_id, frames: move entries })
         }
+        "tools.layout.containers" => {
+            let tab_id = p.count("tab")
+            let t = b.check_tools_tab(window, tab_id)?
+            let tree = b.frame_tree_of(b.tabs[t].live)
+            if tree.is_empty() {
+                return b.told(run, "{\"result\":{\"frames\":[],\"gridOpts\":null}}")
+            }
+            let entries: Vec<(u32, u32, str, bool, str)> = []
+            for idx in 0..tree.len() {
+                let (page_num, way) = tree[idx]
+                let sub = b.alloc_tools_sub()
+                entries.push((sub, page_num, way.clone(), false, ""))
+                b.tools_asked.push(ToolsQuestion { id: sub, page: page_num })
+                if b.page(page_num) is .Some(i) { b.pages[i].send(.Tools { id: sub, ask: .LayoutContainers }) }
+            }
+            b.tools_layout_containers.push(PendingLayoutContainers { run, tab: tab_id, frames: move entries })
+        }
         "tools.dom.save_screenshot" => {
             let tab_id = p.count("tab")
             let t = b.check_tools_tab(window, tab_id)?
@@ -360,6 +401,82 @@ priv fn Browser.ask_tools_rpc(mut b: Browser, run: u32, window: u32, name: str, 
             b.tools_asked.push(ToolsQuestion { id: run, page: number })
             b.pages[i].send(.Tools { id: run, ask: .OverlayPin { node: p.text("node") ?? "", kind: p.text("kind") ?? "grid", on: p.flag("on") } })
         }
+        "tools.overlay.pin_ex" => {
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            let number = b.page_in(b.tabs[t].live, p.text("frame") ?? "")
+            let i = b.page(number) ?? fail Wrong { why: "This page is gone" }
+            b.tools_asked.push(ToolsQuestion { id: run, page: number })
+            b.pages[i].send(.Tools { id: run, ask: .OverlayPinEx(page.OverlayPinAsk {
+                node: p.text("node") ?? "",
+                kind: p.text("kind") ?? "grid",
+                on: p.flag("on"),
+                color: p.count("color"),
+            }) })
+        }
+        "tools.overlay.grid_opts" => {
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            let opts = page.GridOverlayOpts {
+                line_numbers: if p.all.get_view("lineNumbers").is_some() { p.flag("lineNumbers") } else { true },
+                line_names: p.flag("lineNames"),
+                track_sizes: p.flag("trackSizes"),
+                area_names: if p.all.get_view("areaNames").is_some() { p.flag("areaNames") } else { true },
+                extend_lines: p.flag("extendLines"),
+                negative_numbers: if p.all.get_view("negativeNumbers").is_some() { p.flag("negativeNumbers") } else { true },
+            }
+            for n in b.all_in(b.tabs[t].live) {
+                if b.page(n) is .Some(i) { b.pages[i].send(.Tools { id: 0, ask: .OverlayGridOpts(opts) }) }
+            }
+            return b.told(run, "{\"result\":{\"ok\":true}}")
+        }
+        "tools.overlay.box_band" => {
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            let frame = p.text("frame") ?? ""
+            let top = b.tabs[t].live
+            let number = b.page_in(top, frame)
+            let i = b.page(number) ?? fail Wrong { why: "This page is gone" }
+            let prev = b.tabs[t].tools_overlay_page
+            if prev != 0 && prev != number {
+                if b.page(prev) is .Some(pi) { b.pages[pi].send(.Tools { id: 0, ask: .OverlayClear }) }
+                if prev != top && number != top {
+                    if b.page(top) is .Some(ti) { b.pages[ti].send(.Tools { id: 0, ask: .OverlayClear }) }
+                }
+            }
+            b.tabs[t].tools_overlay_page = number
+            let band = std.num.min(p.count("band"), 4).to_u8()
+            b.tools_asked.push(ToolsQuestion { id: run, page: number })
+            b.pages[i].send(.Tools { id: run, ask: .OverlayBoxBand { node: p.text("node") ?? "", band } })
+        }
+        "tools.overlay.eyedropper" => {
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            let frame = p.text("frame") ?? ""
+            let top = b.tabs[t].live
+            let number = b.page_in(top, frame)
+            let i = b.page(number) ?? fail Wrong { why: "This page is gone" }
+            let show_loupe = p.flag("show_loupe")
+            let pick = p.flag("pick")
+            if show_loupe && !pick { b.tabs[t].tools_overlay_page = number }
+            b.tools_asked.push(ToolsQuestion { id: run, page: number })
+            b.pages[i].send(.Tools { id: run, ask: .OverlayEyedropper { x: p.place("x"), y: p.place("y"), pick, show_loupe } })
+        }
+        "tools.overlay.eyedropper_loupe" => {
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            let top = b.tabs[t].live
+            let i = b.page(top) ?? fail Wrong { why: "This page is gone" }
+            let grid: Vec<u8> = []
+            if p.all.get_view("grid") is .Some(arr) && arr.is_array() {
+                if arr.len() != 9 * 9 * 4 { fail Wrong { why: "Invalid eyedropper patch size" } }
+                for gi in 0..arr.len() {
+                    let v = if arr.at_view(gi) is .Some(it) { std.num.min(it.as_u64() ?? 0, 255).to_u8() } else { 0u8 }
+                    grid.push(v)
+                }
+            }
+            if grid.len() != 9 * 9 * 4 { fail Wrong { why: "Missing eyedropper patch" } }
+            b.tabs[t].tools_overlay_page = top
+            b.tools_asked.push(ToolsQuestion { id: run, page: top })
+            b.pages[i].send(.Tools { id: run, ask: .OverlayEyedropperLoupe(page.EyedropperPatch {
+                x: p.place("x"), y: p.place("y"), rgba: p.count("rgba"), grid: move grid,
+            }) })
+        }
         "tools.overlay.clear" => {
             let tab_id = p.count("tab")
             let _ = b.check_tools_tab(window, tab_id)?
@@ -373,6 +490,17 @@ priv fn Browser.ask_tools_rpc(mut b: Browser, run: u32, window: u32, name: str, 
             let op = p.dom_mutate_op()?
             b.tools_asked.push(ToolsQuestion { id: run, page: number })
             b.pages[i].send(.Tools { id: run, ask: .DomMutate(op) })
+        }
+        "tools.styles.add_rule" | "tools.styles.edit_head" | "tools.styles.force_state" | "tools.styles.force_try"
+            | "tools.styles.classes" | "tools.styles.trace" | "tools.styles.complete" | "tools.styles.layers"
+            | "tools.styles.color_convert" | "tools.styles.set_box_side" | "tools.styles.image_info"
+            | "tools.styles.fonts" | "tools.styles.keep_inspector" => {
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            let number = b.page_in(b.tabs[t].live, p.text("frame") ?? "")
+            let i = b.page(number) ?? fail Wrong { why: "This page is gone" }
+            let ask = p.style_ask_for(name)?
+            b.tools_asked.push(ToolsQuestion { id: run, page: number })
+            b.pages[i].send(.Tools { id: run, ask })
         }
         "tools.dom.rows" | "tools.dom.open" | "tools.dom.open_frame" | "tools.dom.pick" | "tools.dom.find"
             | "tools.dom.at" | "tools.dom.where" | "tools.dom.where_frame" | "tools.dom.source" | "tools.dom.write"
@@ -427,6 +555,15 @@ priv fn Browser.ask_tools_binary(mut b: Browser, run: u32, window: u32, name: st
             b.tools_asked.push(ToolsQuestion { id: run, page: top })
             b.pages[i].send(.Tools { id: run, ask: .AreaScreenshot { x: p.place("x"), y: p.place("y"), w: p.place("w"), h: p.place("h") } })
         }
+        "tools.styles.image_preview" => {
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            let raw_url = check_css_len(p.text("url") ?? "")?
+            let number = b.page_in(b.tabs[t].live, p.text("frame") ?? "")
+            let i = b.page(number) ?? fail Wrong { why: "This page is gone" }
+            let _ = b.tools_asks_preview.insert(run)
+            b.tools_asked.push(ToolsQuestion { id: run, page: number })
+            b.pages[i].send(.Tools { id: run, ask: .StyleImagePreview { url: raw_url } })
+        }
         _ => fail Wrong { why: unknown(name) }
     }
 }
@@ -467,6 +604,114 @@ priv fn Browser.frame_tree_of(b: Browser, top: u32) -> Vec<(u32, str)> {
 priv fn check_edit_len(s: str) -> str fails { Wrong } {
     if s.len() > MAX_DOM_EDIT_BYTES { fail Wrong { why: "DOM edit payload exceeds 1 MiB" } }
     s.clone()
+}
+
+priv fn check_css_len(s: str) -> str fails { Wrong } {
+    if s.len() > MAX_CSS_EDIT_BYTES { fail Wrong { why: "CSS edit payload exceeds 64 KiB" } }
+    s.clone()
+}
+
+priv fn Params.signed(p: Params, name: str) -> i32 {
+    if p.all.get_view(name) is .Some(v) {
+        if v.as_f64() is .Some(f) {
+            std.num.min(std.num.max(f, std.i32.MIN.to_f64()), std.i32.MAX.to_f64()).to_i32()
+        } else { 0 }
+    } else { 0 }
+}
+
+priv fn Params.style_ask_for(p: Params, name: str) -> page.ToolsAsk fails { Wrong } {
+    let node = p.text("node") ?? ""
+    match name {
+        "tools.styles.add_rule" => .StyleAddRule { node, selector: check_css_len(p.text("selector") ?? "")? }
+        "tools.styles.edit_head" => .StyleEditHead { node, sheet: p.count("sheet"), rule: p.count("rule"), text: check_css_len(p.text("text") ?? "")? }
+        "tools.styles.force_state" => .StyleForceState { node, state: check_css_len(p.text("state") ?? "")?, on: p.flag("on") }
+        "tools.styles.force_try" => .StyleForceTry { node, index: p.signed("index") }
+        "tools.styles.classes" => .StyleClasses { node, toggle: check_css_len(p.text("toggle") ?? "")?, add: check_css_len(p.text("add") ?? "")?, on: p.flag("on") }
+        "tools.styles.trace" => .StyleValueTrace { node, prop: check_css_len(p.text("prop") ?? "")?, value: check_css_len(p.text("value") ?? "")? }
+        "tools.styles.complete" => .StyleComplete { node, kind: p.text("kind") ?? "prop", prop: check_css_len(p.text("prop") ?? "")?, prefix: check_css_len(p.text("prefix") ?? "")? }
+        "tools.styles.layers" => .StyleLayers { node }
+        "tools.styles.color_convert" => .StyleColorConvert { text: check_css_len(p.text("text") ?? "")?, target_space: p.text("targetSpace") ?? (p.text("target_space") ?? ""), bg_node: p.text("bgNode") ?? (p.text("bg_node") ?? "") }
+        "tools.styles.set_box_side" => .StyleSetBoxSide { node, prop: check_css_len(p.text("prop") ?? "")?, value: check_css_len(p.text("value") ?? "")? }
+        "tools.styles.image_info" => .StyleImageInfo { node, url: check_css_len(p.text("url") ?? "")? }
+        "tools.styles.fonts" => .StyleFonts(node)
+        "tools.styles.keep_inspector" => .StyleKeepInspector { on: p.flag("on") }
+        _ => fail Wrong { why: unknown(name) }
+    }
+}
+
+priv fn Browser.overrides_json(b: Browser, t: u64) -> str {
+    let out: Vec<str> = []
+    let dt: view Guise = b.tabs[t].devtools_guise
+    for (k, val) in dt.features ?? [] {
+        out.push("{\"id\":${in_quotes(k)},\"label\":${in_quotes("$k: $val")}}")
+    }
+    if dt.auto_dark is .Some(on) {
+        out.push("{\"id\":\"auto_dark\",\"label\":${in_quotes(if on { "Auto Dark: on" } else { "Auto Dark: off" })}}")
+    }
+    if dt.emulate_focused is .Some(true) {
+        out.push("{\"id\":\"emulate_focused\",\"label\":\"Emulate focused page\"}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+priv fn parse_opt_bool(v: Option<std.json.Value>) -> Option<bool> {
+    let .Some(x) = v else { return .None }
+    if x.as_bool() is .Some(b) { return .Some(b) }
+    if x.as_str() is .Some(s) {
+        return match s {
+            "true" | "on" | "1" => .Some(true)
+            "false" | "off" | "0" => .Some(false)
+            _ => .None
+        }
+    }
+    .None
+}
+
+priv fn Browser.apply_emulate_quick(mut b: Browser, t: u64, key: str, val: Option<std.json.Value>) {
+    match key {
+        "prefers-color-scheme" | "forced-colors" | "prefers-contrast" | "prefers-reduced-motion" => {
+            let s = if val is .Some(v) && v.as_str() is .Some(txt) { txt.clone() } else { "" }
+            let list: Vec<(str, str)> = if b.tabs[t].devtools_guise.features is .Some(old) { old.clone() } else { [] }
+            list.retain({ x => x.0 != key })
+            if s != "" && s != "auto" { list.push((key.clone(), s)) }
+            b.tabs[t].devtools_guise.features = if list.is_empty() { .None } else { .Some(move list) }
+            b.dress_all()
+        }
+        "auto_dark" => {
+            b.tabs[t].devtools_guise.auto_dark = parse_opt_bool(val)
+            b.dress_all()
+        }
+        "emulate_focused" => {
+            let parsed = parse_opt_bool(val)
+            b.tabs[t].devtools_guise.emulate_focused = if parsed is .Some(true) { .Some(true) } else { .None }
+            b.dress_all()
+        }
+        _ => {}
+    }
+}
+
+priv fn Browser.reset_override(mut b: Browser, t: u64, id: str) {
+    if id == "" || id == "all" {
+        b.tabs[t].devtools_guise = Guise {}
+        b.dress_all()
+        return
+    }
+    if id == "auto_dark" {
+        b.tabs[t].devtools_guise.auto_dark = .None
+        b.dress_all()
+        return
+    }
+    if id == "emulate_focused" {
+        b.tabs[t].devtools_guise.emulate_focused = .None
+        b.dress_all()
+        return
+    }
+    if b.tabs[t].devtools_guise.features is .Some(old) {
+        let list: Vec<(str, str)> = old.clone()
+        list.retain({ x => x.0 != id })
+        b.tabs[t].devtools_guise.features = if list.is_empty() { .None } else { .Some(move list) }
+        b.dress_all()
+    }
 }
 
 priv fn Params.dom_mutate_op(p: Params) -> page.DomMutateOp fails { Wrong } {
@@ -625,6 +870,9 @@ fn Browser.hear_tools_reply(mut b: Browser, number: u32, id: u32, move reply: pa
     let k = b.tools_asked.find_index({ q => q.id == id && q.page == number }) ?? return
     let _ = b.tools_asked.try_remove(k)
     if b.finish_find_all_sub(id, reply.clone()) { return }
+    if b.finish_layout_containers_sub(id, reply.clone()) { return }
+    let is_preview = b.tools_asks_preview.contains(id)
+    if is_preview { let _ = b.tools_asks_preview.remove(id) }
     if b.tools_save_shots.find_index({ s => s.id == id }) is .Some(si) {
         let shot = b.tools_save_shots.try_remove(si) ?? return
         match move reply {
@@ -646,7 +894,8 @@ fn Browser.hear_tools_reply(mut b: Browser, number: u32, id: u32, move reply: pa
         .Err(msg) => b.told(id, "{\"error\":${in_quotes(cut(msg, 4000))}}")
         .Bytes(data) => {
             if b.tools_asks_binary.contains(id) {
-                if data.len() > MAX_RPC_BYTES { b.told_bytes(id, [], "Binary reply exceeds 16 MiB") }
+                let cap = if is_preview { MAX_IMAGE_PREVIEW_BYTES } else { MAX_RPC_BYTES }
+                if data.len() > cap { b.told_bytes(id, [], if is_preview { "Image preview exceeds 256 KiB" } else { "Binary reply exceeds 16 MiB" }) }
                 else { b.told_bytes(id, move data, "") }
             }
             else { b.told(id, "{\"error\":\"Unexpected binary reply\"}") }
@@ -692,11 +941,46 @@ priv fn Browser.finish_find_all_sub(mut b: Browser, sub_id: u32, reply: page.Too
     false
 }
 
+/// Records a sub-frame reply for a parallel `tools.layout.containers` fan-out and flushes once all finish.
+priv fn Browser.finish_layout_containers_sub(mut b: Browser, sub_id: u32, reply: page.ToolsReply) -> bool {
+    for pi in 0..b.tools_layout_containers.len() {
+        for fi in 0..b.tools_layout_containers[pi].frames.len() {
+            if b.tools_layout_containers[pi].frames[fi].0 != sub_id { continue }
+            let raw = match reply {
+                .Json(txt) if (try std.json.Value.parse(txt)).ok().is_some() => txt.clone()
+                _ => "{}"
+            }
+            b.tools_layout_containers[pi].frames[fi].3 = true
+            b.tools_layout_containers[pi].frames[fi].4 = move raw
+            let all_done = true
+            for fi2 in 0..b.tools_layout_containers[pi].frames.len() {
+                if !b.tools_layout_containers[pi].frames[fi2].3 { all_done = false; break }
+            }
+            if all_done {
+                let done = b.tools_layout_containers.try_remove(pi) ?? return true
+                let rows: Vec<str> = []
+                let grid_opts = "null"
+                for f in done.frames {
+                    if f.2 == "" && (try std.json.Value.parse(f.4)).ok() is .Some(v) && v.get_view("gridOpts") is .Some(go) {
+                        grid_opts = go.encode()
+                    }
+                    rows.push("{\"frame\":${in_quotes(f.2)},\"data\":${f.4}}")
+                }
+                b.told(done.run, "{\"result\":{\"frames\":[${std.text.join(rows, ",")}],\"gridOpts\":$grid_opts}}")
+            }
+            return true
+        }
+    }
+    false
+}
+
 /// A page is gone, and gives no more answers.
 fn Browser.end_questions(mut b: Browser, number: u32) {
     for q in std.mem.take(mut b.tools_asked) {
         if q.page == number {
             if b.finish_find_all_sub(q.id, .Err("This page is gone")) { continue }
+            if b.finish_layout_containers_sub(q.id, .Err("This page is gone")) { continue }
+            let _ = b.tools_asks_preview.remove(q.id)
             if b.tools_save_shots.find_index({ s => s.id == q.id }) is .Some(si) {
                 let _ = b.tools_save_shots.try_remove(si)
             }

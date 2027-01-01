@@ -1,0 +1,177 @@
+/// Native Blood tests for SPEC-03 forced states (`:hov`), `@starting-style`, `@layer`,
+/// 12-category inactive-CSS diagnostics, `CSSValueTrace`, autocomplete, wide-gamut colors & APCA `Lc`.
+namespace css
+
+priv const TEST_VIEW: Viewport = Viewport { width: 800.0, height: 600.0, scale: 1.0, dark: false, reduced_motion: false, touch: false, print: false }
+
+priv fn make_doc(markup: str, sheet: str) -> (dom.Dom, Css, font.Fonts) {
+    let d = dom.Dom.new()
+    let html = d.new_element("html")
+    d.append(dom.DOCUMENT, html)
+    let body = d.new_element("body")
+    d.append(html, body)
+    let st = d.new_element("style")
+    d.append(html, st)
+    d.append(st, d.new_text(sheet))
+    if markup == "link" {
+        let a = d.new_element("a")
+        d.set_attr(a, "id", "t")
+        d.set_attr(a, "href", "https://never-visited.example/")
+        d.append(body, a)
+    } else if markup == "pair" {
+        let p = d.new_element("div")
+        d.set_attr(p, "id", "par")
+        d.append(body, p)
+        let s1 = d.new_element("span")
+        d.set_attr(s1, "id", "a")
+        d.append(p, s1)
+        let s2 = d.new_element("span")
+        d.set_attr(s2, "id", "b")
+        d.append(p, s2)
+    } else {
+        let el = d.new_element("div")
+        d.set_attr(el, "id", "t")
+        d.append(body, el)
+    }
+    let c = Css.new()
+    let fonts = font.Fonts.new()
+    c.add_sheet(mut d, st, sheet, "")
+    let _ = c.update(mut d, mut fonts, TEST_VIEW)
+    (d, c, fonts)
+}
+
+priv fn by_id(d: dom.Dom, id: str) -> dom.NodeId {
+    for i in 1..d.nodes.len() {
+        if d.nodes[i].kind == .Element && d.attr_or_empty(dom.NodeId { i: i.to_u32() }, "id") == id {
+            return dom.NodeId { i: i.to_u32() }
+        }
+    }
+    dom.NONE
+}
+
+priv fn check_prop(disp_css: str, parent_disp: Display, is_rep: bool, prop: str, val: str) -> Vec<InactiveHint> {
+    let (d, c, fonts) = make_doc("single", "#t { $disp_css; $prop: $val; }")
+    let n = by_id(d, "t")
+    let app = Applied {
+        by: .Rule, sheet: 0, rule: 0, rank: 0, weights: [], fits: [],
+        claims: [Claim { name: prop.clone(), value: val.clone(), fate: .Counts }],
+    }
+    c.diagnose_rule(d, fonts, n, parent_disp, is_rep, app)
+}
+
+test "forced :hov states support all 24 states, 7 inverse pairs, ancestor propagation, and :visited" {
+    let (d, c, fonts) = make_doc("link", "a:visited { color: rgb(128, 0, 128); } a:link { color: rgb(0, 0, 255); }")
+    let a = by_id(d, "t")
+    assert a.is_some()
+    for name in FORCED_STATE_NAMES {
+        assert c.set_forced_state(mut d, a, name, true)
+        assert c.forced_states_of(d, a).contains(name)
+        assert c.set_forced_state(mut d, a, name, false)
+        assert !c.forced_states_of(d, a).contains(name)
+    }
+    // 7 mutually exclusive inverse pairs.
+    let pairs = [
+        ("visited", "link"), ("enabled", "disabled"), ("valid", "invalid"),
+        ("user-valid", "user-invalid"), ("required", "optional"),
+        ("read-only", "read-write"), ("in-range", "out-of-range"),
+    ]
+    for (x, y) in pairs {
+        assert c.set_forced_state(mut d, a, x, true)
+        assert c.forced_states_of(d, a).contains(x)
+        assert c.set_forced_state(mut d, a, y, true)
+        let active = c.forced_states_of(d, a)
+        assert active.contains(y) && !active.contains(x)
+        let _ = c.set_forced_state(mut d, a, y, false)
+    }
+    // Ancestor propagation for :hover, :active, :focus-within.
+    let (d2, c2, _) = make_doc("pair", "#par:hover { color: red; }")
+    let par = by_id(d2, "par")
+    let kid = by_id(d2, "a")
+    assert c2.set_forced_state(mut d2, kid, "hover", true)
+    assert c2.set_forced_state(mut d2, kid, "active", true)
+    assert c2.set_forced_state(mut d2, kid, "focus-within", true)
+    let anc = d2.forced_ancestors.get_cloned(par.i) ?? 0
+    assert (anc & (ANC_HOVER | ANC_ACTIVE | ANC_FOCUS_WITHIN)) == (ANC_HOVER | ANC_ACTIVE | ANC_FOCUS_WITHIN)
+    // `:visited` overrides unvisited link color.
+    assert c.set_forced_state(mut d, a, "visited", true)
+    let _ = c.update(mut d, mut fonts, TEST_VIEW)
+    assert c.style(a).color.rgba == 0x800080FF
+    assert c.set_forced_state(mut d, a, "link", true)
+    let _ = c.update(mut d, mut fonts, TEST_VIEW)
+    assert c.style(a).color.rgba == 0x0000FFFF
+}
+
+test "forced @starting-style bypasses sibling style cache and @layer preserves cascade order" {
+    let sheet = """
+    @layer reset, base, theme;
+    @layer theme { span { opacity: 0.9; } }
+    @layer reset { span { opacity: 0.2; } }
+    @starting-style { #a { opacity: 0.1; } }
+    """
+    let (d, c, fonts) = make_doc("pair", sheet)
+    let a = by_id(d, "a")
+    let b = by_id(d, "b")
+    assert a.is_some() && b.is_some()
+    let _ = c.set_forced_starting(mut d, a, true)
+    let _ = c.update(mut d, mut fonts, TEST_VIEW)
+    assert c.style(a).opacity < 0.2 && c.style(b).opacity > 0.8
+    assert !c.cascade.layer_trees.is_empty()
+}
+
+test "inactive-CSS diagnostics cover all W3C categories with positive and negative checks" {
+    // Positive inactive warnings:
+    assert !check_prop("display: block", .Block, false, "flex-grow", "1").is_empty()
+    assert !check_prop("display: block", .Block, false, "flex-wrap", "wrap").is_empty()
+    assert !check_prop("display: block", .Block, false, "grid-template-columns", "1fr 1fr").is_empty()
+    assert !check_prop("display: block", .Block, false, "grid-column-start", "2").is_empty()
+    assert !check_prop("display: block", .Block, false, "gap", "8px").is_empty()
+    assert !check_prop("display: block", .Block, false, "justify-content", "center").is_empty()
+    assert !check_prop("position: static", .Block, false, "top", "10px").is_empty()
+    assert !check_prop("position: static", .Block, false, "z-index", "5").is_empty()
+    assert !check_prop("display: inline", .Block, false, "width", "100px").is_empty()
+    assert !check_prop("display: inline", .Block, false, "margin-top", "10px").is_empty()
+    assert !check_prop("display: table-row", .TableRowGroup, false, "padding-left", "10px").is_empty()
+    assert !check_prop("display: table-cell", .TableRow, false, "margin-top", "10px").is_empty()
+    assert !check_prop("display: block", .Block, false, "vertical-align", "middle").is_empty()
+    assert !check_prop("display: block", .Flex, false, "float", "left").is_empty()
+    assert !check_prop("position: static", .Block, false, "position-area", "top").is_empty()
+    // Negative (active — zero warnings):
+    assert check_prop("display: block", .Flex, false, "flex-grow", "1").is_empty()
+    assert check_prop("display: flex", .Block, false, "gap", "8px").is_empty()
+    assert check_prop("position: relative", .Block, false, "top", "10px").is_empty()
+    assert check_prop("position: static", .Flex, false, "z-index", "5").is_empty()
+    assert check_prop("display: inline", .Block, true, "width", "100px").is_empty()
+    assert check_prop("position: absolute", .Block, false, "position-area", "top").is_empty()
+}
+
+test "trace_value resolves nested var, fallback, cyclic vars, calc, and autocomplete works" {
+    let sheet = "#t { --a: var(--b, 12px); --b: 20px; --cyc1: var(--cyc2); --cyc2: var(--cyc1); }"
+    let (d, c, _) = make_doc("single", sheet)
+    let n = by_id(d, "t")
+    let steps = c.trace_value(d, n, "padding-left", "var(--a)")
+    assert !steps.is_empty()
+    let cyc = c.trace_value(d, n, "padding-left", "var(--cyc1)")
+    assert cyc.any({ s => !s.ok })
+    let calc_steps = c.trace_value(d, n, "width", "calc(10px + 20px)")
+    assert !calc_steps.is_empty()
+    let props = c.complete_properties("disp", 16)
+    assert props.contains("display")
+    let vals = c.complete_values(c.style(n).vars, "display", "fl", 16)
+    assert vals.contains("flex")
+    let vars = c.complete_values(c.style(n).vars, "color", "var(--a", 16)
+    assert vars.contains("var(--a)")
+}
+
+test "wide-gamut color conversion, gamut boundary curve, and APCA Lc contrast" {
+    let c = Css.new()
+    let w = c.parse_wide_color("oklch(0.7 0.25 150)", false) ?? { assert false; return }
+    assert w.hex().starts_with("#") && w.hex().len() == 7
+    assert w.format_in(.Oklch).starts_with("oklch(")
+    assert w.format_in(.DisplayP3).starts_with("color(display-p3")
+    let srgb_ok = c.parse_wide_color("#336699", false) ?? { assert false; return }
+    assert srgb_ok.in_gamut(.Srgb) && srgb_ok.in_gamut(.DisplayP3)
+    let curve = gamut_boundary_curve(150.0, .Srgb, 16)
+    assert curve.len() >= 16
+    let lc = apca_contrast(Color { rgba: 0x000000FF }, WHITE)
+    assert lc > 100.0
+}

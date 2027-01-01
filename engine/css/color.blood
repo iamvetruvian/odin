@@ -211,6 +211,166 @@ priv fn named_color(word: str, dark: bool) -> Option<Color> {
     .None
 }
 
+/// All standard CSS named color identifiers (reused by autocomplete).
+pub fn named_color_names() -> Vec<str> {
+    let out: Vec<str> = [x.0 for x in NAMED]
+    out.push("transparent")
+    out.push("currentcolor")
+    out
+}
+
+/// Parses a CSS color expression into full wide-gamut precision (`None` if invalid or trailing tokens).
+pub fn Css.parse_wide_color(mut c: Css, text: str, dark: bool) -> Option<Wide> {
+    let trimmed = text.trim()
+    if trimmed == "" || trimmed.len() > 4096 || trimmed.contains("\0") { return .None }
+    let v = tokenize(mut c.words, trimmed)
+    if v.is_empty() { return .None }
+    let x = Cx.new(Style.initial(), Viewport { dark, ..NO_VIEW })
+    let r = Reader.new(x, .Color, v)
+    r.dark = dark
+    let parsed = try r.wide(mut c)
+    match parsed {
+        .Ok(w) if r.done() => .Some(w)
+        _ => .None
+    }
+}
+
+/// Maps a DevTools color format name (`"hex"`, `"rgb"`, `"oklch"`, `"display-p3"`, etc.) to `Space`.
+pub fn space_of_name(name: str) -> Option<Space> {
+    .Some(match name.trim().ascii_lower_str() {
+        "hex" | "rgb" | "rgba" | "srgb" => .Srgb
+        "srgb-linear" => .SrgbLinear
+        "display-p3" => .DisplayP3
+        "display-p3-linear" => .DisplayP3Linear
+        "a98-rgb" => .A98Rgb
+        "prophoto-rgb" => .ProphotoRgb
+        "rec2020" => .Rec2020
+        "xyz" | "xyz-d65" => .XyzD65
+        "xyz-d50" => .XyzD50
+        "lab" => .Lab
+        "oklab" => .Oklab
+        "lch" => .Lch
+        "oklch" => .Oklch
+        "hsl" | "hsla" => .Hsl
+        "hwb" => .Hwb
+        _ => return .None
+    })
+}
+
+priv fn fmt_dec(x: f64, places: u64) -> str {
+    let safe = if x.is_finite() { x.clamp(-1.0e9, 1.0e9) } else { 0.0 }
+    let scale: f64 = match places { 0 => 1.0, 1 => 10.0, 2 => 100.0, 3 => 1000.0, _ => 10000.0 }
+    let r = (safe * scale).round() / scale
+    if r == 0.0 { return "0" }
+    let neg = r < 0.0
+    let a = r.abs()
+    let whole = a.floor().to_u64()
+    if places == 0 { return "${if neg { "-" } else { "" }}$whole" }
+    let frac = ((a - whole.to_f64()) * scale + 0.5).floor().to_u64()
+    let si = scale.to_u64()
+    if frac >= si {
+        whole += 1
+        frac = 0
+    }
+    if frac == 0 { return "${if neg { "-" } else { "" }}$whole" }
+    let fs = "$frac"
+    while fs.len() < places { fs = "0$fs" }
+    while fs.len() > 0 && fs.ends_with("0") { fs = fs[..fs.len() - 1].clone() }
+    "${if neg { "-" } else { "" }}$whole.$fs"
+}
+
+/// Formats `w` as `#rrggbb` (or `#rrggbbaa` when `alpha < 0.9995`).
+pub fn Wide.hex(w: Wide) -> str {
+    let c = w.color()
+    if w.alpha < 0.9995 { "#${std.text.fmt_hex_u64(c.rgba.to_u64(), 8)}" } else { "#${std.text.fmt_hex_u64((c.rgba >> 8).to_u64(), 6)}" }
+}
+
+/// Formats `w` in CSS syntax for `space`.
+pub fn Wide.format_in(w: Wide, space: Space) -> str {
+    let t = w.to(space)
+    let a = if t.alpha.is_nan() { 1.0 } else { t.alpha.clamp(0.0, 1.0) }
+    let tail = if a < 0.9995 { " / ${fmt_dec(a, 3)}" } else { "" }
+    let (v0, v1, v2) = (or(t.v[0], 0.0), or(t.v[1], 0.0), or(t.v[2], 0.0))
+    match space {
+        .Srgb => if t.in_gamut(.Srgb) {
+            let r = (v0.clamp(0.0, 1.0) * 255.0 + 0.5).to_u8()
+            let g = (v1.clamp(0.0, 1.0) * 255.0 + 0.5).to_u8()
+            let b = (v2.clamp(0.0, 1.0) * 255.0 + 0.5).to_u8()
+            "rgb($r $g $b$tail)"
+        } else {
+            "color(srgb ${fmt_dec(v0, 4)} ${fmt_dec(v1, 4)} ${fmt_dec(v2, 4)}$tail)"
+        }
+        .SrgbLinear => "color(srgb-linear ${fmt_dec(v0, 4)} ${fmt_dec(v1, 4)} ${fmt_dec(v2, 4)}$tail)"
+        .DisplayP3 => "color(display-p3 ${fmt_dec(v0, 4)} ${fmt_dec(v1, 4)} ${fmt_dec(v2, 4)}$tail)"
+        .DisplayP3Linear => "color(display-p3-linear ${fmt_dec(v0, 4)} ${fmt_dec(v1, 4)} ${fmt_dec(v2, 4)}$tail)"
+        .A98Rgb => "color(a98-rgb ${fmt_dec(v0, 4)} ${fmt_dec(v1, 4)} ${fmt_dec(v2, 4)}$tail)"
+        .ProphotoRgb => "color(prophoto-rgb ${fmt_dec(v0, 4)} ${fmt_dec(v1, 4)} ${fmt_dec(v2, 4)}$tail)"
+        .Rec2020 => "color(rec2020 ${fmt_dec(v0, 4)} ${fmt_dec(v1, 4)} ${fmt_dec(v2, 4)}$tail)"
+        .Xyz | .XyzD65 => "color(xyz-d65 ${fmt_dec(v0, 4)} ${fmt_dec(v1, 4)} ${fmt_dec(v2, 4)}$tail)"
+        .XyzD50 => "color(xyz-d50 ${fmt_dec(v0, 4)} ${fmt_dec(v1, 4)} ${fmt_dec(v2, 4)}$tail)"
+        .Lab => "lab(${fmt_dec(v0, 2)}% ${fmt_dec(v1, 2)} ${fmt_dec(v2, 2)}$tail)"
+        .Oklab => "oklab(${fmt_dec(v0, 4)} ${fmt_dec(v1, 4)} ${fmt_dec(v2, 4)}$tail)"
+        .Lch => "lch(${fmt_dec(v0, 2)}% ${fmt_dec(v1, 2)} ${fmt_dec(v2, 1)}$tail)"
+        .Oklch => "oklch(${fmt_dec(v0, 4)} ${fmt_dec(v1, 4)} ${fmt_dec(v2, 1)}$tail)"
+        .Hsl => "hsl(${fmt_dec(v0, 1)} ${fmt_dec(v1, 1)}% ${fmt_dec(v2, 1)}%$tail)"
+        .Hwb => "hwb(${fmt_dec(v0, 1)} ${fmt_dec(v1, 1)}% ${fmt_dec(v2, 1)}%$tail)"
+    }
+}
+
+/// Checks whether `w` lies inside `[0, 1]` (with `1e-4` rounding slack) in an RGB `gamut`.
+pub fn Wide.in_gamut(w: Wide, gamut: Space) -> bool {
+    let t = w.to(gamut)
+    let eps = 1.0e-4
+    for x in t.v {
+        let v = or(x, 0.0)
+        if !v.is_finite() || v < -eps || v > 1.0 + eps { return false }
+    }
+    true
+}
+
+/// Computes `(lightness, max_chroma)` samples in OKLCH along `hue_deg` for the Color Picker `<canvas>` gamut line.
+pub fn gamut_boundary_curve(hue_deg: f64, gamut: Space, steps: u64) -> Vec<(f32, f32)> {
+    let count = std.num.max(1u64, std.num.min(steps, 128))
+    let out: Vec<(f32, f32)> = Vec.with_capacity(count + 1)
+    let h = hue_deg.rem_euclid(360.0)
+    for i in 0..=count {
+        let l = i.to_f64() / count.to_f64()
+        let (lo, hi) = (0.0f64, 0.45f64)
+        for _ in 0..14 {
+            let mid = (lo + hi) * 0.5
+            let probe = Wide { space: .Oklch, v: [l, mid, h], alpha: 1.0 }
+            if probe.in_gamut(gamut) { lo = mid } else { hi = mid }
+        }
+        out.push((l.to_f32(), lo.to_f32()))
+    }
+    out
+}
+
+/// Clean-room APCA-W3 `Lc` perceptual contrast (`> 0` dark text on light bg, `< 0` light text on dark bg).
+pub fn apca_contrast(fg: Color, bg: Color) -> f32 {
+    let fg_y = apca_lum(fg)
+    let bg_y = apca_lum(bg)
+    let (blk_thrs, blk_clamp) = (0.022f64, 1.414f64)
+    if fg_y < blk_thrs { fg_y += (blk_thrs - fg_y).pow(blk_clamp) }
+    if bg_y < blk_thrs { bg_y += (blk_thrs - bg_y).pow(blk_clamp) }
+    if (bg_y - fg_y).abs() < 0.0005 { return 0.0 }
+    let sapc = if bg_y > fg_y {
+        (bg_y.pow(0.56) - fg_y.pow(0.57)) * 1.14
+    } else {
+        (bg_y.pow(0.65) - fg_y.pow(0.62)) * 1.14
+    }
+    if sapc.abs() < 0.1 { return 0.0 }
+    let out = if sapc > 0.0 { sapc - 0.027 } else { sapc + 0.027 }
+    (out * 100.0).to_f32()
+}
+
+priv fn apca_lum(c: Color) -> f64 {
+    let r = ((c.rgba >> 24) & 0xFF).to_f64() / 255.0
+    let g = ((c.rgba >> 16) & 0xFF).to_f64() / 255.0
+    let b = ((c.rgba >> 8) & 0xFF).to_f64() / 255.0
+    0.2126729 * r.pow(2.4) + 0.7151522 * g.pow(2.4) + 0.0721750 * b.pow(2.4)
+}
+
 /// Reads `in oklch longer hue`, if it comes next.
 pub fn Reader.mix_method(mut r: Reader, c: Css) -> Option<(Space, HuePath)> fails { Bad } {
     if !r.eat(c, "in") { return .None }

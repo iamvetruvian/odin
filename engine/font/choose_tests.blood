@@ -930,3 +930,14 @@ test "the font of other text on the page doesn't take over what the system has a
     let _ = faces_of(mut f, plain, "中")
     assert take_wants(mut f) == "3 U+20013 400;"
 }
+
+test "Fonts.face_info exposes full name, origin, and axis_bounds returns None for missing axes" {
+    let f = Fonts.new()
+    let q = Query { families: f.family_list(["sans-serif"]), weight: 400, italic: false }
+    let used = faces_of(mut f, q, "A")
+    f.loaded(asked(f), sample_for("A"))
+    let fid = used[0]
+    let info = f.face_info(fid)
+    assert info.origin == "local" || info.origin == "network" || info.origin == "built-in"
+    assert f.axis_bounds(fid, 0x7A7A_7A7A).is_none()
+}

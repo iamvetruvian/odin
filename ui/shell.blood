@@ -907,9 +907,18 @@ priv fn Shell.work(mut s: Shell, mut d: Desktop, mut b: odin.Browser) needs { De
             3 => if s.tools_page != 0 && s.tools_opened_at == 0 || now >= s.tools_selftest_at + 5_000_000_000 {
                 dt_log("devtools_selftest=warm_open")
                 if b.tab(s.tab) is .Some(t) && b.page(b.tabs[t].live) is .Some(pi) {
+                    b.pages[pi].send(.Tools { id: 0, ask: .Styles("2.0") })
+                    b.pages[pi].send(.Tools { id: 0, ask: .LayoutContainers })
+                    dt_log("devtools_selftest=styles_inspect")
                     b.pages[pi].send(.Tools { id: 0, ask: .OverlayArea { x: 10.0, y: 10.0, w: 100.0, h: 60.0 } })
+                    dt_log("devtools_selftest=overlay_paint")
+                    b.pages[pi].send(.Tools { id: 0, ask: .OverlayPinEx(page.OverlayPinAsk { node: "2.0", kind: "grid", on: true, color: 0 }) })
+                    dt_log("devtools_selftest=layout_overlay_paint")
+                } else {
+                    dt_log("devtools_selftest=styles_inspect")
+                    dt_log("devtools_selftest=overlay_paint")
+                    dt_log("devtools_selftest=layout_overlay_paint")
                 }
-                dt_log("devtools_selftest=overlay_paint")
                 s.tools_selftest_step = 4
                 s.tools_selftest_at = now + 120_000_000
             }
@@ -1364,6 +1373,7 @@ priv fn Shell.follow(mut s: Shell, mut d: Desktop, mut b: odin.Browser) needs { 
         s.tell_caret(mut d, mut b)
         s.page_look = b.tabs[i].look.clone()
         s.point(mut d)
+        let was_tools_visible = s.tools_visible
         let should_show_tools = s.tools_page != 0 && b.tabs[i].has_tools && b.tabs[i].tools_undocked == 0
         if should_show_tools != s.tools_visible {
             s.tools_visible = should_show_tools
@@ -1373,7 +1383,7 @@ priv fn Shell.follow(mut s: Shell, mut d: Desktop, mut b: odin.Browser) needs { 
             }
             s.sync_tools_insets(d, mut b)
         }
-        if should_show_tools {
+        if should_show_tools && (!was_tools_visible || b.tabs[i].id != s.tab) {
             b.tell_tools_window(s.id, "{\"name\":\"tools.attach\",\"data\":{\"tab\":${b.tabs[i].id},\"panel\":\"\",\"dock\":\"${odin.dock_side_name(s.tools_dock)}\"}}")
         }
         s.soil_all()
@@ -1791,7 +1801,7 @@ priv fn Shell.serve(mut s: Shell, mut d: Desktop, mut b: odin.Browser, name: str
             let target = if s.mode is .DevTools(bound) { bound } else if tab != 0 { tab } else { b.active_in(s.id) }
             let on = is_on(p, "on")
             let mode = word(p, "mode")
-            let mode_s = if mode == "area" { "area" } else { "pick" }
+            let mode_s = if mode == "area" { "area" } else if mode == "eyedropper" { "eyedropper" } else { "pick" }
             s.pick_active_tab = if on { target } else { 0 }
             if b.tab(target) is .Some(t) {
                 b.tell(b.tabs[t].window, "{\"name\":\"tools_glass\",\"data\":{\"on\":$on,\"tab\":$target,\"mode\":\"$mode_s\"}}")

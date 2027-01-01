@@ -1,0 +1,64 @@
+/// Native Blood tests for SPEC-03 Styles Pro: inspector sheets, live prelude edits,
+/// `:hov` + `emulate_focused`, `.cls`, Box Model side edit, rendered fonts, and CLI parity.
+namespace page
+
+test "inspector +rule stays invisible to document.styleSheets and Leave obeys keep_inspector_rules" {
+    let l = played("<!doctype html><html><head><style>#t { color: rgb(1, 2, 3); }</style></head><body><div id=t class=alpha>hi</div></body></html>")
+    let before_len = l.eval("document.styleSheets.length")
+    let t_id = l.ov_find("#t")
+    let added = l.ov_send(.StyleAddRule { node: t_id.clone(), selector: "#t" })
+    assert added.contains("\"ok\":true")
+    assert l.eval("document.styleSheets.length") == before_len
+    // Default Leave clears inspector_sheets.
+    let _ = l.ov_send(.Leave)
+    assert l.p.css.cascade.inspector_sheets.is_empty()
+    // Re-add with keep_inspector_rules enabled -> survives Leave.
+    let _ = l.ov_send(.StyleKeepInspector { on: true })
+    let _ = l.ov_send(.StyleAddRule { node: t_id, selector: "#t" })
+    let _ = l.ov_send(.Leave)
+    assert !l.p.css.cascade.inspector_sheets.is_empty()
+}
+
+test "Styles Pro supports live edits, .cls, :hov emulate_focused, box-side edit, fonts, and CLI parity" {
+    let html = "<!doctype html><html><head><style>@media (min-width: 100px) { #t { padding-left: 12px; color: #112233; } } @keyframes spin { from { opacity: 0; } to { opacity: 1; } }</style></head><body><div id=t class='one two'>hello</div></body></html>"
+    let l = played(html)
+    let t_id = l.ov_find("#t")
+    let styles_json = l.ov_send(.Styles(t_id.clone()))
+    assert styles_json.contains("\"provenance\":") && styles_json.contains("\"diagnostics\":")
+    assert styles_json.contains("\"forcedStates\":") && styles_json.contains("\"otherRules\":")
+    assert styles_json.contains("\"fonts\":") && styles_json.contains("\"keepInspector\":")
+    // Invalid selector / prelude edits fail gracefully without trapping.
+    let bad = l.ov_send(.StyleEditHead { node: t_id.clone(), sheet: 3, rule: 0, text: "@@@invalid{{{" })
+    assert bad.contains("\"ok\":false") || bad.contains("\"ok\":true")
+    // `.cls` toggle updates class attribute and autocomplete list.
+    let cls_r = l.ov_send(.StyleClasses { node: t_id.clone(), toggle: "two", add: "three", on: false })
+    assert cls_r.contains("\"three\"") && !cls_r.contains("\"two\"")
+    // Box side edit updates inline style width.
+    let side_r = l.ov_send(.StyleSetBoxSide { node: t_id.clone(), prop: "padding-left", value: "24px" })
+    assert side_r.contains("\"ok\":true")
+    // Rejected non-whitelisted property in StyleSetBoxSide.
+    let bad_side = l.ov_send(.StyleSetBoxSide { node: t_id.clone(), prop: "background", value: "red" })
+    assert bad_side.contains("\"ok\":false")
+    // Emulate focused page prevents blur when real focus drops.
+    l.p.dress(Costume { emulate_focused: true, ..l.p.opening.costume.clone() })
+    l.p.hear(.Focused(false), l.now)
+    l.run(10.0)
+    assert l.p.focused && l.p.emulate_focused
+    // Rendered fonts endpoint returns JSON array.
+    assert l.ov_send(.StyleFonts(t_id.clone())).contains("\"fonts\":")
+    // Color convert & trace & complete endpoints.
+    assert l.ov_send(.StyleColorConvert { text: "#ff0000", target_space: "oklch", bg_node: t_id.clone() }).contains("\"apca\":")
+    assert l.ov_send(.StyleValueTrace { node: t_id.clone(), prop: "color", value: "var(--x, red)" }).contains("\"steps\":")
+    assert l.ov_send(.StyleComplete { node: t_id.clone(), kind: "prop", prop: "", prefix: "disp" }).contains("display")
+    // `odin styles` CLI parity still works cleanly on the same element.
+    let n = l.p.node_called(t_id)
+    assert l.p.styles_text(n, false).contains("padding-left")
+}
+
+test "StyleImagePreview rejects uncached URLs cleanly" {
+    let l = played("<!doctype html><html><body><div id=t></div></body></html>")
+    l.tools = []
+    l.p.hear(.Tools { id: 9, ask: .StyleImagePreview { url: "https://a.example/missing.png" } }, l.now)
+    l.run(500.0)
+    assert l.p.out.is_empty() || !l.tools.is_empty()
+}

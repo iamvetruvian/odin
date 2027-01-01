@@ -4600,7 +4600,7 @@ function darken_pages() {
 $('to-clear').onclick = open_clear
 $('to-passwords').onclick = open_passwords
 
-// --- Passive DevTools pick & area-screenshot glass capture (overlays render natively in Blood) ---
+// --- Passive DevTools pick, eyedropper & area-screenshot glass capture (overlays render natively in Blood) ---
 
 let glass_tab = 0, glass_mode = 'pick', drag_start = null
 function set_glass(on, tab, mode = 'pick') {
@@ -4624,7 +4624,7 @@ $('glass').addEventListener('pointerdown', e => {
         run('ui.tools.glass_event', { kind: 'cancel', tab, x: e.clientX, y: e.clientY })
         return
     }
-    if (glass_mode === 'area' || e.shiftKey) {
+    if (glass_mode !== 'eyedropper' && (glass_mode === 'area' || e.shiftKey)) {
         drag_start = [e.clientX, e.clientY]
         $('glass').setPointerCapture?.(e.pointerId)
         run('ui.tools.glass_event', { kind: 'drag_move', tab: glass_tab, x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY })

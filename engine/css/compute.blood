@@ -43,10 +43,14 @@ pub fn Cascade.style_for(
     let alike = !is_drawn && (!hinted || d.nodes[n.i].space == .Svg && n != d.html())
     if hinted && alike { key = hints_key(c, d, n, key) }
     let m = k.lists[list]
-    if alike && m.flags & MEASURES == 0 && k.made.get_cloned(key) is .Some(i) { return i }
+    let forced_start = !k.forced_starting.is_empty() && k.forced_starting.contains(n.i)
+    if !forced_start && alike && m.flags & MEASURES == 0 && k.made.get_cloned(key) is .Some(i) { return i }
+    let was_starts = k.starts
+    if forced_start { k.starts = true }
     let end = k.ranks.len()
     let ranks = k.ranks_of(m, pseudo, c.styles[from])
     let s = k.compute(mut c, d, mut fonts, if hinted { n } else { dom.NONE }, ranks, c.styles[from], pseudo, n == d.html(), m.flags, if is_drawn { 1.0 / c.styles[from].zoom } else { 0.0 })
+    k.starts = was_starts
     k.ranks.truncate(end)
     // The page as a whole scrolls with the bars of the root or the body.
     if pseudo == .None && m.at[7] < m.at[10] && (s.overflow_x is .Scroll | .Auto || s.overflow_y is .Scroll | .Auto || n == d.html() || d.nodes[n.i].parent == d.html()) {
@@ -54,7 +58,7 @@ pub fn Cascade.style_for(
     }
     let i = k.number(mut c, s)
     // What is a share of a container isn't the same in another one.
-    if std.mem.replace(mut k.shares, false) { k.note_measures(list) } else if alike { k.made.insert(key, i) }
+    if std.mem.replace(mut k.shares, false) { k.note_measures(list) } else if alike && !forced_start { k.made.insert(key, i) }
     i
 }
 

@@ -435,6 +435,10 @@ pub struct Dom {
     /// its node: what the parser put into it, or somebody vouched for.
     pub guards_sinks: bool
     pub vouched: Map<u32, str>
+    /// DevTools forced pseudo-class bitmasks (`1u64 << css.State.index(s)`), empty when DevTools is closed.
+    pub forced_states: Map<u32, u64> = Map.new()
+    /// Precomputed ancestor bits for forced states (`1=Hover`, `2=Active`, `4=FocusWithin`), empty when unused.
+    pub forced_ancestors: Map<u32, u8> = Map.new()
 }
 
 /// Something that happened to a custom element.
@@ -1179,6 +1183,29 @@ pub fn Dom.set_state(mut d: Dom, n: NodeId, name: str, on: bool) {
     if on { all.push(w) }
     if !all.is_empty() { d.states.insert(n.i, move all) }
     d.touch(n, .Own)
+}
+
+/// Sets or clears a forced pseudo-class bit on `n` (clearing `inverse_bit` when turned on).
+pub fn Dom.set_forced_state(mut d: Dom, n: NodeId, bit: u64, on: bool, inverse_bit: u64) {
+    if n.is_none() || n.i >= d.nodes.len() || d.nodes[n.i].kind != .Element { return }
+    let prev = d.forced_states.get_cloned(n.i) ?? 0
+    let next = if on { (prev & ~inverse_bit) | bit } else { prev & ~bit }
+    if next == prev { return }
+    if next == 0 { let _ = d.forced_states.remove(n.i) } else { d.forced_states.insert(n.i, next) }
+    d.touch(n, .Own)
+}
+
+/// Clears all DevTools forced pseudo-classes and ancestor bits, re-touching affected live elements.
+pub fn Dom.clear_forced_states(mut d: Dom) {
+    if d.forced_states.is_empty() && d.forced_ancestors.is_empty() { return }
+    let touched: Set<u32> = Set.new()
+    for i in d.forced_states.keys() { let _ = touched.insert(i) }
+    for i in d.forced_ancestors.keys() { let _ = touched.insert(i) }
+    d.forced_states.clear()
+    d.forced_ancestors.clear()
+    for i in touched.items() {
+        if i < d.nodes.len() && d.nodes[i].kind != .Free { d.touch(NodeId { i }, .Own) }
+    }
 }
 
 pub fn Dom.append(mut d: Dom, parent: NodeId, n: NodeId) { d.insert(parent, n, NONE) }

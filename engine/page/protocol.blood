@@ -1157,6 +1157,8 @@ pub struct Costume {
     pub is_mute: bool = false
     /// What the user said about permissions: `geolocation`, and `granted`, `denied` or `prompt`.
     pub grants: Vec<(str, str)> = []
+    /// DevTools "Emulate a focused page": keeps `document.hasFocus()` true and focus rings visible when unfocused.
+    pub emulate_focused: bool = false
 }
 
 @derive(bind.Pack)
@@ -2254,6 +2256,35 @@ pub struct OverlayHudData {
     pub acc_name: str
 }
 
+/// Display options for persistent native Blood CSS Grid / Subgrid overlays.
+@derive(Copy, Eq, bind.Pack)
+pub struct GridOverlayOpts {
+    pub line_numbers: bool = true
+    pub line_names: bool = false
+    pub track_sizes: bool = false
+    pub area_names: bool = true
+    pub extend_lines: bool = false
+    pub negative_numbers: bool = true
+}
+
+/// Persistent layout overlay toggle request with optional custom RGBA tint (`0` = default for kind).
+@derive(bind.Pack)
+pub struct OverlayPinAsk {
+    pub node: str
+    pub kind: str
+    pub on: bool
+    pub color: u32 = 0
+}
+
+/// Pre-overlay `9x9` RGBA pixel patch forwarded to the top page for unclipped Eyedropper loupe painting.
+@derive(bind.Pack)
+pub struct EyedropperPatch {
+    pub x: f32
+    pub y: f32
+    pub rgba: u32
+    pub grid: Vec<u8>
+}
+
 /// What the developer tools of a window ask of a page: `engine/page/devtools/router.blood`.
 @derive(bind.Pack)
 pub enum ToolsAsk {
@@ -2325,6 +2356,46 @@ pub enum ToolsAsk {
     OverlayPin { node: str, kind: str, on: bool }
     /// Clears transient hover/HUD/marquee overlays while preserving persistent pins.
     OverlayClear
+    /// Adds a new rule for `selector` inside the ephemeral `inspector-stylesheet` of the node's tree root.
+    StyleAddRule { node: str, selector: str }
+    /// Live-edits a rule selector or at-rule prelude (`@media`, `@container`, `@supports`, `@scope`, `@keyframes`).
+    StyleEditHead { node: str, sheet: u32, rule: u32, text: str }
+    /// Forces one of the 23 pseudo-classes (+ `placeholder-shown` / `starting-style`) on `node`.
+    StyleForceState { node: str, state: str, on: bool }
+    /// Forces an `@position-try` fallback index (`-1` = auto/clear, `0` = base, `1..N` = fallback).
+    StyleForceTry { node: str, index: i32 }
+    /// Toggles or adds classes on `node`.
+    StyleClasses { node: str, toggle: str, add: str, on: bool }
+    /// Traces step-by-step evaluation of `var()`, `env()`, typed `attr()`, `if()`, and `calc()`/`min()`/`max()`/`clamp()`.
+    StyleValueTrace { node: str, prop: str, value: str }
+    /// Autocomplete suggestions for CSS properties, enum values, and in-scope `--custom-properties`.
+    StyleComplete { node: str, kind: str, prop: str, prefix: str }
+    /// Returns the `@layer` cascade-order tree for the node's document/shadow root.
+    StyleLayers { node: str }
+    /// Converts a CSS color expression into wide-gamut formats, gamut boundary curve, and WCAG/APCA contrast.
+    StyleColorConvert { text: str, target_space: str, bg_node: str }
+    /// Updates a Box Model side or content width/height inline style declaration on `node`.
+    StyleSetBoxSide { node: str, prop: str, value: str }
+    /// Metadata for an image `url()` referenced by CSS on `node`.
+    StyleImageInfo { node: str, url: str }
+    /// Downscaled `<= 96x96` PNG bytes (`<= 256 KB`) for a cached CSS `url()` image.
+    StyleImagePreview { url: str }
+    /// Rendered font metadata and exact glyph counts for `node`.
+    StyleFonts(str)
+    /// Per-session in-memory toggle controlling whether `+` inspector rules survive `Leave`.
+    StyleKeepInspector { on: bool }
+    /// Discovers Grid/Subgrid/Flex/`@container`/Scroll-Snap/Anchor elements in this frame.
+    LayoutContainers
+    /// Updates persistent Grid/Subgrid overlay display options.
+    OverlayGridOpts(GridOverlayOpts)
+    /// Toggles a persistent layout overlay pin with optional custom RGBA color.
+    OverlayPinEx(OverlayPinAsk)
+    /// Highlights a single Box Model band (`0` = all 4 rings, `1=margin`, `2=border`, `3=padding`, `4=content`).
+    OverlayBoxBand { node: str, band: u8 }
+    /// Samples a `16x16` pre-overlay crop at `(x, y)` in this frame for the In-Page Eyedropper.
+    OverlayEyedropper { x: f32, y: f32, pick: bool, show_loupe: bool }
+    /// Renders an unclipped `9x9` magnified Eyedropper loupe on the top page (for OOPIF sampling).
+    OverlayEyedropperLoupe(EyedropperPatch)
 }
 
 /// What assistive programs ask of a page: `access.blood`. `item`: `Item.id`. What people do is done as with a mouse and a keyboard.

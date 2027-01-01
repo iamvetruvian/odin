@@ -15,10 +15,18 @@ pub struct Looks {
 /// A block of declarations that applies, with the words of its rule and where that is written.
 pub struct Ruled {
     pub by: css.Author
+    /// Sheet and rule index in `css.Cascade.sheets` (`NO_RULE` for inline `style` / hints).
+    pub sheet: u32 = 0
+    pub rule: u32 = css.NO_RULE
+    /// 64-bit cascade rank and per-selector specificity weights aligned with `selectors`.
+    pub rank: u64 = 0
+    pub weights: Vec<u32> = []
     /// Its selectors, and whether the element fits each.
     pub selectors: Vec<(str, bool)> = []
     /// What the rule is in, from the outside in: `@layer base`, `@media print`, or the selectors of another rule.
     pub around: Vec<str> = []
+    /// Editable `(sheet, rule, label)` references aligned with `around` (for live prelude editing).
+    pub around_refs: Vec<(u32, u32, str)> = []
     /// The file, or the element that holds the stylesheet. Neither of a sheet that a script made.
     pub url: str = ""
     pub node: dom.NodeId = dom.NONE
@@ -93,13 +101,17 @@ priv fn ruled(mut p: page.Page, n: dom.NodeId, part: css.Pseudo, inside: bool, m
 }
 
 priv fn with_rule(p: page.Page, n: dom.NodeId, x: css.Applied) -> Ruled {
-    let out = Ruled { by: x.by, claims: x.claims.clone(), key: if x.by == .Style { key_of("style", p.dom.attr_or_empty(n, "style")) } else { "" } }
+    let out = Ruled { by: x.by, sheet: x.sheet, rule: x.rule, rank: x.rank, weights: x.weights.clone(), claims: x.claims.clone(), key: if x.by == .Style { key_of("style", p.dom.attr_or_empty(n, "style")) } else { "" } }
     if x.rule == css.NO_RULE { return out }
     let s: view css.Sheet = p.css.cascade.sheets[x.sheet]
     // Declarations behind a rule in the same block have none of their own.
     let r = x.rule
     while s.rules[r].kind == .Nested || !(s.rules[r].kind is .Style | .Scope) && s.rules[r].parent != css.NO_RULE {
-        if s.rules[r].kind != .Nested { out.around.push(rule_around(p.css.words, s, r)) }
+        if s.rules[r].kind != .Nested {
+            let lbl = rule_around(p.css.words, s, r)
+            out.around.push(lbl.clone())
+            out.around_refs.push((x.sheet, r, lbl))
+        }
         r = s.rules[r].parent
     }
     let v = short_types(p.css.words, s, s.tokens.view_of()[s.rules[r].head.from..s.rules[r].head.to])
@@ -113,15 +125,18 @@ priv fn with_rule(p: page.Page, n: dom.NodeId, x: css.Applied) -> Ruled {
     if out.selectors.len() == x.fits.len() { for i in 0..x.fits.len() { out.selectors[i].1 = x.fits[i] } }
     if s.rules[r].kind == .Scope { out.selectors = [(":scope", true)] } else { r = s.rules[r].parent }
     while r != css.NO_RULE {
-        out.around.push(rule_around(p.css.words, s, r))
+        let lbl = rule_around(p.css.words, s, r)
+        out.around.push(lbl.clone())
+        out.around_refs.push((x.sheet, r, lbl))
         r = s.rules[r].parent
     }
     if x.by == .Browser { return out }
-    if s.rules[x.rule].kind is .Style | .Nested && p.css.cascade.sheets[x.sheet].base != "inspector-stylesheet" { out.key = key_of("${x.sheet}.${x.rule}", rule_block(s, x.rule)) }
+    if s.rules[x.rule].kind is .Style | .Nested && x.sheet != p.css.cascade.hide_sheet { out.key = key_of("${x.sheet}.${x.rule}", rule_block(s, x.rule)) }
     let before = s.bytes_of(x.rule).0.to_u32()
     for y in mut out.claims { y.from -= before; y.to -= before }
     place_sheet(p, n, x.sheet, mut out)
     out.around.reverse()
+    out.around_refs.reverse()
     let head = s.rules[x.rule].head
     if s.rules[x.rule].head_text != 0 { return out }
     let before = s.texts[0][..s.tokens[head.from].at].clone()

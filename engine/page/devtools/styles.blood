@@ -1,33 +1,466 @@
-/// Page-side CSS rule, computed style, and box-model serialization for developer tools.
+/// Page-side CSS Styles Pro, diagnostics, provenance, rendered fonts, layout discovery,
+/// wide-gamut color conversion, and cached image preview serialization for DevTools.
 namespace page
 
-/// As much of a value comes.
+/// Max serialized value length per claim / selector string.
 const MOST_VALUE: u64 = 5000
+/// Hard cap for cached CSS `url()` thumbnail PNG bytes (`256 KB`).
+pub const MAX_IMAGE_PREVIEW_BYTES: u64 = 256 * 1024
 
 priv fn list_told(all: Vec<str>) -> str { "[${std.text.join(all, ",")}]" }
 
+priv fn cascade_json(rank: u64) -> str {
+    let level = (rank >> 61) & 7
+    let tree = (rank >> 58) & 7
+    let attr = (rank >> 57) & 1
+    let layer = (rank >> 45) & 0xFFF
+    let weight = (rank >> 21) & 0xFF_FFFF
+    let near = (rank >> 18) & 7
+    let order = rank & 0x3_FFFF
+    "{\"level\":$level,\"tree\":$tree,\"attribute\":$attr,\"layer\":$layer,\"weight\":$weight,\"nearness\":$near,\"order\":$order}"
+}
+
+priv fn fmt_f2(x: f64) -> str {
+    let safe = if x.is_finite() { x.clamp(-1.0e6, 1.0e6) } else { 0.0 }
+    let neg = safe < 0.0
+    let c = (safe.abs() * 100.0).round().to_u64()
+    let whole = c / 100
+    let frac = c % 100
+    let fs = if frac < 10 { "0$frac" } else { "$frac" }
+    "${if neg { "-" } else { "" }}$whole.$fs"
+}
+
 fn Page.styles_data(mut p: Page, n: dom.NodeId) -> str {
     let looks = web.looks_of(mut p, n)
-    // There one can always add something.
+    // Ensure inline `style` entry exists so users can always add declarations.
     if !looks.own.any({ r => r.by == .Style }) { looks.own.insert(0, web.idle_style(mut p, n)) ?? () }
-    let own = list_told([p.rule_data(r) for r in looks.own])
-    let parts = list_told(["[${in_quotes(name)},${list_told([p.rule_data(r) for r in rules])}]" for (name, rules) in looks.parts])
-    let from = list_told(["[\"${web.node_called(p, at)}\",${in_quotes(web.name_of(p, at))},${list_told([p.rule_data(r) for r in rules])}]" for (at, rules) in looks.from])
-    let computed = list_told(["[${in_quotes(prop.css_name())},${in_quotes(value)},$is_usual]" for (prop, value, is_usual) in web.computed_looks(mut p, n) if value != ""])
+    let parent_el = css.flat_parent(p.dom, n)
+    let parent_disp = if parent_el.is_some() && parent_el.i < p.css.of_node.len() && p.css.of_node[parent_el.i] != 0 {
+        p.css.style(parent_el).display
+    } else { css.Display.Block }
+    let is_rep = layout.is_replaced(p.dom, n)
+
+    // Single `O(claims)` provenance index over already-computed rules.
+    let prov: Map<str, Vec<str>> = Map.new()
+    for i in 0..looks.own.len() { p.index_provenance(looks.own[i], false, mut prov) }
+    for i in 0..looks.from.len() {
+        let rules: view Vec<web.Ruled> = looks.from[i].1
+        for j in 0..rules.len() { p.index_provenance(rules[j], true, mut prov) }
+    }
+    let prov_entries: Vec<str> = []
+    for k in prov.keys() {
+        if prov.get_view(k) is .Some(arr) {
+            prov_entries.push("${in_quotes(k)}:${list_told(arr.clone())}")
+        }
+    }
+
+    let own_list: Vec<str> = []
+    for i in 0..looks.own.len() { own_list.push(p.rule_data(n, parent_disp, is_rep, looks.own[i], true)) }
+    let parts_list: Vec<str> = []
+    for i in 0..looks.parts.len() {
+        let name = looks.parts[i].0.clone()
+        let rules: view Vec<web.Ruled> = looks.parts[i].1
+        let rl: Vec<str> = []
+        for j in 0..rules.len() { rl.push(p.rule_data(n, parent_disp, is_rep, rules[j], false)) }
+        parts_list.push("[${in_quotes(name)},${list_told(rl)}]")
+    }
+    let from_list: Vec<str> = []
+    for i in 0..looks.from.len() {
+        let at = looks.from[i].0
+        let rules: view Vec<web.Ruled> = looks.from[i].1
+        let rl: Vec<str> = []
+        for j in 0..rules.len() { rl.push(p.rule_data(at, parent_disp, false, rules[j], false)) }
+        from_list.push("[\"${web.node_called(p, at)}\",${in_quotes(web.name_of(p, at))},${list_told(rl)}]")
+    }
+    let computed_all = web.computed_looks(mut p, n)
+    let computed_list: Vec<str> = []
+    for i in 0..computed_all.len() {
+        let (prop, value, is_usual) = (computed_all[i].0, computed_all[i].1.clone(), computed_all[i].2)
+        if value != "" { computed_list.push("[${in_quotes(prop.css_name())},${in_quotes(value)},$is_usual]") }
+    }
     let area = "null"
     if web.boxed(mut p, n) is .Some(b) {
         let sides = [list_told([tenths(x) for x in [e.top, e.right, e.bottom, e.left]]) for e in [b.margin, b.border, b.padding]]
         area = "{\"width\":${tenths(b.width)},\"height\":${tenths(b.height)},\"margin\":${sides[0]},\"border\":${sides[1]},\"padding\":${sides[2]}}"
     }
-    // Without the numbers that agents get.
     let words = if area == "null" { p.unboxed(n).split(MARK) } else { [] }
     let why = std.text.join([words[i].clone() for i in 0..words.len() if i % 2 == 0], "")
-    "{\"node\":\"${web.node_called(p, n)}\",\"box\":$area,\"why\":${in_quotes(why)},\"own\":$own,\"parts\":$parts,\"from\":$from,\"unset\":${list_told([in_quotes(x) for x in looks.unset])},\"computed\":$computed}"
+    let unset_json = list_told([in_quotes(x) for x in looks.unset])
+    let forced_list = p.css.forced_states_of(p.dom, n)
+    let forced_try_idx: i32 = if p.tools.forced_try.get_cloned(n.i) is .Some(v) { v.to_i32() } else { -1 }
+    let forced_json = "{\"states\":${list_told([in_quotes(x) for x in forced_list])},\"emulateFocused\":${p.emulate_focused},\"forcedStarting\":${p.css.cascade.forced_starting.contains(n.i)},\"hasStartingStyle\":${p.css.has_starting_style(n)},\"forcedTry\":$forced_try_idx}"
+    let classes_json = p.node_classes_json(n)
+    let other_json = p.other_at_rules_json(n)
+    let fonts_json = p.rendered_fonts_json(n)
+    "{\"node\":\"${web.node_called(p, n)}\",\"box\":$area,\"why\":${in_quotes(why)},\"own\":${list_told(own_list)},\"parts\":${list_told(parts_list)},\"from\":${list_told(from_list)},\"unset\":$unset_json,\"computed\":${list_told(computed_list)},\"provenance\":{${std.text.join(prov_entries, ",")}},\"forcedStates\":$forced_json,\"classes\":$classes_json,\"otherRules\":$other_json,\"fonts\":$fonts_json,\"keepInspector\":${p.tools.keep_inspector_rules}}"
 }
 
-priv fn Page.rule_data(p: Page, r: web.Ruled) -> str {
-    let claims = ["{\"name\":${in_quotes(x.name)},\"value\":${in_quotes(cut(x.value.clone(), MOST_VALUE))},\"whole\":${x.value.len() <= MOST_VALUE},\"important\":${x.important},\"fate\":\"${css.Fate.name(css.Fate.index(x.fate))}\",\"lost\":${list_told([in_quotes(css.keyword_text(q)) for q in x.lost])},\"from\":${x.from},\"to\":${x.to}}" for x in r.claims]
-    let selectors = list_told(["[${in_quotes(cut(text.clone(), MOST_VALUE))},$fits]" for (text, fits) in r.selectors])
+priv fn Page.index_provenance(p: Page, r: web.Ruled, inherited: bool, mut prov: Map<str, Vec<str>>) {
+    let sel = if r.by == .Style { "element.style" } else if r.by == .Attributes { "attributes" } else {
+        let matched = ""
+        for i in 0..r.selectors.len() {
+            if r.selectors[i].1 {
+                if matched != "" { matched.push(", ") }
+                matched.push(cut(r.selectors[i].0.clone(), 80))
+            }
+        }
+        if matched != "" { matched } else { "" }
+    }
+    for i in 0..r.claims.len() {
+        let cl: view css.Claim = r.claims[i]
+        if !(cl.fate is .Counts | .Loses) { continue }
+        let name = cl.name.ascii_lower_str()
+        if inherited && !name.starts_with("--") {
+            if p.css.find_prop(name) is .Some(prop) && !prop.is_inherited() { continue }
+        }
+        let fate_s = if cl.fate == .Counts { "Counts" } else { "Loses" }
+        let item = "{\"sel\":${in_quotes(sel)},\"key\":${in_quotes(r.key)},\"url\":${in_quotes(r.url)},\"line\":${r.line},\"val\":${in_quotes(cut(cl.value.clone(), 200))},\"imp\":${cl.important},\"fate\":\"$fate_s\",\"inh\":$inherited}"
+        prov.push_entry(name, item)
+    }
+}
+
+priv fn Page.rule_data(p: Page, n: dom.NodeId, parent_disp: css.Display, is_rep: bool, r: web.Ruled, diagnose: bool) -> str {
+    let claims: Vec<str> = []
+    for i in 0..r.claims.len() {
+        let x: view css.Claim = r.claims[i]
+        claims.push("{\"name\":${in_quotes(x.name)},\"value\":${in_quotes(cut(x.value.clone(), MOST_VALUE))},\"whole\":${x.value.len() <= MOST_VALUE},\"important\":${x.important},\"fate\":\"${css.Fate.name(css.Fate.index(x.fate))}\",\"lost\":${list_told([in_quotes(css.keyword_text(q)) for q in x.lost])},\"from\":${x.from},\"to\":${x.to}}")
+    }
+    let selectors: Vec<str> = []
+    for i in 0..r.selectors.len() {
+        let w = if i < r.weights.len() { r.weights[i] } else { 0u32 }
+        let (a, b, c) = ((w >> 16) & 0xFF, (w >> 8) & 0xFF, w & 0xFF)
+        selectors.push("[${in_quotes(cut(r.selectors[i].0.clone(), MOST_VALUE))},${r.selectors[i].1},[$a,$b,$c]]")
+    }
+    let around_refs: Vec<str> = []
+    for i in 0..r.around_refs.len() {
+        let (sh, rl, lbl) = (r.around_refs[i].0, r.around_refs[i].1, r.around_refs[i].2.clone())
+        around_refs.push("{\"sheet\":$sh,\"rule\":$rl,\"label\":${in_quotes(lbl)}}")
+    }
+    let diags: Vec<str> = []
+    if diagnose && r.by != .Browser {
+        let app = css.Applied { by: r.by, sheet: r.sheet, rule: r.rule, rank: r.rank, weights: [], fits: [], claims: r.claims.clone() }
+        for h in p.css.diagnose_rule(p.dom, p.fonts, n, parent_disp, is_rep, app) {
+            diags.push("{\"claim\":${h.claim_index},\"code\":${in_quotes(h.code)},\"message\":${in_quotes(h.message)},\"fix\":${in_quotes(h.fix_hint)}}")
+        }
+    }
     let by = match r.by { .Rule => "rule", .Style => "style", .Attributes => "attributes", .Browser => "browser" }
-    "{\"by\":\"$by\",\"key\":\"${r.key}\",\"selectors\":$selectors,\"around\":${list_told([in_quotes(x) for x in r.around])},\"url\":${in_quotes(r.url)},\"sheet\":${in_quotes(if r.node.is_none() { "" } else { web.node_called(p, r.node) })},\"line\":${r.line},\"column\":${r.column},\"claims\":${list_told(claims)}}"
+    "{\"by\":\"$by\",\"key\":\"${r.key}\",\"sheetIdx\":${r.sheet},\"ruleIdx\":${r.rule},\"rank\":\"${r.rank}\",\"cascade\":${cascade_json(r.rank)},\"selectors\":${list_told(selectors)},\"around\":${list_told([in_quotes(x) for x in r.around])},\"aroundRefs\":${list_told(around_refs)},\"url\":${in_quotes(r.url)},\"sheet\":${in_quotes(if r.node.is_none() { "" } else { web.node_called(p, r.node) })},\"line\":${r.line},\"column\":${r.column},\"claims\":${list_told(claims)},\"diagnostics\":${list_told(diags)}}"
+}
+
+priv fn Page.node_classes_json(p: Page, n: dom.NodeId) -> str {
+    if n.is_none() || !p.dom.is_element(n) { return "[]" }
+    let out: Vec<str> = []
+    let raw = p.dom.attr_or_empty(n, "class")
+    for cls in raw.split_whitespace() {
+        if cls != "" { out.push(in_quotes(cls)) }
+    }
+    list_told(out)
+}
+
+priv fn Page.other_at_rules_json(p: Page, n: dom.NodeId) -> str {
+    let keyframes: Vec<str> = []
+    let props: Vec<str> = []
+    let tries: Vec<str> = []
+    let palettes: Vec<str> = []
+    let counters: Vec<str> = []
+    let active_try: i32 = -1
+    let forced_try: i32 = if p.tools.forced_try.get_cloned(n.i) is .Some(v) { v.to_i32() } else { -1 }
+    if n.i < p.tree.of_node.len() {
+        let b = p.tree.of_node[n.i]
+        if b.is_some() && p.tree.anchored.get_view(b.i) is .Some(anc) { active_try = anc.fallback_index().to_i32() }
+    }
+    let k: view css.Cascade = p.css.cascade
+    for si in 0..k.sheets.len() {
+        if si == 0 || si == 1 || si == 2 || si == k.hide_sheet { continue }
+        let s: view css.Sheet = k.sheets[si]
+        if s.off || s.rules.is_empty() { continue }
+        for ri in 0..s.rules.len() {
+            let r: view css.Rule = s.rules[ri]
+            match r.kind {
+                .Keyframes => {
+                    let name = if r.head.from < r.head.to && r.head.from < s.tokens.len() { p.css.words.text(s.tokens[r.head.from].word).to_owned() } else { "" }
+                    let frames: Vec<str> = []
+                    for fi in r.rules {
+                        if fi >= s.rules.len() { continue }
+                        let fr: view css.Rule = s.rules[fi]
+                        let head = sheet_span_text(p.css.words, s, fr.head)
+                        let (b0, b1) = s.bytes_of(fi)
+                        let body = if fr.text < s.texts.len() && b0 <= b1 && b1 <= s.texts[fr.text].len() { s.texts[fr.text][b0..b1].trim().clone() } else { "" }
+                        frames.push("{\"sheet\":$si,\"rule\":$fi,\"offset\":${in_quotes(head)},\"body\":${in_quotes(cut(body, 1000))}}")
+                    }
+                    if name != "" { keyframes.push("{\"sheet\":$si,\"rule\":$ri,\"name\":${in_quotes(name)},\"frames\":${list_told(frames)}}") }
+                }
+                .Property => {
+                    let name = if r.head.from < r.head.to && r.head.from < s.tokens.len() { p.css.words.text(s.tokens[r.head.from].word).to_owned() } else { "" }
+                    let (b0, b1) = s.bytes_of(ri.to_u32())
+                    let body = if r.text < s.texts.len() && b0 <= b1 && b1 <= s.texts[r.text].len() { s.texts[r.text][b0..b1].trim().clone() } else { "" }
+                    if name != "" { props.push("{\"sheet\":$si,\"rule\":$ri,\"name\":${in_quotes(name)},\"body\":${in_quotes(cut(body, 600))}}") }
+                }
+                .PositionTry => {
+                    let name = if r.head.from < r.head.to && r.head.from < s.tokens.len() { p.css.words.text(s.tokens[r.head.from].word).to_owned() } else { "" }
+                    let (b0, b1) = s.bytes_of(ri.to_u32())
+                    let body = if r.text < s.texts.len() && b0 <= b1 && b1 <= s.texts[r.text].len() { s.texts[r.text][b0..b1].trim().clone() } else { "" }
+                    let tidx = tries.len() + 1
+                    if name != "" { tries.push("{\"sheet\":$si,\"rule\":$ri,\"index\":$tidx,\"name\":${in_quotes(name)},\"body\":${in_quotes(cut(body, 600))},\"active\":${active_try == tidx.to_i32()},\"forced\":${forced_try == tidx.to_i32()}}") }
+                }
+                .PaletteValues => {
+                    let name = if r.head.from < r.head.to && r.head.from < s.tokens.len() { p.css.words.text(s.tokens[r.head.from].word).to_owned() } else { "" }
+                    let (b0, b1) = s.bytes_of(ri.to_u32())
+                    let body = if r.text < s.texts.len() && b0 <= b1 && b1 <= s.texts[r.text].len() { s.texts[r.text][b0..b1].trim().clone() } else { "" }
+                    if name != "" { palettes.push("{\"sheet\":$si,\"rule\":$ri,\"name\":${in_quotes(name)},\"body\":${in_quotes(cut(body, 600))}}") }
+                }
+                .CounterStyle => {
+                    let name = if r.head.from < r.head.to && r.head.from < s.tokens.len() { p.css.words.text(s.tokens[r.head.from].word).to_owned() } else { "" }
+                    let (b0, b1) = s.bytes_of(ri.to_u32())
+                    let body = if r.text < s.texts.len() && b0 <= b1 && b1 <= s.texts[r.text].len() { s.texts[r.text][b0..b1].trim().clone() } else { "" }
+                    if name != "" { counters.push("{\"sheet\":$si,\"rule\":$ri,\"name\":${in_quotes(name)},\"body\":${in_quotes(cut(body, 600))}}") }
+                }
+                _ => {}
+            }
+        }
+    }
+    "{\"keyframes\":${list_told(keyframes)},\"property\":${list_told(props)},\"positionTry\":${list_told(tries)},\"palettes\":${list_told(palettes)},\"counterStyles\":${list_told(counters)},\"activeTry\":$active_try,\"forcedTry\":$forced_try}"
+}
+
+priv fn sheet_span_text(words: dom.Words, s: css.Sheet, sp: css.Span) -> str {
+    let out = ""
+    for i in sp.from..sp.to {
+        if i >= s.tokens.len() { break }
+        if out != "" { out.push(" ") }
+        out.push(css.token_text(words, s.tokens[i]))
+    }
+    out.trim().clone()
+}
+
+/// Returns the `@layer` cascade-order tree for `n`'s root (`[]` when no `@layer` rules exist).
+pub fn Page.layers_json(p: Page, n: dom.NodeId) -> str {
+    let root = if n.is_some() { p.dom.root(n) } else { dom.DOCUMENT }
+    let tree_i = p.css.cascade.tree_of(root)
+    let .Some(layers) = p.css.cascade.layer_trees.get_view(tree_i) else { return "{\"layers\":[]}" }
+    let items: Vec<str> = []
+    for i in 0..layers.len() {
+        let l = layers[i]
+        let name = if l.name == dom.NO_WORD { if i == 0 { "(unlayered)" } else { "(anonymous)" } } else { p.css.words.text(l.name).to_owned() }
+        let parent: i64 = if l.parent == css.NOTHING { -1 } else { l.parent.to_i64() }
+        items.push("{\"id\":$i,\"parent\":$parent,\"name\":${in_quotes(name)},\"order\":${l.place}}")
+    }
+    "{\"layers\":${list_told(items)}}"
+}
+
+/// Toggles/adds classes on `n` and returns updated classes plus document-wide class autocomplete list.
+pub fn Page.classes_json(mut p: Page, n: dom.NodeId, toggle: str, add: str, on: bool) -> str {
+    if n.is_some() && p.dom.is_element(n) {
+        let raw = p.dom.attr_or_empty(n, "class")
+        let list: Vec<str> = [c.clone() for c in raw.split_whitespace() if c != ""]
+        let changed = false
+        if toggle != "" {
+            let t = toggle.trim()
+            if on {
+                if !list.contains(t) { list.push(t); changed = true }
+            } else {
+                let prev = list.len()
+                list.retain({ x => x != t })
+                changed = list.len() != prev
+            }
+        }
+        if add != "" {
+            for part in add.split_whitespace() {
+                if part != "" && !list.contains(part) { list.push(part.clone()); changed = true }
+            }
+        }
+        if changed {
+            let joined = std.text.join(list, " ")
+            if joined == "" { p.dom.remove_attr(n, "class") } else { p.dom.set_attr(n, "class", joined) }
+            p.update_styles()
+            p.screen.changed = true
+        }
+    }
+    let all_classes: Set<str> = Set.new()
+    for i in 1..p.dom.nodes.len() {
+        if p.dom.nodes[i].kind != .Element { continue }
+        for w in p.dom.nodes[i].classes {
+            if w != dom.NO_WORD { let _ = all_classes.insert(p.dom.words.text(w).to_owned()) }
+        }
+    }
+    let known = all_classes.items()
+    known.sort()
+    if known.len() > 200 { known.truncate(200) }
+    "{\"classes\":${p.node_classes_json(n)},\"known\":${list_told([in_quotes(x) for x in known])}}"
+}
+
+/// Returns step-by-step `CSSValueTrace` JSON for `value` on `n`.
+pub fn Page.trace_json(mut p: Page, n: dom.NodeId, prop: str, value: str) -> str {
+    let steps = p.css.trace_value(p.dom, n, prop, value)
+    let out: Vec<str> = []
+    for st in steps {
+        out.push("{\"expr\":${in_quotes(st.expr)},\"resolved\":${in_quotes(st.resolved)},\"source\":${in_quotes(st.source)},\"ok\":${st.ok}}")
+    }
+    "{\"steps\":${list_told(out)}}"
+}
+
+/// Returns CSS autocomplete suggestions (`kind`: `"prop"` | `"value"` | `"class"`).
+pub fn Page.complete_json(p: Page, n: dom.NodeId, kind: str, prop: str, prefix: str) -> str {
+    let items: Vec<str> = []
+    if kind == "prop" {
+        items = p.css.complete_properties(prefix, 64)
+    } else if kind == "class" {
+        let pref = prefix.trim().ascii_lower_str()
+        let seen: Set<str> = Set.new()
+        for i in 1..p.dom.nodes.len() {
+            if p.dom.nodes[i].kind != .Element { continue }
+            for w in p.dom.nodes[i].classes {
+                if w == dom.NO_WORD { continue }
+                let s = p.dom.words.text(w).to_owned()
+                if (pref == "" || s.ascii_lower_str().starts_with(pref)) && seen.insert(s.clone()) { items.push(s) }
+            }
+        }
+        items.sort()
+        if items.len() > 64 { items.truncate(64) }
+    } else {
+        let set = if n.is_some() && n.i < p.css.of_node.len() && p.css.of_node[n.i] != 0 { p.css.style(n).vars } else { 0 }
+        items = p.css.complete_values(set, prop, prefix, 64)
+    }
+    "{\"items\":${list_told([in_quotes(x) for x in items])}}"
+}
+
+/// Converts a CSS color string into wide-gamut formats, OKLCH gamut curve, and WCAG/APCA contrast.
+pub fn Page.color_convert_json(mut p: Page, text: str, target_space: str, bg_node: dom.NodeId) -> str {
+    let dark = p.view.dark
+    let .Some(w) = p.css.parse_wide_color(text, dark) else { return "{\"ok\":false}" }
+    let fg = w.color()
+    let bg = if bg_node.is_some() { ground_of(p, bg_node) ?? css.WHITE } else { css.WHITE }
+    let fg_over = over(fg, bg)
+    let wcag = layout.contrast(fg_over, bg)
+    let apca = css.apca_contrast(fg_over, bg)
+    let target = css.space_of_name(target_space) ?? .Oklch
+    let formatted = if target_space.trim().ascii_lower_str() == "hex" { w.hex() } else { w.format_in(target) }
+    let in_srgb = w.in_gamut(.Srgb)
+    let in_p3 = w.in_gamut(.DisplayP3)
+    let oklch = w.to(.Oklch)
+    let hue = if oklch.v[2].is_nan() { 0.0 } else { oklch.v[2] }
+    let curve_srgb = css.gamut_boundary_curve(hue, .Srgb, 24)
+    let curve_p3 = css.gamut_boundary_curve(hue, .DisplayP3, 24)
+    let s_pts = ["[${fmt_f2(l.to_f64())},${fmt_f2(c.to_f64())}]" for (l, c) in curve_srgb]
+    let p_pts = ["[${fmt_f2(l.to_f64())},${fmt_f2(c.to_f64())}]" for (l, c) in curve_p3]
+    let formats = "{\"hex\":${in_quotes(w.hex())},\"rgb\":${in_quotes(w.format_in(.Srgb))},\"hsl\":${in_quotes(w.format_in(.Hsl))},\"hwb\":${in_quotes(w.format_in(.Hwb))},\"lab\":${in_quotes(w.format_in(.Lab))},\"lch\":${in_quotes(w.format_in(.Lch))},\"oklab\":${in_quotes(w.format_in(.Oklab))},\"oklch\":${in_quotes(w.format_in(.Oklch))},\"display-p3\":${in_quotes(w.format_in(.DisplayP3))},\"srgb\":${in_quotes(w.format_in(.Srgb))}}"
+    "{\"ok\":true,\"formatted\":${in_quotes(formatted)},\"formats\":$formats,\"inSrgb\":$in_srgb,\"inP3\":$in_p3,\"wcag\":${fmt_f2(wcag.to_f64())},\"apca\":${fmt_f2(apca.to_f64())},\"bgHex\":${in_quotes(bg.wide().hex())},\"gamutSrgb\":${list_told(s_pts)},\"gamutP3\":${list_told(p_pts)}}"
+}
+
+/// Returns metadata (`width`, `height`, `mime`, `cached`) for a CSS `url()` image.
+pub fn Page.image_info_json(p: Page, _n: dom.NodeId, url: str) -> str {
+    let resolved = resolve_css_url(p.css.base, url)
+    let pic = p.images.at(resolved)
+    if pic.pixels is .Some(bmp) {
+        let mime = if resolved.ends_with(".webp") { "image/webp" } else if resolved.ends_with(".jpg") || resolved.ends_with(".jpeg") { "image/jpeg" } else if resolved.ends_with(".gif") { "image/gif" } else if resolved.ends_with(".avif") { "image/avif" } else { "image/png" }
+        return "{\"cached\":true,\"url\":${in_quotes(resolved)},\"width\":${bmp.width},\"height\":${bmp.height},\"mime\":\"$mime\"}"
+    }
+    if pic.drawing is .Some(dr) {
+        return "{\"cached\":true,\"url\":${in_quotes(resolved)},\"width\":${dr.width.round().to_u32()},\"height\":${dr.height.round().to_u32()},\"mime\":\"image/svg+xml\"}"
+    }
+    "{\"cached\":false,\"url\":${in_quotes(resolved)}}"
+}
+
+/// Encodes a downscaled (`<= 96x96`) PNG preview (`<= 256 KB`) directly from `p.images` cache.
+pub fn Page.image_preview_png(mut p: Page, url: str) -> Vec<u8> {
+    let resolved = resolve_css_url(p.css.base, url)
+    let pic = p.images.at(resolved)
+    let .Some(src) = pic.pixels else { return [] }
+    if src.width == 0 || src.height == 0 || src.pixels.is_empty() { return [] }
+    let (sw, sh) = (src.width, src.height)
+    let scale = (96.0f32 / sw.to_f32()).min(96.0f32 / sh.to_f32()).min(1.0)
+    let dw = std.num.max(1u32, (sw.to_f32() * scale).round().to_u32())
+    let dh = std.num.max(1u32, (sh.to_f32() * scale).round().to_u32())
+    let dst = paint.Bitmap { width: dw, height: dh, pixels: Vec.with_capacity(dw.to_u64() * dh.to_u64()), opaque: src.opaque }
+    for y in 0..dh {
+        let sy = std.num.min(sh - 1, (y.to_u64() * sh.to_u64() / dh.to_u64()).to_u32())
+        for x in 0..dw {
+            let sx = std.num.min(sw - 1, (x.to_u64() * sw.to_u64() / dw.to_u64()).to_u32())
+            let idx = sy.to_u64() * sw.to_u64() + sx.to_u64()
+            dst.pixels.push(if idx < src.pixels.len() { src.pixels[idx] } else { 0 })
+        }
+    }
+    let png = web.encode_picture(dst, .None, "image/png", 1.0).0
+    if png.len() > MAX_IMAGE_PREVIEW_BYTES { [] } else { png }
+}
+
+priv fn resolve_css_url(base: str, raw: str) -> str {
+    let t = raw.trim()
+    if t.starts_with("http://") || t.starts_with("https://") || t.starts_with("data:") || t.starts_with("blob:") { return t.clone() }
+    if (try url.parse(base, .None)) is .Ok(b) {
+        if (try url.parse(t, .Some(b))) is .Ok(u) { return u.text().to_owned() }
+    }
+    t.clone()
+}
+
+/// Aggregates rendered fonts and exact glyph counts from `Tree.runs` / `Tree.glyphs` for `n` and descendants.
+pub fn Page.rendered_fonts_json(mut p: Page, n: dom.NodeId) -> str {
+    p.update_layout()
+    let counts: Map<u32, u64> = Map.new()
+    for i in 0..p.tree.runs.len() {
+        let r: view layout.Run = p.tree.runs[i]
+        if r.glyphs.len == 0 || r.node.is_none() || r.node.i >= p.dom.nodes.len() { continue }
+        if !p.dom.is_inside(r.node, n) { continue }
+        let start = r.glyphs.from.to_u64()
+        let end = std.num.min(start + r.glyphs.len.to_u64(), p.tree.glyphs.len())
+        for g in start..end {
+            let fid = p.tree.glyphs[g].face
+            counts.insert(fid, (counts.get_cloned(fid) ?? 0) + 1)
+        }
+    }
+    let out: Vec<str> = []
+    for fid in counts.keys() {
+        let glyphs = counts.get_cloned(fid) ?? 0
+        let info = p.fonts.face_info(fid)
+        let axes = ["{\"tag\":${in_quotes(t)},\"value\":${fmt_f2(v.to_f64())},\"min\":${fmt_f2(lo.to_f64())},\"max\":${fmt_f2(hi.to_f64())}}" for (t, v, lo, hi) in info.axes]
+        out.push("{\"face\":$fid,\"family\":${in_quotes(info.family)},\"fullName\":${in_quotes(info.full_name)},\"postscriptName\":${in_quotes(info.postscript_name)},\"weight\":${info.weight},\"italic\":${info.italic},\"slant\":${fmt_f2(info.slant_deg.to_f64())},\"origin\":${in_quotes(info.origin)},\"url\":${in_quotes(info.url)},\"glyphs\":$glyphs,\"axes\":${list_told(axes)}}")
+    }
+    list_told(out)
+}
+
+/// Discovers all Grid, Subgrid, Flex, `@container`, Scroll-Snap, and Anchored elements in this frame.
+pub fn Page.layout_containers_json(mut p: Page) -> str {
+    p.update_layout()
+    let (grids, flexes, containers, snaps, anchors): (Vec<str>, Vec<str>, Vec<str>, Vec<str>, Vec<str>) = ([], [], [], [], [])
+    let pin_map: Map<u32, (u8, u32)> = Map.new()
+    for pin in p.tools.overlay.pins { pin_map.insert(pin.node.i, (pin.kind, pin.color)) }
+    let limit = std.num.min(p.dom.nodes.len(), p.css.of_node.len())
+    for i in 1..limit {
+        let n = dom.NodeId { i: i.to_u32() }
+        if !p.dom.is_element(n) || !p.dom.is_connected(n) || p.css.of_node[i] == 0 { continue }
+        let s: view css.Style = p.css.style(n)
+        if s.display == .None { continue }
+        let id = web.node_called(p, n)
+        let label = web.name_of(p, n)
+        let pinfo = pin_map.get_cloned(i.to_u32()) ?? (0u8, 0u32)
+        if s.display is .Grid | .InlineGrid {
+            let sub = if p.tree.grid_tracks(n.i) is .Some(tr) { tr.0.shared || tr.1.shared } else { false }
+            let kind_s = if sub { "subgrid" } else { "grid" }
+            let pinned = pinfo.0 is 1 | 2
+            grids.push("{\"node\":\"$id\",\"label\":${in_quotes(label)},\"kind\":\"$kind_s\",\"pinned\":$pinned,\"color\":${pinfo.1}}")
+        }
+        if s.display is .Flex | .InlineFlex {
+            let pinned = pinfo.0 == 3
+            flexes.push("{\"node\":\"$id\",\"label\":${in_quotes(label)},\"kind\":\"flex\",\"pinned\":$pinned,\"color\":${pinfo.1}}")
+        }
+        if s.container != .Normal {
+            let cname = if s.container_name != 0 && s.container_name < p.css.names.len() { std.text.join([p.css.words.text(w).to_owned() for w in p.css.names[s.container_name]], " ") } else { "" }
+            let pinned = pinfo.0 == 4
+            containers.push("{\"node\":\"$id\",\"label\":${in_quotes(label)},\"name\":${in_quotes(cname)},\"type\":${in_quotes(css.keyword_text(s.container))},\"kind\":\"container\",\"pinned\":$pinned,\"color\":${pinfo.1}}")
+        }
+        let sc: view css.Scrolling = p.css.scrollings[s.scrolling]
+        if sc.snaps != .None {
+            let pinned = pinfo.0 == 5
+            snaps.push("{\"node\":\"$id\",\"label\":${in_quotes(label)},\"axis\":${in_quotes(css.keyword_text(sc.snaps))},\"kind\":\"scroll-snap\",\"pinned\":$pinned,\"color\":${pinfo.1}}")
+        }
+        if n.i < p.tree.of_node.len() {
+            let b = p.tree.of_node[n.i]
+            if b.is_some() && p.tree.anchored.get_view(b.i) is .Some(anc) {
+                let pinned = pinfo.0 == 6
+                let fb = anc.fallback_index()
+                let gone = anc.is_gone()
+                anchors.push("{\"node\":\"$id\",\"label\":${in_quotes(label)},\"fallback\":$fb,\"gone\":$gone,\"kind\":\"anchor\",\"pinned\":$pinned,\"color\":${pinfo.1}}")
+            }
+        }
+    }
+    "{\"url\":${in_quotes(cut(p.opening.url.clone(), 200))},\"gridOpts\":{\"lineNumbers\":${p.tools.overlay.grid_opts.line_numbers},\"lineNames\":${p.tools.overlay.grid_opts.line_names},\"trackSizes\":${p.tools.overlay.grid_opts.track_sizes},\"areaNames\":${p.tools.overlay.grid_opts.area_names},\"extendLines\":${p.tools.overlay.grid_opts.extend_lines},\"negativeNumbers\":${p.tools.overlay.grid_opts.negative_numbers}},\"grids\":${list_told(grids)},\"flexes\":${list_told(flexes)},\"containers\":${list_told(containers)},\"snaps\":${list_told(snaps)},\"anchors\":${list_told(anchors)}}"
 }

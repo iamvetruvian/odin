@@ -118,8 +118,10 @@ pub struct Browser {
     /// Runs that a page asked for with `odin.run`: the run, the page, and its number for it.
     asks: Vec<(u32, u32, u32)> = []
     tools_asks_binary: Set<u32> = Set.new()
+    tools_asks_preview: Set<u32> = Set.new()
     tools_asked: Vec<ToolsQuestion> = []
     tools_find_all: Vec<PendingFindAll> = []
+    tools_layout_containers: Vec<PendingLayoutContainers> = []
     tools_save_shots: Vec<PendingSaveShot> = []
     tools_next_sub: u32 = 0x8000_0000
     traced: Vec<TracedRequest> = []
@@ -1805,9 +1807,27 @@ fn Browser.view_of(b: Browser, id: u32) -> page.View {
         v.is_little = b.little(b.tabs[t].window).is_some()
         v.scale = g.ratio ?? v.scale
         if g.screen is .Some((width, height)) { v = page.View { screen_width: width, screen_height: height, ..v } }
+        let has_scheme = false
         for (name, x) in g.features ?? [] {
-            if name == "prefers-color-scheme" { v.dark = x == "dark" }
+            if name == "prefers-color-scheme" { v.dark = x == "dark"; has_scheme = true }
             if name == "prefers-reduced-motion" { v.reduced_motion = x == "reduce" }
+            if name == "prefers-contrast" { v.contrast = x == "more" }
+            if name == "forced-colors" {
+                v.forced = if x == "active" {
+                    if v.forced.is_some() {
+                        v.forced
+                    } else {
+                        .Some(css.Forced {
+                            canvas: 0x000000, text: 0xFFFFFF, link: 0xFFFF00, gray: 0x3FF23F,
+                            selected: 0x1AEBFF, selected_text: 0x000000, button: 0x000000, button_text: 0xFFFFFF,
+                        })
+                    }
+                } else { .None }
+            }
+        }
+        if b.tabs[t].devtools_guise.auto_dark is .Some(on) {
+            v.night = on
+            if !has_scheme { v.dark = on }
         }
     }
     if v.outer.is_none() { v.outer = .Some((v.width, v.height)) }
@@ -2588,7 +2608,6 @@ priv fn Browser.commit(mut b: Browser, id: u32, number: u32, address: str, statu
     b.tabs[t].stale_until = std.sys.Clock.now() + STALE
     b.forget_notes(t, address)
     b.tabs[t].url = address.clone()
-    b.stir_page(t)
     b.tabs[t].title = ""
     b.tabs[t].icon = []
     b.tabs[t].icon_url = ""
@@ -2663,16 +2682,29 @@ priv fn Browser.commit(mut b: Browser, id: u32, number: u32, address: str, statu
     t = b.tab(id) ?? return
     if b.page(b.tabs[t].page).is_none() { b.tabs[t].page = number }
     if b.tabs[t].is_a_visit() { b.profile.visited(address, "") }
+    b.stir_page(t)
     b.save_soon()
     b.runs_arrived(id)
     b.news.push(.Tabs)
 }
 
-/// How a tab is: as somebody wants it, or else its user, or else everybody.
+/// How a tab is: as DevTools Quick Rendering wants it over what BiDi/user/everybody set.
+/// `features` merges key-by-key so DevTools toggles preserve unrelated BiDi overrides.
 fn Browser.guise(b: Browser, t: u64) -> Guise {
-    let g = b.tabs[t].guise.clone()
-    for u in [b.tabs[t].user, ANYBODY] { if b.users.find_index({ x => x.0 == u }) is .Some(i) { g = g.over(b.users[i].1) } }
-    g
+    let base = b.tabs[t].guise.clone()
+    for u in [b.tabs[t].user, ANYBODY] { if b.users.find_index({ x => x.0 == u }) is .Some(i) { base = base.over(b.users[i].1) } }
+    let dt = b.tabs[t].devtools_guise.clone()
+    if dt.is_empty() { return base }
+    let out = dt.over(base.clone())
+    if dt.features is .Some(dt_list) {
+        let merged: Vec<(str, str)> = base.features ?? []
+        for (k, val) in dt_list {
+            if merged.find_index({ x => x.0 == k }) is .Some(idx) { merged[idx] = (k.clone(), val.clone()) }
+            else { merged.push((k.clone(), val.clone())) }
+        }
+        out.features = .Some(move merged)
+    }
+    out
 }
 
 /// How the requests of a tab are.
@@ -2700,6 +2732,7 @@ fn Browser.costume(b: Browser, t: u64, i: u64) -> page.Costume {
     page.Costume {
         user_agent: g.agent ?? b.net.agent_at(origin, path, b.tabs[t].user), languages: if g.language is .Some(x) { [x.clone()] } else { b.languages.clone() }, zone_name: g.zone ?? b.zone_name,
         touches: g.touches, turn: g.turn.clone(), features: g.features ?? [], is_offline: g.offline ?? b.routes.offline, is_mute: g.mute ?? false,
+        emulate_focused: g.emulate_focused ?? false,
         grants: if b.options.window && !b.is_driven { [(x.clone(), if x == PLACE && b.place_for(i).is_some() { "granted" } else if (is_capture(x) || x == PLACE) && !b.lets_use(b.pages[i].number, x) { "denied" } else { b.grant(t, origin, x) }) for x in WISHES] } else { [(x.2.clone(), x.3.clone()) for x in b.grants if x.0 == b.tabs[t].user && x.1 == origin] },
     }
 }
@@ -2725,7 +2758,7 @@ fn Browser.dress_all(mut b: Browser, k: u64 = 0) {
             let v = b.view_of(id)
             // How dark it is there only that page knows.
             let dark = if b.pages[i].role is .Child(_) { b.pages[i].view.dark } else { v.dark }
-            let view = page.View { dark, reduced_motion: v.reduced_motion, screen_width: v.screen_width, screen_height: v.screen_height, ..b.pages[i].view }
+            let view = page.View { dark, night: v.night, reduced_motion: v.reduced_motion, contrast: v.contrast, forced: v.forced, screen_width: v.screen_width, screen_height: v.screen_height, ..b.pages[i].view }
             b.pages[i].fit(view)
             b.pages[i].send(.Place(b.place_for(i)))
         }

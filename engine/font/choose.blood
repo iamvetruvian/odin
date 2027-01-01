@@ -852,6 +852,21 @@ pub fn Fonts.family_of_face(f: Fonts, face: u32) -> str {
     ""
 }
 
+/// Returns `("local" | "network" | "built-in", url)` origin metadata for loaded font file `font_id`.
+pub fn Fonts.face_origin(f: Fonts, font_id: u32) -> (str, str) {
+    if font_id == 0 { return ("built-in", "") }
+    for s in f.sources {
+        if s.state == .Here(font_id) {
+            if s.declared && !s.urls.is_empty() {
+                if s.urls[0].starts_with(LOCAL) { return ("local", "") }
+                return ("network", s.urls[0].clone())
+            }
+            return ("local", "")
+        }
+    }
+    ("local", "")
+}
+
 /// The same face, painted at once: a canvas has nothing else later.
 pub fn Fonts.seen(mut f: Fonts, face: u32) -> u32 { if f.is_unseen(face) { f.face_number(Look { unseen: false, ..f.faces[face].look }) } else { face } }
 

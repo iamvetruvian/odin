@@ -1,0 +1,76 @@
+/// Native Blood microbenchmarks for SPEC-03 Styles Pro & Layout Overlays (`s05_microbench` hard SLAs).
+namespace page
+
+/// Refreshes `Page.styles_data` on an element matched by 500 CSS rules (`@layer`, `@media`,
+/// custom properties, shorthands, and inactive declarations).
+/// Hard SLA: `<= 4,000,000 ns` (4 ms).
+pub fn bench_devtools_styles_500_rules(mut b: std.perf.Bencher) -> u64 {
+    let sheet = "@layer base, theme;\n"
+    for i in 0..500u32 {
+        let layer = if i % 2 == 0 { "base" } else { "theme" }
+        if i % 10 == 0 {
+            sheet.push("@media (min-width: 100px) { @layer $layer { #target { --v$i: ${i % 20}px; padding-left: ${i % 16}px; flex-grow: 1; } } }\n")
+        } else {
+            sheet.push("@layer $layer { div.r#target { color: rgb(${i % 255}, ${(i * 3) % 255}, ${(i * 7) % 255}); margin: ${i % 8}px; } }\n")
+        }
+    }
+    let html = "<!doctype html><html><head><style>$sheet</style></head><body><div id=target class=r>bench</div></body></html>"
+    let p = Page.new()
+    let view = View { width: 800.0, height: 600.0, scale: 1.0, dark: false, reduced_motion: false, touch: false }
+    p.hear(.Start { view, seed: [1, 2, 3], picture: .Frames, around: .None }, 1.0e12)
+    p.hear(.Open(Opening { url: "https://a.example/", ..Opening.blank() }), 1.0e12)
+    p.hear(.Head(Head { id: 0, url: "https://a.example/", redirected: false, status: 200, status_text: "OK", headers: [("content-type", "text/html")], visibility: .Basic }), 1.0e12)
+    p.hear(.Body { id: 0, data: std.bytes.of_str(html), done: true }, 1.0e12)
+    let _ = p.work(1.0e12)
+    p.update_layout()
+    let hits = (try p.css.select(mut p.dom, dom.DOCUMENT, "#target", true)).ok() ?? []
+    let target = if !hits.is_empty() { hits[0] } else { dom.NONE }
+    let n: u64 = 0
+    while b.step() {
+        n += p.styles_data(target).len()
+    }
+    n
+}
+
+/// Paints persistent Grid + Subgrid + multi-line Flex + Anchor overlays in one frame.
+/// Hard SLA: `<= 500,000 ns` (0.5 ms).
+pub fn bench_devtools_layout_overlay_paint(mut b: std.perf.Bencher) -> u64 {
+    let html = """<!doctype html><html><head><style>
+    body{margin:0}
+    #g{display:grid;grid-template-columns:[start] repeat(6, 1fr) [end];grid-template-rows:repeat(6, 28px);gap:4px;grid-template-areas:"a a b b c c" "a a b b c c";width:480px}
+    #sub{grid-column:1 / span 3;display:grid;grid-template-columns:subgrid}
+    #f{display:flex;flex-wrap:wrap;gap:6px;width:220px}
+    #f span{width:80px;height:20px}
+    #anc{position:relative;anchor-name:--anc;width:80px;height:30px}
+    #tip{position:absolute;position-anchor:--anc;position-area:bottom;width:60px;height:24px}
+    </style></head><body>
+    <div id=g><div id=sub><div>1</div><div>2</div><div>3</div></div><div>x</div><div>y</div><div>z</div></div>
+    <div id=f><span>1</span><span>2</span><span>3</span><span>4</span></div>
+    <div id=anc>anchor</div><div id=tip>tip</div>
+    </body></html>"""
+    let p = Page.new()
+    let view = View { width: 800.0, height: 600.0, scale: 1.0, dark: false, reduced_motion: false, touch: false }
+    p.hear(.Start { view, seed: [1, 2, 3], picture: .Frames, around: .None }, 1.0e12)
+    p.hear(.Open(Opening { url: "https://a.example/", ..Opening.blank() }), 1.0e12)
+    p.hear(.Head(Head { id: 0, url: "https://a.example/", redirected: false, status: 200, status_text: "OK", headers: [("content-type", "text/html")], visibility: .Basic }), 1.0e12)
+    p.hear(.Body { id: 0, data: std.bytes.of_str(html), done: true }, 1.0e12)
+    let _ = p.work(1.0e12)
+    p.tools.record_flex = true
+    p.effect = .Layout
+    p.update_layout()
+    for (sel, kind) in [("#g", 1u8), ("#sub", 2u8), ("#f", 3u8), ("#tip", 6u8)] {
+        let hits = (try p.css.select(mut p.dom, dom.DOCUMENT, sel, true)).ok() ?? []
+        if !hits.is_empty() {
+            p.tools.overlay.pins.push(Pin { node: hits[0], turn: p.dom.nodes[hits[0].i].turn, kind, color: 0 })
+        }
+    }
+    p.tools.overlay.grid_opts = GridOverlayOpts { line_numbers: true, negative_numbers: true, line_names: true, track_sizes: true, area_names: true, extend_lines: true }
+    p.tools.overlay.recompute_active()
+    let canvas = paint.Canvas.new(800, 600)
+    let n: u64 = 0
+    while b.step() {
+        p.paint_overlay(mut canvas, 1.0)
+        n += 1
+    }
+    n
+}

@@ -1,7 +1,17 @@
-/// Native Blood paint-time overlay pass for Elements Pro (and reused by SPEC-03/08/09/10).
-/// Renders transformed 4-box quads, multi-rect inline highlights, persistent container pin
-/// outlines, Area Screenshot marquee, and the Inspect HUD card directly during live paint.
+/// Native Blood paint-time overlay pass for Elements Pro & CSS Styles Pro.
+/// Renders transformed 4-box quads (and single Box Model band highlight), multi-rect inline
+/// highlights, persistent Grid/Subgrid/Flex/`@container`/Scroll-Snap/Anchor overlays,
+/// Area Screenshot marquee, Inspect HUD card, and In-Page Eyedropper `16x16` crop + `9x9` loupe.
 namespace page
+
+/// Persistent layout overlay pin entry. `kind`: 1=grid, 2=subgrid, 3=flex, 4=container, 5=scroll-snap, 6=anchor.
+@derive(Copy, Eq)
+pub struct Pin {
+    pub node: dom.NodeId
+    pub turn: u32
+    pub kind: u8
+    pub color: u32
+}
 
 /// Persistent overlay state attached to `Tools`. When `active == false`, compositor guards
 /// take a single predicted-false branch with zero allocations or extra work.
@@ -9,30 +19,37 @@ pub struct Overlay {
     pub active: bool = false
     pub hover_node: dom.NodeId = dom.NONE
     pub hover_turn: u32 = 0
+    pub hover_band: u8 = 0
     pub show_hud: bool = false
     /// Optional HUD-only card anchored on the top page when hovering an element inside an OOPIF.
     pub foreign_hud: Option<(paint.Rect, OverlayHudData)> = .None
     /// Live Area Screenshot drag marquee in view CSS pixels.
     pub area_marquee: Option<paint.Rect> = .None
-    /// Persistent pinned container outlines: `(node, turn, kind)` (1=grid, 2=subgrid, 3=flex).
-    pub pins: Vec<(dom.NodeId, u32, u8)> = []
+    /// Persistent pinned layout overlays with optional custom RGBA tint (`0` = default for kind).
+    pub pins: Vec<Pin> = []
+    /// Display options for Grid / Subgrid overlays.
+    pub grid_opts: GridOverlayOpts = GridOverlayOpts {}
+    /// Active unclipped `9x9` Eyedropper loupe rendered on the top page.
+    pub loupe: Option<EyedropperPatch> = .None
     /// Last painted dirty bounds in page CSS coordinates so moving/clearing only repaints touched regions.
     pub last_dirty: Option<layout.Area> = .None
 }
 
 /// Recomputes the single predicted-false fast-path flag from all active overlay sources.
 pub fn Overlay.recompute_active(mut o: Overlay) {
-    o.active = o.hover_node.is_some() || o.foreign_hud.is_some() || o.area_marquee.is_some() || !o.pins.is_empty()
+    o.active = o.hover_node.is_some() || o.foreign_hud.is_some() || o.area_marquee.is_some() || !o.pins.is_empty() || o.loupe.is_some()
 }
 
-/// Clears transient hover/HUD/marquee state while preserving persistent container pins.
+/// Clears transient hover/HUD/marquee/loupe state while preserving persistent layout pins.
 pub fn Page.clear_transient_overlay(mut p: Page) {
-    let was = p.tools.overlay.hover_node.is_some() || p.tools.overlay.foreign_hud.is_some() || p.tools.overlay.area_marquee.is_some()
+    let was = p.tools.overlay.hover_node.is_some() || p.tools.overlay.foreign_hud.is_some() || p.tools.overlay.area_marquee.is_some() || p.tools.overlay.loupe.is_some()
     p.tools.overlay.hover_node = dom.NONE
     p.tools.overlay.hover_turn = 0
+    p.tools.overlay.hover_band = 0
     p.tools.overlay.show_hud = false
     p.tools.overlay.foreign_hud = .None
     p.tools.overlay.area_marquee = .None
+    p.tools.overlay.loupe = .None
     p.tools.overlay.recompute_active()
     if was {
         p.note_overlay_dirty(.None)
@@ -40,15 +57,17 @@ pub fn Page.clear_transient_overlay(mut p: Page) {
     }
 }
 
-/// Clears all overlay state including persistent container pins.
+/// Clears all overlay state including persistent layout pins.
 pub fn Page.clear_all_overlay(mut p: Page) {
     let was = p.tools.overlay.active
     p.tools.overlay.hover_node = dom.NONE
     p.tools.overlay.hover_turn = 0
+    p.tools.overlay.hover_band = 0
     p.tools.overlay.show_hud = false
     p.tools.overlay.foreign_hud = .None
     p.tools.overlay.area_marquee = .None
     p.tools.overlay.pins = []
+    p.tools.overlay.loupe = .None
     p.tools.overlay.active = false
     if was {
         p.note_overlay_dirty(.None)
@@ -165,6 +184,57 @@ priv fn dashed_stroke(width: f32, inv: f32) -> paint.Stroke {
     paint.Stroke { width, cap: .Butt, join: .Miter, miter_limit: 4.0, dashes: [4.0 * inv, 3.0 * inv], dash_offset: 0.0 }
 }
 
+/// Maps local content/padding coordinates `(lx, ly)` along the transformed quad basis.
+priv fn map_pt(o: (f32, f32), ux: (f32, f32), uy: (f32, f32), lx: f32, ly: f32) -> (f32, f32) {
+    (o.0 + ux.0 * lx + uy.0 * ly, o.1 + ux.1 * lx + uy.1 * ly)
+}
+
+priv fn quad_basis(q: [(f32, f32)], w: f32, h: f32) -> Option<((f32, f32), (f32, f32), (f32, f32))> {
+    if q.len < 4 { return .None }
+    let o = q[0]
+    let iw = if w > 0.001 { 1.0 / w } else { 0.0 }
+    let ih = if h > 0.001 { 1.0 / h } else { 0.0 }
+    let ux = if iw > 0.0 { ((q[1].0 - o.0) * iw, (q[1].1 - o.1) * iw) } else { (1.0, 0.0) }
+    let uy = if ih > 0.0 { ((q[3].0 - o.0) * ih, (q[3].1 - o.1) * ih) } else { (0.0, 1.0) }
+    .Some((o, ux, uy))
+}
+
+/// Renders a tiny `16x16` pre-overlay crop centered at glass CSS `(x, y)` (never reads `p.screen.canvas.bitmap`).
+pub fn Page.sample_eyedropper(mut p: Page, x: f32, y: f32) -> EyedropperPatch {
+    let seen = p.shows()
+    let zoomed = p.view.zoomed.max(0.01)
+    let inv = 1.0 / zoomed
+    let vx = seen.x + x * inv
+    let vy = seen.y + y * inv
+    let crop = paint.Canvas.new(16, 16)
+    p.draw(mut crop, vx - 8.0 * inv, vy - 8.0 * inv, zoomed, false, true, [], .None, false, false)
+    let grid: Vec<u8> = Vec.with_capacity(9 * 9 * 4)
+    let center: u32 = 0x0000_00FF
+    for dy in 4..13u32 {
+        for dx in 4..13u32 {
+            let idx = (dy * 16 + dx).to_u64()
+            let px = if idx < crop.bitmap.pixels.len() { crop.bitmap.pixels[idx] } else { 0xFF00_0000 }
+            let a = (px >> 24) & 0xFF
+            let r = (px >> 16) & 0xFF
+            let g = (px >> 8) & 0xFF
+            let b = px & 0xFF
+            if a > 0 && a < 255 {
+                let ha = a / 2
+                r = std.num.min(255, (r * 255 + ha) / a)
+                g = std.num.min(255, (g * 255 + ha) / a)
+                b = std.num.min(255, (b * 255 + ha) / a)
+            }
+            let rgba = (r << 24) | (g << 16) | (b << 8) | a
+            if dx == 8 && dy == 8 { center = rgba }
+            grid.push(r.to_u8())
+            grid.push(g.to_u8())
+            grid.push(b.to_u8())
+            grid.push(a.to_u8())
+        }
+    }
+    EyedropperPatch { x, y, rgba: center, grid }
+}
+
 /// Draws all active native overlays in layout-viewport CSS coordinates while `Page.draw` holds
 /// `scale * translate(-corner.0, -corner.1)`.
 fn Page.paint_overlay(mut p: Page, mut canvas: paint.Canvas, _scale: f32) {
@@ -172,15 +242,16 @@ fn Page.paint_overlay(mut p: Page, mut canvas: paint.Canvas, _scale: f32) {
     let zoomed = p.view.zoomed.max(0.01)
     let inv = 1.0 / zoomed
 
-    // 1. Persistent pinned container outlines (grid / subgrid / flex).
-    p.paint_pins(mut canvas, inv)
+    // 1. Persistent pinned layout overlays (grid / subgrid / flex / container / scroll-snap / anchor).
+    p.paint_pins(mut canvas, seen, inv)
 
-    // 2. Active hover node: 4-box .EvenOdd quads (or multi-line inline pieces), guides, and optional HUD.
+    // 2. Active hover node: 4-box .EvenOdd quads (or single Box Model band), guides, and optional HUD.
     let hovered = p.live_hover()
     if hovered.is_some() {
         let show_hud = p.tools.overlay.show_hud
+        let band = p.tools.overlay.hover_band
         if web.box_quads(mut p, hovered) is .Some(q) {
-            let box_bounds = p.paint_quads(mut canvas, q, seen, inv)
+            let box_bounds = p.paint_quads(mut canvas, q, band, seen, inv)
             if show_hud {
                 if box_bounds is .Some((x0, y0, x1, y1)) && p.hud_info(hovered) is .Some(hud) {
                     p.paint_hud(mut canvas, paint.Rect { x: x0, y: y0, w: (x1 - x0).max(0.0), h: (y1 - y0).max(0.0) }, hud, seen, inv)
@@ -205,26 +276,41 @@ fn Page.paint_overlay(mut p: Page, mut canvas: paint.Canvas, _scale: f32) {
         let rh = (m.h * inv).max(0.0)
         p.paint_marquee(mut canvas, paint.Rect { x: rx, y: ry, w: rw, h: rh }, m.w, m.h, seen, inv)
     }
+
+    // 5. Unclipped circular `9x9` Eyedropper loupe rendered on the top page.
+    if p.tools.overlay.loupe is .Some(patch) {
+        let cloned = patch.clone()
+        p.paint_eyedropper_loupe(mut canvas, cloned, seen, inv)
+    }
 }
 
-priv fn Page.paint_pins(mut p: Page, mut canvas: paint.Canvas, inv: f32) {
+priv fn default_pin_color(kind: u8) -> u32 {
+    match kind {
+        2 => 0x00A8_96CCu32 // subgrid
+        3 => 0xE040_FBCCu32 // flex
+        4 => 0x00B0_FFCCu32 // container
+        5 => 0xFF91_00CCu32 // scroll-snap
+        6 => 0x26C6_DACC    // anchor
+        _ => 0x9B51_E0CCu32 // grid
+    }
+}
+
+priv fn Page.paint_pins(mut p: Page, mut canvas: paint.Canvas, seen: paint.Rect, inv: f32) {
     let pins = p.tools.overlay.pins.clone()
-    let keep: Vec<(dom.NodeId, u32, u8)> = []
-    for (n, turn, kind) in pins {
-        if !n.is_some() || n.i >= p.dom.nodes.len() || p.dom.nodes[n.i].turn != turn || !p.dom.is_connected(n) { continue }
-        keep.push((n, turn, kind))
-        let .Some(q) = web.box_quads(mut p, n) else { continue }
-        let ring: Vec<(f32, f32)> = if q.sides.len() >= 2 { q.sides[1].clone() } else if !q.pieces.is_empty() { q.pieces[0].clone() } else { continue }
-        if ring.len() < 4 { continue }
-        let (rgba, badge) = match kind {
-            2 => (0x00A8_96CCu32, "subgrid")
-            3 => (0xE040_FBCCu32, "flex")
-            _ => (0x9B51_E0CCu32, "grid")
+    let keep: Vec<Pin> = []
+    for pin in pins {
+        let n = pin.node
+        if !n.is_some() || n.i >= p.dom.nodes.len() || p.dom.nodes[n.i].turn != pin.turn || !p.dom.is_connected(n) { continue }
+        keep.push(pin)
+        let rgba = if pin.color != 0 { pin.color } else { default_pin_color(pin.kind) }
+        match pin.kind {
+            1 | 2 => p.paint_grid_pin(mut canvas, n, pin.kind == 2, rgba, seen, inv)
+            3 => p.paint_flex_pin(mut canvas, n, rgba, inv)
+            4 => p.paint_container_pin(mut canvas, n, rgba, inv)
+            5 => p.paint_snap_pin(mut canvas, n, rgba, inv)
+            6 => p.paint_anchor_pin(mut canvas, n, rgba, inv)
+            _ => p.paint_grid_pin(mut canvas, n, false, rgba, seen, inv)
         }
-        let path = paint.Path.new()
-        quad_path(ring, mut path)
-        canvas.stroke_path(path, dashed_stroke(1.5 * inv, inv), .Color(css.Color { rgba }))
-        p.paint_pill(mut canvas, ring[0].0, ring[0].1 - 15.0 * inv, badge, rgba | 0xFF, inv)
     }
     if keep.len() != p.tools.overlay.pins.len() {
         p.tools.overlay.pins = move keep
@@ -232,14 +318,393 @@ priv fn Page.paint_pins(mut p: Page, mut canvas: paint.Canvas, inv: f32) {
     }
 }
 
-/// Draws 4-box rings (margin/border/padding/content) with `.EvenOdd` subtraction, or multi-line pieces,
-/// plus subtle dashed viewport extension guide lines.
-priv fn Page.paint_quads(p: Page, mut canvas: paint.Canvas, q: web.BoxQuads, seen: paint.Rect, inv: f32) -> Option<(f32, f32, f32, f32)> {
+priv fn Page.paint_grid_pin(mut p: Page, mut canvas: paint.Canvas, n: dom.NodeId, is_subgrid: bool, rgba: u32, seen: paint.Rect, inv: f32) {
+    let .Some(q) = web.box_quads(mut p, n) else { return }
+    let ring: Vec<(f32, f32)> = if q.sides.len() >= 4 { q.sides[3].clone() } else if q.sides.len() >= 2 { q.sides[1].clone() } else { return }
+    let b = if n.i < p.tree.of_node.len() { p.tree.of_node[n.i] } else { layout.NO_BOX }
+    if b.is_none() || b.i >= p.tree.boxes.len() { return }
+    let bx: view layout.Box = p.tree.boxes[b.i]
+    let cw = (bx.width - bx.border.left - bx.border.right - bx.padding.left - bx.padding.right).max(0.0)
+    let ch = (bx.height - bx.border.top - bx.border.bottom - bx.padding.top - bx.padding.bottom).max(0.0)
+    let border_ring: Vec<(f32, f32)> = if q.sides.len() >= 2 { q.sides[1].clone() } else { ring.clone() }
+    let outer_path = paint.Path.new()
+    quad_path(border_ring, mut outer_path)
+    let opts = p.tools.overlay.grid_opts
+    let stroke = if is_subgrid {
+        paint.Stroke { width: 1.5 * inv, cap: .Butt, join: .Miter, miter_limit: 4.0, dashes: [2.0 * inv, 2.0 * inv], dash_offset: 0.0 }
+    } else {
+        dashed_stroke(1.5 * inv, inv)
+    }
+    canvas.stroke_path(outer_path, stroke, .Color(css.Color { rgba }))
+    p.paint_pill(mut canvas, border_ring[0].0, border_ring[0].1 - 15.0 * inv, if is_subgrid { "subgrid" } else { "grid" }, rgba | 0xFF, inv)
+
+    let .Some((o, ux, uy)) = quad_basis(ring, cw, ch) else { return }
+    let .Some((cols, rows)) = p.tree.grid_tracks(n.i) else { return }
+    let col_starts = cols.starts.clone()
+    let col_sizes = cols.sizes.clone()
+    let row_starts = rows.starts.clone()
+    let row_sizes = rows.sizes.clone()
+    let col_before = cols.before
+    let row_before = rows.before
+    let s: view css.Style = p.css.style(n)
+    let col_tracks = p.css.tracks[s.grid_columns].clone()
+    let row_tracks = p.css.tracks[s.grid_rows].clone()
+    let area_grid = p.css.areas[s.grid_areas].clone()
+
+    let line_stroke = if is_subgrid {
+        paint.Stroke { width: 1.0 * inv, cap: .Butt, join: .Miter, miter_limit: 4.0, dashes: [2.0 * inv, 3.0 * inv], dash_offset: 0.0 }
+    } else {
+        paint.Stroke { width: 1.0 * inv, cap: .Butt, join: .Miter, miter_limit: 4.0, dashes: [3.0 * inv, 3.0 * inv], dash_offset: 0.0 }
+    }
+    let gap_tint = paint.Brush.Color(css.Color { rgba: (rgba & 0xFFFF_FF00) | 0x26 })
+    let track_lines = paint.Path.new()
+    let ext_lines = paint.Path.new()
+
+    // Columns
+    let col_count = std.num.min(col_starts.len(), col_sizes.len())
+    for i in 0..col_count {
+        let sx = col_starts[i]
+        let ex = sx + col_sizes[i]
+        let p0 = map_pt(o, ux, uy, sx, 0.0)
+        let p1 = map_pt(o, ux, uy, sx, ch)
+        let p2 = map_pt(o, ux, uy, ex, 0.0)
+        let p3 = map_pt(o, ux, uy, ex, ch)
+        track_lines.move_to(p0.0, p0.1); track_lines.line_to(p1.0, p1.1)
+        track_lines.move_to(p2.0, p2.1); track_lines.line_to(p3.0, p3.1)
+        if opts.extend_lines {
+            ext_lines.move_to(p0.0, seen.y); ext_lines.line_to(p0.0, seen.y + seen.h)
+            ext_lines.move_to(p2.0, seen.y); ext_lines.line_to(p2.0, seen.y + seen.h)
+        }
+        // Hatched gap between tracks.
+        if i + 1 < col_count && col_starts[i + 1] > ex + 0.5 {
+            let gp = paint.Path.new()
+            let g0 = map_pt(o, ux, uy, ex, 0.0)
+            let g1 = map_pt(o, ux, uy, col_starts[i + 1], 0.0)
+            let g2 = map_pt(o, ux, uy, col_starts[i + 1], ch)
+            let g3 = map_pt(o, ux, uy, ex, ch)
+            gp.move_to(g0.0, g0.1); gp.line_to(g1.0, g1.1); gp.line_to(g2.0, g2.1); gp.line_to(g3.0, g3.1); gp.close()
+            canvas.fill_path(gp, .NonZero, gap_tint)
+        }
+        if opts.track_sizes && col_sizes[i] >= 18.0 {
+            let mid = map_pt(o, ux, uy, (sx + ex) * 0.5 - 12.0 * inv, 2.0 * inv)
+            p.paint_pill(mut canvas, mid.0, mid.1, "${fmt_tenth(col_sizes[i])}px", (rgba & 0xFFFF_FF00) | 0xDD, inv)
+        }
+    }
+
+    // Rows
+    let row_count = std.num.min(row_starts.len(), row_sizes.len())
+    for i in 0..row_count {
+        let sy = row_starts[i]
+        let ey = sy + row_sizes[i]
+        let p0 = map_pt(o, ux, uy, 0.0, sy)
+        let p1 = map_pt(o, ux, uy, cw, sy)
+        let p2 = map_pt(o, ux, uy, 0.0, ey)
+        let p3 = map_pt(o, ux, uy, cw, ey)
+        track_lines.move_to(p0.0, p0.1); track_lines.line_to(p1.0, p1.1)
+        track_lines.move_to(p2.0, p2.1); track_lines.line_to(p3.0, p3.1)
+        if opts.extend_lines {
+            ext_lines.move_to(seen.x, p0.1); ext_lines.line_to(seen.x + seen.w, p0.1)
+            ext_lines.move_to(seen.x, p2.1); ext_lines.line_to(seen.x + seen.w, p2.1)
+        }
+        if i + 1 < row_count && row_starts[i + 1] > ey + 0.5 {
+            let gp = paint.Path.new()
+            let g0 = map_pt(o, ux, uy, 0.0, ey)
+            let g1 = map_pt(o, ux, uy, cw, ey)
+            let g2 = map_pt(o, ux, uy, cw, row_starts[i + 1])
+            let g3 = map_pt(o, ux, uy, 0.0, row_starts[i + 1])
+            gp.move_to(g0.0, g0.1); gp.line_to(g1.0, g1.1); gp.line_to(g2.0, g2.1); gp.line_to(g3.0, g3.1); gp.close()
+            canvas.fill_path(gp, .NonZero, gap_tint)
+        }
+        if opts.track_sizes && row_sizes[i] >= 16.0 {
+            let mid = map_pt(o, ux, uy, 2.0 * inv, (sy + ey) * 0.5 - 7.0 * inv)
+            p.paint_pill(mut canvas, mid.0, mid.1, "${fmt_tenth(row_sizes[i])}px", (rgba & 0xFFFF_FF00) | 0xDD, inv)
+        }
+    }
+
+    canvas.stroke_path(track_lines, line_stroke, .Color(css.Color { rgba }))
+    if opts.extend_lines {
+        canvas.stroke_path(ext_lines, paint.Stroke { width: 0.75 * inv, cap: .Butt, join: .Miter, miter_limit: 4.0, dashes: [2.0 * inv, 4.0 * inv], dash_offset: 0.0 }, .Color(css.Color { rgba: (rgba & 0xFFFF_FF00) | 0x55 }))
+    }
+
+    // Positive & negative line numbers + optional line names
+    let badge_bg = (rgba & 0xFFFF_FF00) | 0xF0
+    if opts.line_numbers || opts.negative_numbers || opts.line_names {
+        let total_cols = col_count
+        for i in 0..=total_cols {
+            if i >= col_count && total_cols == 0 { break }
+            let lx = if i < col_count { col_starts[i] } else { col_starts[total_cols - 1] + col_sizes[total_cols - 1] }
+            let label = ""
+            let pos_n = i.to_i64() - col_before.to_i64() + 1
+            if opts.line_numbers { label = "$pos_n" }
+            if opts.line_names && i >= col_before.to_u64() {
+                let li = i - col_before.to_u64()
+                if li < col_tracks.names.len() && !col_tracks.names[li].is_empty() {
+                    let nw = p.css.words.text(dom.Word { id: col_tracks.names[li][0] }).to_owned()
+                    label = if label == "" { nw } else { "$label $nw" }
+                }
+            }
+            if label != "" {
+                let pt = map_pt(o, ux, uy, lx - 6.0 * inv, -14.0 * inv)
+                p.paint_pill(mut canvas, pt.0, pt.1, label, badge_bg, inv)
+            }
+            if opts.negative_numbers && total_cols > 0 {
+                let neg_n = i.to_i64() - total_cols.to_i64() - 1
+                let pt = map_pt(o, ux, uy, lx - 6.0 * inv, ch + 2.0 * inv)
+                p.paint_pill(mut canvas, pt.0, pt.1, "$neg_n", badge_bg, inv)
+            }
+        }
+        let total_rows = row_count
+        for i in 0..=total_rows {
+            if i >= row_count && total_rows == 0 { break }
+            let ly = if i < row_count { row_starts[i] } else { row_starts[total_rows - 1] + row_sizes[total_rows - 1] }
+            let label = ""
+            let pos_n = i.to_i64() - row_before.to_i64() + 1
+            if opts.line_numbers { label = "$pos_n" }
+            if opts.line_names && i >= row_before.to_u64() {
+                let li = i - row_before.to_u64()
+                if li < row_tracks.names.len() && !row_tracks.names[li].is_empty() {
+                    let nw = p.css.words.text(dom.Word { id: row_tracks.names[li][0] }).to_owned()
+                    label = if label == "" { nw } else { "$label $nw" }
+                }
+            }
+            if label != "" {
+                let pt = map_pt(o, ux, uy, -18.0 * inv, ly - 7.0 * inv)
+                p.paint_pill(mut canvas, pt.0, pt.1, label, badge_bg, inv)
+            }
+            if opts.negative_numbers && total_rows > 0 {
+                let neg_n = i.to_i64() - total_rows.to_i64() - 1
+                let pt = map_pt(o, ux, uy, cw + 2.0 * inv, ly - 7.0 * inv)
+                p.paint_pill(mut canvas, pt.0, pt.1, "$neg_n", badge_bg, inv)
+            }
+        }
+    }
+
+    // Named areas
+    if opts.area_names && area_grid.columns > 0 && !area_grid.cells.is_empty() {
+        let a_cols = area_grid.columns.to_u64()
+        let a_rows = area_grid.cells.len() / a_cols
+        let drawn_names: Set<u32> = Set.new()
+        for r in 0..a_rows {
+            for col in 0..a_cols {
+                let cell = area_grid.cells[r * a_cols + col]
+                if cell == 0 || !drawn_names.insert(cell) { continue }
+                let (c0, c1, r0, r1) = (col, col, r, r)
+                for rr in r..a_rows {
+                    for cc in col..a_cols {
+                        if area_grid.cells[rr * a_cols + cc] == cell {
+                            c1 = std.num.max(c1, cc)
+                            r1 = std.num.max(r1, rr)
+                        }
+                    }
+                }
+                let ci0 = col_before.to_u64() + c0
+                let ci1 = col_before.to_u64() + c1
+                let ri0 = row_before.to_u64() + r0
+                let ri1 = row_before.to_u64() + r1
+                if ci0 < col_count && ci1 < col_count && ri0 < row_count && ri1 < row_count {
+                    let ax0 = col_starts[ci0]
+                    let ax1 = col_starts[ci1] + col_sizes[ci1]
+                    let ay0 = row_starts[ri0]
+                    let ay1 = row_starts[ri1] + row_sizes[ri1]
+                    let ap = paint.Path.new()
+                    let q0 = map_pt(o, ux, uy, ax0, ay0)
+                    let q1 = map_pt(o, ux, uy, ax1, ay0)
+                    let q2 = map_pt(o, ux, uy, ax1, ay1)
+                    let q3 = map_pt(o, ux, uy, ax0, ay1)
+                    ap.move_to(q0.0, q0.1); ap.line_to(q1.0, q1.1); ap.line_to(q2.0, q2.1); ap.line_to(q3.0, q3.1); ap.close()
+                    canvas.stroke_path(ap, solid_stroke(1.5 * inv), .Color(css.Color { rgba: (rgba & 0xFFFF_FF00) | 0xDD }))
+                    let nm = p.css.words.text(dom.Word { id: cell }).to_owned()
+                    if nm != "" { p.paint_pill(mut canvas, q0.0 + 3.0 * inv, q0.1 + 3.0 * inv, nm, badge_bg, inv) }
+                }
+            }
+        }
+    }
+}
+
+priv fn Page.paint_flex_pin(mut p: Page, mut canvas: paint.Canvas, n: dom.NodeId, rgba: u32, inv: f32) {
+    let .Some(q) = web.box_quads(mut p, n) else { return }
+    let ring: Vec<(f32, f32)> = if q.sides.len() >= 4 { q.sides[3].clone() } else if q.sides.len() >= 2 { q.sides[1].clone() } else { return }
+    let border_ring: Vec<(f32, f32)> = if q.sides.len() >= 2 { q.sides[1].clone() } else { ring.clone() }
+    let path = paint.Path.new()
+    quad_path(border_ring, mut path)
+    canvas.stroke_path(path, dashed_stroke(1.5 * inv, inv), .Color(css.Color { rgba }))
+    p.paint_pill(mut canvas, border_ring[0].0, border_ring[0].1 - 15.0 * inv, "flex", rgba | 0xFF, inv)
+
+    let .Some(fi_view) = p.tree.flexes.get_view(n.i) else { return }
+    let fi_row = fi_view.row
+    let fi_main_back = fi_view.main_back
+    let fi_cross_back = fi_view.cross_back
+    let fi_main = fi_view.main_size
+    let fi_cross = fi_view.cross_size
+    let fi_lines = fi_view.lines.clone()
+    let cw = if fi_row { fi_main } else { fi_cross }
+    let ch = if fi_row { fi_cross } else { fi_main }
+    let .Some((o, ux, uy)) = quad_basis(ring, cw, ch) else { return }
+    let item_stroke = solid_stroke(1.0 * inv)
+    let free_brush = paint.Brush.Color(css.Color { rgba: (rgba & 0xFFFF_FF00) | 0x24 })
+    let line_stroke = dashed_stroke(1.0 * inv, inv)
+
+    for line in fi_lines {
+        let (cs, ce) = (line.cross_start, line.cross_end)
+        let (cy0, cy1) = if fi_cross_back { (fi_cross - ce, fi_cross - cs) } else { (cs, ce) }
+        // Line separator
+        let lp = paint.Path.new()
+        let l0 = if fi_row { map_pt(o, ux, uy, 0.0, cy0) } else { map_pt(o, ux, uy, cy0, 0.0) }
+        let l1 = if fi_row { map_pt(o, ux, uy, cw, cy0) } else { map_pt(o, ux, uy, cy0, ch) }
+        let l2 = if fi_row { map_pt(o, ux, uy, 0.0, cy1) } else { map_pt(o, ux, uy, cy1, 0.0) }
+        let l3 = if fi_row { map_pt(o, ux, uy, cw, cy1) } else { map_pt(o, ux, uy, cy1, ch) }
+        lp.move_to(l0.0, l0.1); lp.line_to(l1.0, l1.1)
+        lp.move_to(l2.0, l2.1); lp.line_to(l3.0, l3.1)
+        canvas.stroke_path(lp, line_stroke, .Color(css.Color { rgba: (rgba & 0xFFFF_FF00) | 0x88 }))
+
+        // Free space shading
+        for (fg0, fg1) in line.free_gaps {
+            let (m0, m1) = if fi_main_back { (fi_main - fg1, fi_main - fg0) } else { (fg0, fg1) }
+            let fp = paint.Path.new()
+            let (a0, a1, a2, a3) = if fi_row {
+                (map_pt(o, ux, uy, m0, cy0), map_pt(o, ux, uy, m1, cy0), map_pt(o, ux, uy, m1, cy1), map_pt(o, ux, uy, m0, cy1))
+            } else {
+                (map_pt(o, ux, uy, cy0, m0), map_pt(o, ux, uy, cy1, m0), map_pt(o, ux, uy, cy1, m1), map_pt(o, ux, uy, cy0, m1))
+            }
+            fp.move_to(a0.0, a0.1); fp.line_to(a1.0, a1.1); fp.line_to(a2.0, a2.1); fp.line_to(a3.0, a3.1); fp.close()
+            canvas.fill_path(fp, .NonZero, free_brush)
+        }
+        // Item boxes
+        for (is0, ie0) in line.items {
+            let (m0, m1) = if fi_main_back { (fi_main - ie0, fi_main - is0) } else { (is0, ie0) }
+            let ip = paint.Path.new()
+            let (a0, a1, a2, a3) = if fi_row {
+                (map_pt(o, ux, uy, m0, cy0), map_pt(o, ux, uy, m1, cy0), map_pt(o, ux, uy, m1, cy1), map_pt(o, ux, uy, m0, cy1))
+            } else {
+                (map_pt(o, ux, uy, cy0, m0), map_pt(o, ux, uy, cy1, m0), map_pt(o, ux, uy, cy1, m1), map_pt(o, ux, uy, cy0, m1))
+            }
+            ip.move_to(a0.0, a0.1); ip.line_to(a1.0, a1.1); ip.line_to(a2.0, a2.1); ip.line_to(a3.0, a3.1); ip.close()
+            canvas.stroke_path(ip, item_stroke, .Color(css.Color { rgba }))
+        }
+    }
+
+    // Main-axis direction arrow along center.
+    let (ms, me) = if fi_main_back { (fi_main - 8.0 * inv, 8.0 * inv) } else { (8.0 * inv, fi_main - 8.0 * inv) }
+    let ap = paint.Path.new()
+    let (st, en) = if fi_row {
+        (map_pt(o, ux, uy, ms, ch * 0.5), map_pt(o, ux, uy, me, ch * 0.5))
+    } else {
+        (map_pt(o, ux, uy, cw * 0.5, ms), map_pt(o, ux, uy, cw * 0.5, me))
+    }
+    ap.move_to(st.0, st.1); ap.line_to(en.0, en.1)
+    canvas.stroke_path(ap, solid_stroke(1.5 * inv), .Color(css.Color { rgba: rgba | 0xFF }))
+}
+
+priv fn Page.paint_container_pin(mut p: Page, mut canvas: paint.Canvas, n: dom.NodeId, rgba: u32, inv: f32) {
+    let .Some(q) = web.box_quads(mut p, n) else { return }
+    let ring: Vec<(f32, f32)> = if q.sides.len() >= 2 { q.sides[1].clone() } else { return }
+    let path = paint.Path.new()
+    quad_path(ring, mut path)
+    canvas.stroke_path(path, dashed_stroke(1.5 * inv, inv), .Color(css.Color { rgba }))
+    let s: view css.Style = p.css.style(n)
+    let cname = if s.container_name != 0 && s.container_name < p.css.names.len() {
+        std.text.join([p.css.words.text(w).to_owned() for w in p.css.names[s.container_name]], " ")
+    } else { "container" }
+    let ctype = css.keyword_text(s.container)
+    let label = "$cname ($ctype) · ${fmt_tenth(q.width)} × ${fmt_tenth(q.height)}"
+    p.paint_pill(mut canvas, ring[0].0, ring[0].1 - 15.0 * inv, label, rgba | 0xFF, inv)
+}
+
+priv fn Page.paint_snap_pin(mut p: Page, mut canvas: paint.Canvas, n: dom.NodeId, rgba: u32, inv: f32) {
+    let .Some(q) = web.box_quads(mut p, n) else { return }
+    let ring: Vec<(f32, f32)> = if q.sides.len() >= 3 { q.sides[2].clone() } else if q.sides.len() >= 2 { q.sides[1].clone() } else { return }
+    let path = paint.Path.new()
+    quad_path(ring, mut path)
+    canvas.stroke_path(path, dashed_stroke(1.5 * inv, inv), .Color(css.Color { rgba }))
+    p.paint_pill(mut canvas, ring[0].0, ring[0].1 - 15.0 * inv, "scroll-snap", rgba | 0xFF, inv)
+    let b = if n.i < p.tree.of_node.len() { p.tree.of_node[n.i] } else { layout.NO_BOX }
+    if b.is_none() || b.i >= p.tree.boxes.len() { return }
+    let bx: view layout.Box = p.tree.boxes[b.i]
+    let pw = (bx.width - bx.border.left - bx.border.right).max(0.0)
+    let ph = (bx.height - bx.border.top - bx.border.bottom).max(0.0)
+    let .Some((o, ux, uy)) = quad_basis(ring, pw, ph) else { return }
+    let sc: view css.Scrolling = p.css.scrollings[p.css.style(n).scrolling]
+    let pt = if sc.padding.top is .Length(l) { l.px.max(0.0) } else { 0.0 }
+    let pr = if sc.padding.right is .Length(l) { l.px.max(0.0) } else { 0.0 }
+    let pb = if sc.padding.bottom is .Length(l) { l.px.max(0.0) } else { 0.0 }
+    let pl = if sc.padding.left is .Length(l) { l.px.max(0.0) } else { 0.0 }
+    let inset = paint.Path.new()
+    let i0 = map_pt(o, ux, uy, pl, pt)
+    let i1 = map_pt(o, ux, uy, (pw - pr).max(pl), pt)
+    let i2 = map_pt(o, ux, uy, (pw - pr).max(pl), (ph - pb).max(pt))
+    let i3 = map_pt(o, ux, uy, pl, (ph - pb).max(pt))
+    inset.move_to(i0.0, i0.1); inset.line_to(i1.0, i1.1); inset.line_to(i2.0, i2.1); inset.line_to(i3.0, i3.1); inset.close()
+    canvas.stroke_path(inset, solid_stroke(1.25 * inv), .Color(css.Color { rgba: rgba | 0xFF }))
+    // Snap alignment edge ticks
+    let ticks = paint.Path.new()
+    let mx = (pl + (pw - pr).max(pl)) * 0.5
+    let my = (pt + (ph - pb).max(pt)) * 0.5
+    let t0 = map_pt(o, ux, uy, mx, pt - 4.0 * inv)
+    let t1 = map_pt(o, ux, uy, mx, pt + 4.0 * inv)
+    let t2 = map_pt(o, ux, uy, pl - 4.0 * inv, my)
+    let t3 = map_pt(o, ux, uy, pl + 4.0 * inv, my)
+    ticks.move_to(t0.0, t0.1); ticks.line_to(t1.0, t1.1)
+    ticks.move_to(t2.0, t2.1); ticks.line_to(t3.0, t3.1)
+    canvas.stroke_path(ticks, solid_stroke(1.5 * inv), .Color(css.Color { rgba: rgba | 0xFF }))
+}
+
+priv fn Page.paint_anchor_pin(mut p: Page, mut canvas: paint.Canvas, n: dom.NodeId, rgba: u32, inv: f32) {
+    let .Some(q) = web.box_quads(mut p, n) else { return }
+    let ring: Vec<(f32, f32)> = if q.sides.len() >= 2 { q.sides[1].clone() } else { return }
+    let path = paint.Path.new()
+    quad_path(ring, mut path)
+    canvas.stroke_path(path, dashed_stroke(1.5 * inv, inv), .Color(css.Color { rgba }))
+
+    let b = if n.i < p.tree.of_node.len() { p.tree.of_node[n.i] } else { layout.NO_BOX }
+    let label = "anchor"
+    let anc_info: Option<(u32, bool, layout.BoxId)> = if b.is_some() && p.tree.anchored.get_view(b.i) is .Some(anc) {
+        .Some((anc.fallback_index(), anc.is_gone(), anc.anchor_box()))
+    } else { .None }
+    if anc_info is .Some((fb, gone, ab)) {
+        label = if gone { "anchor · hidden" } else if fb == 0 { "anchor · base" } else { "anchor · try #$fb" }
+        if ab.is_some() && ab.i < p.tree.boxes.len() {
+            let anode = p.tree.element_of(ab)
+            if anode.is_some() && p.dom.is_connected(anode) {
+                if web.box_quads(mut p, anode) is .Some(aq) && aq.sides.len() >= 2 {
+                    let aring = aq.sides[1].clone()
+                    let ap = paint.Path.new()
+                    quad_path(aring, mut ap)
+                    canvas.stroke_path(ap, solid_stroke(1.5 * inv), .Color(css.Color { rgba: rgba | 0xFF }))
+                    // Dashed tether line between anchor center and anchored element center.
+                    let ax = (aring[0].0 + aring[2].0) * 0.5
+                    let ay = (aring[0].1 + aring[2].1) * 0.5
+                    let bx = (ring[0].0 + ring[2].0) * 0.5
+                    let by = (ring[0].1 + ring[2].1) * 0.5
+                    let tether = paint.Path.new()
+                    tether.move_to(ax, ay); tether.line_to(bx, by)
+                    canvas.stroke_path(tether, dashed_stroke(1.5 * inv, inv), .Color(css.Color { rgba: rgba | 0xFF }))
+                    // 3x3 `position-area` grid preview around anchor.
+                    let aw = (aring[1].0 - aring[0].0).abs().max(12.0 * inv)
+                    let ah = (aring[3].1 - aring[0].1).abs().max(12.0 * inv)
+                    let grid3 = paint.Path.new()
+                    for k in 0..4u32 {
+                        let gx = aring[0].0 + (k.to_f32() - 1.0) * aw
+                        let gy = aring[0].1 + (k.to_f32() - 1.0) * ah
+                        grid3.move_to(gx, aring[0].1 - ah); grid3.line_to(gx, aring[0].1 + 2.0 * ah)
+                        grid3.move_to(aring[0].0 - aw, gy); grid3.line_to(aring[0].0 + 2.0 * aw, gy)
+                    }
+                    canvas.stroke_path(grid3, paint.Stroke { width: 0.75 * inv, cap: .Butt, join: .Miter, miter_limit: 4.0, dashes: [2.0 * inv, 2.0 * inv], dash_offset: 0.0 }, .Color(css.Color { rgba: (rgba & 0xFFFF_FF00) | 0x66 }))
+                }
+            }
+        }
+    }
+    p.paint_pill(mut canvas, ring[0].0, ring[0].1 - 15.0 * inv, label, rgba | 0xFF, inv)
+}
+
+/// Draws 4-box rings (or single hovered Box Model band `1..4`) with `.EvenOdd` subtraction,
+/// or multi-line pieces, plus subtle dashed viewport extension guide lines.
+priv fn Page.paint_quads(p: Page, mut canvas: paint.Canvas, q: web.BoxQuads, band: u8, seen: paint.Rect, inv: f32) -> Option<(f32, f32, f32, f32)> {
     let _ = p
     let bounds: Option<(f32, f32, f32, f32)> = .None
     if q.sides.len() == 4 {
         let colors: [u32; 4] = [0xF6B2_6B80, 0xFFE5_998C, 0x93C4_7D80, 0x6FA8_DC8C]
         for i in 0..4u64 {
+            if band != 0 && band.to_u64() != i + 1 { continue }
             let path = paint.Path.new()
             quad_path(q.sides[i], mut path)
             if i < 3 { quad_path(q.sides[i + 1], mut path) }
@@ -269,6 +734,50 @@ priv fn Page.paint_quads(p: Page, mut canvas: paint.Canvas, q: web.BoxQuads, see
         canvas.stroke_path(g, dashed_stroke(1.0 * inv, inv), .Color(css.Color { rgba: 0x6FA8_DC99 }))
     }
     bounds
+}
+
+/// Paints the circular magnified `9x9` pixel loupe unclipped on the top page.
+priv fn Page.paint_eyedropper_loupe(mut p: Page, mut canvas: paint.Canvas, patch: EyedropperPatch, seen: paint.Rect, inv: f32) {
+    let cell = 9.0 * inv
+    let side = cell * 9.0
+    let radius = side * 0.5
+    let vx = seen.x + patch.x * inv
+    let vy = seen.y + patch.y * inv
+    let cx = vx.max(seen.x + radius + 4.0 * inv).min((seen.x + seen.w - radius - 4.0 * inv).max(seen.x + radius + 4.0 * inv))
+    let cy = vy.max(seen.y + radius + 4.0 * inv).min((seen.y + seen.h - radius - 22.0 * inv).max(seen.y + radius + 4.0 * inv))
+    let ox = cx - radius
+    let oy = cy - radius
+    canvas.save()
+    let clip = paint.Path.new()
+    clip.add_rounded(paint.Rect { x: ox, y: oy, w: side, h: side }, paint.Radii { x: [radius; 4], y: [radius; 4] })
+    canvas.clip_path(clip, .NonZero)
+    let grid = patch.grid
+    for ry in 0..9u64 {
+        for rx in 0..9u64 {
+            let at = (ry * 9 + rx) * 4
+            let rgba = if at + 3 < grid.len() {
+                (grid[at].to_u32() << 24) | (grid[at + 1].to_u32() << 16) | (grid[at + 2].to_u32() << 8) | grid[at + 3].to_u32()
+            } else { 0x0000_00FF }
+            canvas.fill_rect(paint.Rect { x: ox + rx.to_f32() * cell, y: oy + ry.to_f32() * cell, w: cell, h: cell }, .Color(css.Color { rgba }))
+        }
+    }
+    let gl = paint.Path.new()
+    for k in 1..9u64 {
+        let off = k.to_f32() * cell
+        gl.move_to(ox + off, oy); gl.line_to(ox + off, oy + side)
+        gl.move_to(ox, oy + off); gl.line_to(ox + side, oy + off)
+    }
+    canvas.stroke_path(gl, solid_stroke(0.5 * inv), .Color(css.Color { rgba: 0x0000_0040 }))
+    // Center reticle box
+    let ret = paint.Path.new()
+    ret.add_rect(paint.Rect { x: ox + 4.0 * cell, y: oy + 4.0 * cell, w: cell, h: cell })
+    canvas.stroke_path(ret, solid_stroke(1.5 * inv), .Color(css.Color { rgba: 0xFFFF_FFFF }))
+    canvas.restore()
+    let ring = paint.Path.new()
+    ring.add_rounded(paint.Rect { x: ox, y: oy, w: side, h: side }, paint.Radii { x: [radius; 4], y: [radius; 4] })
+    canvas.stroke_path(ring, solid_stroke(2.0 * inv), .Color(css.Color { rgba: 0x1A17_16FF }))
+    let hex = "#${std.text.fmt_hex_u64((patch.rgba >> 8).to_u64(), 6)}"
+    p.paint_pill(mut canvas, cx - 26.0 * inv, oy + side + 4.0 * inv, hex, 0x1A17_16EC, inv)
 }
 
 priv fn Page.paint_marquee(mut p: Page, mut canvas: paint.Canvas, r: paint.Rect, css_w: f32, css_h: f32, seen: paint.Rect, inv: f32) {

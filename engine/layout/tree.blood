@@ -64,6 +64,11 @@ pub struct Tree {
     priv sized_up: Map<u32, (f32, f32)> = Map.new()
     /// The boxes that say something about an anchor, by number.
     pub anchored: Map<u32, Anchored> = Map.new()
+    /// Populated only while DevTools Flex/Layout inspection is active (`0 B` when closed).
+    pub record_flex: bool = false
+    pub flexes: Map<u32, FlexInfo> = Map.new()
+    /// DevTools forced `@position-try` fallback index per node (`0` = base, `1..N` = fallback).
+    pub forced_try: Map<u32, u32> = Map.new()
     /// `Images.shots`
     priv shots: Map<u32, Shot> = Map.new()
     /// What painting and hit tests have found out about all of it, until something changes.
@@ -395,6 +400,32 @@ pub struct Hit {
     /// The column whose marker for scrolling it is, or `NONE`: `Dom.columns`. Then `node` is the box that has the columns.
     pub column: dom.NodeId = dom.NONE
 }
+
+/// Snapshot of a single flex line collected only when `Tree.record_flex == true`.
+pub struct FlexLineInfo {
+    pub cross_start: f32
+    pub cross_end: f32
+    pub items: Vec<(f32, f32)>
+    pub free_gaps: Vec<(f32, f32)>
+}
+
+/// Snapshot of a flex container's resolved axes, gaps, lines, and free space (`0 B` when closed).
+pub struct FlexInfo {
+    pub row: bool
+    pub reverse: bool
+    pub main_back: bool
+    pub cross_back: bool
+    pub content_x: f32
+    pub content_y: f32
+    pub main_size: f32
+    pub cross_size: f32
+    pub gap: f32
+    pub line_gap: f32
+    pub lines: Vec<FlexLineInfo>
+}
+
+/// Returns used column and row tracks for grid node `node_i`.
+pub fn Tree.grid_tracks(t: Tree, node_i: u32) -> Option<view (UsedTracks, UsedTracks)> from { t } { t.grids.get_view(node_i) }
 
 pub fn Tree.new() -> Tree {
     Tree { boxes: [], lines: [], runs: [], glyphs: [], of_node: [], width: 0.0, height: 0.0, own: (0.0, 0.0) }

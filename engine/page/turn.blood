@@ -254,6 +254,12 @@ priv fn Page.dress(mut p: Page, move c: Costume) {
     p.set_languages(c.languages)
     p.vm.zone_name = c.zone_name.clone()
     let was = std.mem.replace(mut p.opening.costume, move c)
+    p.emulate_focused = p.opening.costume.emulate_focused
+    let want_focused = p.real_focused || p.emulate_focused
+    if p.focused != want_focused {
+        p.focused = want_focused
+        p.screen.changed = true
+    }
     p.css.told = p.opening.costume.features.clone()
     p.css.cascade.changed = true
     p.screen.resized = true

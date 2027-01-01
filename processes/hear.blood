@@ -738,6 +738,7 @@ priv fn Browser.move_within(mut b: Browser, id: u32, number: u32, address: str, 
     if cuts { b.tell_entries(id, number) }
     b.tell_opener(id)
     if b.tabs[t].is_own() { b.profile.visited(address, b.tabs[t].title) }
+    if b.tabs[t].has_tools { b.stir_bits(t, page.DIRTY_TREE | page.DIRTY_WORKERS) }
     b.news.push(.Tabs)
 }
 

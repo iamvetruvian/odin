@@ -243,6 +243,21 @@ pub fn registered_domains() -> Vec<DomainSpec> {
             needs_caps: CapMask.empty().with(.Console), lazy_module: "console",
             order: 10, default_visible: true, shortcut: "Escape",
         },
+        DomainSpec {
+            id: "styles", title: "Styles", slot: .ElementsSidebar,
+            needs_caps: CapMask.empty().with(.Css), lazy_module: "styles",
+            order: 10, default_visible: true, shortcut: "",
+        },
+        DomainSpec {
+            id: "computed", title: "Computed", slot: .ElementsSidebar,
+            needs_caps: CapMask.empty().with(.Css), lazy_module: "styles",
+            order: 20, default_visible: true, shortcut: "",
+        },
+        DomainSpec {
+            id: "layout", title: "Layout", slot: .ElementsSidebar,
+            needs_caps: CapMask.empty().with(.LayoutOverlay), lazy_module: "layout",
+            order: 30, default_visible: true, shortcut: "",
+        },
     ]
 }
 
@@ -250,10 +265,10 @@ pub fn registered_domains() -> Vec<DomainSpec> {
 pub fn Browser.devtools_capabilities(b: Browser) -> Capabilities {
     let caps = Capabilities {
         proto_ver: page.TOOLS_PROTO_VER,
-        domains: [("core", 1), ("dom", 1), ("styles", 1), ("console", 1), ("network", 1)],
+        domains: [("core", 1), ("dom", 1), ("styles", 1), ("layout", 1), ("fonts", 1), ("console", 1), ("network", 1)],
         is_private: b.is_private(),
     }
-    for c in [Cap.Core, Cap.Dom, Cap.Css, Cap.Console, Cap.Network] { caps.set(c) }
+    for c in [Cap.Core, Cap.Dom, Cap.Css, Cap.LayoutOverlay, Cap.Fonts, Cap.Console, Cap.Network] { caps.set(c) }
     caps
 }
 

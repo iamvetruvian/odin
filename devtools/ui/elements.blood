@@ -4,7 +4,7 @@
 namespace odin.devtools
 
 const PART_ELEMENTS: str = r##"
-const {make,rpc,overlay,session,registerCancelEdit,announce}=ctx,ROW=22,AHEAD=100,VOID=new Set('area base br col embed hr img input link meta source track wbr'.split(' '))
+const {make,rpc,overlay,session,registerCancelEdit:rc,announce,onLoaded}=ctx,ROW=22,AHEAD=100,VOID=new Set('area base br col embed hr img input link meta source track wbr'.split(' '))
 const css=document.createElement('style')
 css.textContent=`.el-tree>.long>*{right:auto;min-width:100%;padding-right:12px;font-family:var(--code);white-space:pre}.el-tree .on{background:var(--pick)}.el-tree .hides{opacity:.55}.el-tree .drop-before{box-shadow:inset 0 2px 0 var(--number)}.el-tree .drop-after{box-shadow:inset 0 -2px 0 var(--number)}.el-tree .drop-in{outline:1px dashed var(--number);outline-offset:-1px}.el-tree .tag{color:var(--tag)}.el-tree .key{color:var(--key)}.el-tree .value{color:var(--text)}.el-tree .sign,.el-tree .soft{color:var(--soft)}.el-tree .fold{position:relative;display:inline-block;width:12px;height:22px;margin-left:-12px;vertical-align:top}.el-tree .fold::before{content:'';position:absolute;left:1px;top:7px;border:4px solid transparent;border-left:5px solid var(--soft);border-right:0}.el-tree .open>.fold::before{transform:rotate(90deg)}.el-chip{display:inline-block;margin-left:5px;padding:0 5px;border:1px solid var(--line);border-radius:3px;font:600 10px/15px var(--face);color:var(--soft);background:var(--field);vertical-align:1px}.el-chip.act{color:var(--ink);border-color:var(--number)}.el-chip.on{background:var(--pick);color:var(--number);border-color:var(--number)}.el-chip.ad{color:var(--red);border-color:var(--red)}.el-more{margin-left:2px;padding:0 3px;border-radius:3px;background:var(--field);color:var(--soft);font-size:10px}.el-crumbs{flex:none;display:flex;align-items:center;gap:2px;height:24px;padding:0 6px;overflow-x:auto;white-space:nowrap;border-top:1px solid var(--line);background:var(--bar);font:11px/18px var(--code)}.el-crumbs button{padding:1px 5px;border-radius:3px;color:var(--soft)}.el-crumbs button:hover,.el-crumbs button[aria-current="true"]{background:var(--pick);color:var(--ink)}.el-writes{height:17px;min-width:40px;padding:0 3px;border:1px solid var(--ink);border-radius:3px;background:var(--raised);font:12px/15px var(--code)}.el-html{display:block;width:96%;min-height:84px;padding:4px 6px;border:1px solid var(--number);border-radius:3px;background:var(--raised);font:12px/16px var(--code);user-select:text}.el-ad-tip{position:fixed;z-index:45;max-width:340px;padding:6px 8px;border:1px solid var(--line);border-radius:5px;background:var(--raised);box-shadow:0 4px 12px var(--shade);font:11px/15px var(--code)}`
 document.head.append(css)
@@ -12,7 +12,7 @@ const pj=t=>{try{return typeof t==='string'?JSON.parse(t):t}catch{return {}}}
 const ask=(m,f,p={},t=ctx.activeTab)=>rpc(`tools.dom.${m}`,{tab:t,frame:f,...p}).then(pj)
 const ov=(m,p={})=>overlay(m,p).then(pj,()=>({}))
 const io=(f,c)=>f?`${f}.${c}`:`${c}`
-const stOf=id=>{const s=session(id);return s.data.elements||(s.data.elements={docs:new Map(),picked:null,crumbs:[],pins:new Set(),matches:[],matchAt:-1,lastQuery:'',reads:false,readsAgain:false,wants:0,clipHtml:''})}
+const stOf=id=>{const d=session(id).data;return d.elements||(d.elements={docs:new Map(),picked:null,crumbs:[],pins:new Set(),matches:[],matchAt:-1,lastQuery:'',reads:false,readsAgain:false,wants:0,clipHtml:'',gen:0,timer:0})}
 let hostEl=null,treeEl=null,treeInner=null,stylesHost=null,stylesMod=null,seekEl=null,soughtEl=null,crumbsEl=null
 let spans=[],writes=null,drag=null,adTip=null
 const spanAt=i=>spans.find(x=>i>=x.at&&i<x.at+x.count)
@@ -36,50 +36,62 @@ const pickedAt=st=>st.picked?placeOf(st.picked.frame,st.docs.get(st.picked.frame
 const clearTip=()=>{adTip?.remove();adTip=null}
 const hasCap=n=>(ctx.manifest.domains||[]).some(d=>d[0]===n)
 const isStruct=k=>/end|frame|part|top-layer|adopted/.test(k)
-const msgAnn=m=>announce(m)
+const flipPin=(st,p,on)=>on?st.pins.add(p):st.pins.delete(p)
 function takeRows(st,frame,r){
   if(!Array.isArray(r?.rows)){st.docs.set(frame,{count:0,frames:[],rows:new Map(),version:'',picked:-1});return}
   const old=st.docs.get(frame),rows=old?.version===r.version&&old.rows.size<5000?old.rows:new Map()
   r.rows.forEach((x,i)=>rows.set(r.from+i,x))
-  st.docs.set(frame,{count:r.count,frames:r.frames||[],rows,version:r.version,picked:r.picked,url:r.url})
+  st.docs.set(frame,{count:r.count,frames:r.frames||[],rows,version:r.version,picked:r.picked,pickedGone:!!r.pickedGone,url:r.url})
 }
 async function readTree(tabId=ctx.activeTab){
   if(!treeEl||tabId!==ctx.activeTab||ctx.isWorker)return
   const st=stOf(tabId)
   if(st.reads){st.readsAgain=true;return}
   st.reads=true
-  const t0=performance.now(),low=Math.floor(treeEl.scrollTop/ROW)-AHEAD,high=low+Math.ceil(treeEl.clientHeight/ROW)+2*AHEAD,want=new Map()
-  for(const x of spansOf(st)[0]){
+  const g=st.gen,t0=performance.now(),[all,tot]=spansOf(st),rt=Math.floor(treeEl.scrollTop/ROW),low=Math.max(0,(tot>0&&rt>=tot?Math.max(0,tot-AHEAD):rt)-AHEAD),high=low+Math.ceil(treeEl.clientHeight/ROW)+2*AHEAD,want=new Map()
+  for(const x of all){
     const a=Math.max(low,x.at)-x.at+x.from,b=Math.min(high,x.at+x.count)-x.at+x.from
-    if(!x.doc)want.set(x.frame,[0,2*AHEAD])
-    else if(a<b)want.set(x.frame,[Math.min(a,want.get(x.frame)?.[0]??a),Math.max(b,want.get(x.frame)?.[1]??b)])
+    if(!x.doc||!x.doc.count)want.set(x.frame,[0,2*AHEAD])
+    else if(x.from+x.count===x.doc.count&&x.at<=high&&x.at+x.count>=low){
+      const end=Math.min(Math.max(b,high-x.at+x.from),a+2*AHEAD)
+      if(a<end)want.set(x.frame,[Math.min(a,want.get(x.frame)?.[0]??a),Math.max(end,want.get(x.frame)?.[1]??end)])
+    }else if(a<b)want.set(x.frame,[Math.min(a,want.get(x.frame)?.[0]??a),Math.max(b,want.get(x.frame)?.[1]??b)])
     else if(!want.has(x.frame)&&x.at<=high&&x.at+x.count>=low)want.set(x.frame,[a,a+1])
   }
-  const got=await Promise.all([...want].map(([f,[a,b]])=>ask('rows',f,{from:a,many:b-a},tabId).then(r=>[f,r],()=>[f,null])))
+  if(!want.size)want.set('',[0,2*AHEAD])
+  const prevVer=st.picked?st.docs.get(st.picked.frame)?.version:''
+  const got=await Promise.all([...want].map(([f,[a,b]])=>ask('rows',f,{from:a,many:Math.min(500,Math.max(1,b-a))},tabId).then(r=>[f,r],()=>[f,null])))
+  if(st.gen!==g)return
   for(const [f,r] of got)takeRows(st,f,r)
   const valid=new Set(spansOf(st)[0].map(x=>x.frame))
   for(const f of st.docs.keys())if(!valid.has(f))st.docs.delete(f)
+  if(st.picked){
+    const pd=st.docs.get(st.picked.frame)
+    if(!pd||pd.pickedGone){st.picked=null;st.crumbs=[];stylesMod?.clear?.()}
+    else if(pd.version!==prevVer){const pk=st.picked;ask('breadcrumbs',pk.frame,{node:pk.node},tabId).then(cr=>{if(st.gen===g&&st.picked===pk&&tabId===ctx.activeTab&&Array.isArray(cr?.breadcrumbs)){st.crumbs=cr.breadcrumbs;drawCrumbs()}},()=>{})}
+  }
   if(tabId===ctx.activeTab){drawTree();drawCrumbs();stylesMod?.update?.(tabId,st.picked)}
   const body=st.picked||st.wants?null:[...(st.docs.get('')?.rows.values()||[])].find(x=>x.name==='body')
   if(body)pickNode('',body.node,false)
-  setTimeout(()=>{st.reads=false;if(st.readsAgain){st.readsAgain=false;readTree(tabId)}},Math.max(60,(performance.now()-t0)*4))
+  clearTimeout(st.timer)
+  st.timer=setTimeout(()=>{st.timer=0;if(st.gen!==g)return;st.reads=false;if(st.readsAgain){st.readsAgain=false;readTree(tabId)}},Math.max(60,(performance.now()-t0)*4))
   if(spansOf(st)[0].some(x=>!x.doc))readTree(tabId)
 }
-const reloadNow=async()=>{stOf(ctx.activeTab).reads=false;await readTree()}
+const reloadNow=async(tabId=ctx.activeTab)=>{const st=stOf(tabId);clearTimeout(st.timer);st.timer=0;st.reads=false;st.readsAgain=false;await readTree(tabId)}
 function makeAdorner(st,sp,r,a){
   const k=a.kind,pk=`${sp.frame}:${r.node}:${k}`,isPin=k==='grid'||k==='subgrid'||k==='flex'
   const b=make('button',{type:'button',className:`el-chip${isPin||/^(slot|reveal|top-layer|popover|ad)$/.test(k)?' act':''}${isPin&&st.pins.has(pk)||k==='popover'&&a.open?' on':''}${k==='ad'?' ad':''}`,textContent:k})
   if(isPin)b.setAttribute('aria-pressed',st.pins.has(pk))
   b.onclick=async e=>{
     e.stopPropagation();clearTip()
-    if(isPin){const on=!st.pins.has(pk);on?st.pins.add(pk):st.pins.delete(pk);await ov('pin',{frame:sp.frame,node:r.node,kind:k,on});drawTree()}
+    if(isPin){const on=!st.pins.has(pk);flipPin(st,pk,on);await ov('pin',{frame:sp.frame,node:r.node,kind:k,on});onLoaded('layout')?.refresh?.();drawTree()}
     else if((k==='slot'||k==='reveal')&&a.ref)pickNode(sp.frame,a.ref,true)
     else if(k==='top-layer'){await ask('open',sp.frame,{node:'top-layer',on:true,deep:false});readTree()}
     else if(k==='popover'){await ask('force_popover',sp.frame,{node:r.node,on:!a.open});readTree()}
     else if(k==='ad'){
       const i=await ask('ad_provenance',sp.frame,{url:a.url||''}).catch(()=>({}))
       const m=i.matched?`Blocked by ${i.rule||'filter'}: ${a.url||''}`:`Ad filter provenance: ${a.url||'unknown'}`
-      msgAnn(m);const rc=b.getBoundingClientRect()
+      announce(m);const rc=b.getBoundingClientRect()
       adTip=make('div',{className:'el-ad-tip',textContent:m,style:`left:${Math.min(rc.left,innerWidth-260)}px;top:${Math.min(rc.bottom+4,innerHeight-60)}px`})
       document.body.append(adTip);setTimeout(()=>document.addEventListener('pointerdown',clearTip,{once:true}),0)
     }
@@ -132,6 +144,7 @@ function drawTree(){
     rows.push(e)
   }
   treeInner.replaceChildren(...rows)
+  for(let i=from;i<to;i++)if(!rowAt(i)){readTree(ctx.activeTab);break}
 }
 function drawCrumbs(){
   if(!crumbsEl)return
@@ -153,15 +166,21 @@ async function pickNode(frame,node,reveal,more={}){
   st.picked={frame,node:r.node};st.crumbs=r.breadcrumbs||[]
   if(st.docs.get(frame))st.docs.get(frame).picked=r.row
   if(reveal&&treeEl){
-    await reloadNow()
-    const at=pickedAt(st)
-    if(at>=0){const top=at*ROW,low=top+ROW-treeEl.clientHeight;if(top<treeEl.scrollTop||low>treeEl.scrollTop)treeEl.scrollTop=Math.max(0,(top+low)/2)}
+    for(let i=0;i<2&&tabId===ctx.activeTab;i++){
+      await reloadNow(tabId)
+      const at=pickedAt(st)
+      if(at>=0){
+        const top=at*ROW,low=top+ROW-treeEl.clientHeight
+        if(top<treeEl.scrollTop||low>treeEl.scrollTop)treeEl.scrollTop=Math.max(0,(top+low)/2)
+        if(rowAt(at))break
+      }
+    }
   }
   drawTree();drawCrumbs();stylesMod?.update?.(tabId,st.picked)
 }
 function editInline(old,label,text,multi,onDone){
   const e=make(multi?'textarea':'input',{className:multi?'el-html':'el-writes',value:text,ariaLabel:label,spellcheck:false,autocomplete:'off'})
-  const end=(v,s=0)=>{if(writes===e){writes=null;registerCancelEdit(null);onDone(v,s)}}
+  const end=(v,s=0)=>{if(writes===e){writes=null;rc(null);onDone(v,s)}}
   e.onblur=()=>end(e.value,0)
   e.onkeydown=ev=>{
     ev.stopPropagation()
@@ -169,7 +188,7 @@ function editInline(old,label,text,multi,onDone){
     else if(ev.key==='Tab'&&!multi){end(e.value,ev.shiftKey?-1:1);ev.preventDefault()}
     else if(ev.key==='Escape'){end(null,0);ev.preventDefault()}
   }
-  writes=e;registerCancelEdit(()=>writes===e?(end(null,0),true):false);old.replaceWith(e)
+  writes=e;rc(()=>writes===e?(end(null,0),true):false);old.replaceWith(e)
   if(!multi)e.style.width=`calc(${Math.max(4,text.length+1)}ch + 8px)`
   e.focus();e.setSelectionRange(0,text.length)
 }
@@ -205,16 +224,16 @@ async function editAsHtml(sp,r){
   const rowEl=treeInner.querySelector(`.row-of[data-at="${placeOf(sp.frame,stOf(ctx.activeTab).docs.get(sp.frame)?.picked??-1)}"]`)||treeInner.querySelector('.row-of.on')
   if(rowEl)editInline(rowEl,'Edit as HTML',html,true,async v=>{if(v!==null&&v!==html)await doMutate(sp,{op:'set_html',node:r.node,html:v});else await reloadNow()})
 }
-async function copyNode(sp,r,k){const res=await ask('copy_path',sp.frame,{node:r.node,kind:k}).catch(()=>({}));if(res.text!==undefined){ctx.copy(res.text);msgAnn(`Copied ${k}`)}}
+async function copyNode(sp,r,k){const res=await ask('copy_path',sp.frame,{node:r.node,kind:k}).catch(()=>({}));if(res.text!==undefined){ctx.copy(res.text);announce(`Copied ${k}`)}}
 async function cutNode(sp,r){const {html=''}=await ask('outer_html',sp.frame,{node:r.node}).catch(()=>({}));stOf(ctx.activeTab).clipHtml=html;ctx.copy(html);await doMutate(sp,{op:'remove',node:r.node})}
 async function pasteNode(sp,r){const h=stOf(ctx.activeTab).clipHtml;if(h)await doMutate(sp,{op:'paste_html',parent:r.node,before:'',html:h})}
 async function captureShot(sp,r){
   if(!sp||!r){const p=stOf(ctx.activeTab).picked;if(!p)return;sp={frame:p.frame};r={node:p.node}}
   const res=await ask('save_screenshot',sp.frame,{node:r.node,mode:'node',filename:'element.png'}).catch(()=>({}))
-  msgAnn(res.ok?`Saved ${res.name}`:'Screenshot failed')
+  announce(res.ok?`Saved ${res.name}`:'Screenshot failed')
 }
 function openNodeMenu(sp,r,x,y){
-  const copyKinds=[['Copy outer HTML','outer_html'],['Copy element','element'],['Copy selector','selector'],['Copy JS path','js_path'],['Copy XPath','xpath'],['Copy full XPath','full_xpath'],['Copy styles','styles']]
+  const copyKinds=[['outer HTML','outer_html'],['element','element'],['selector','selector'],['JS path','js_path'],['XPath','xpath'],['full XPath','full_xpath'],['styles','styles']]
   const pop=(r.adorners||[]).find(a=>a.kind==='popover'),mut=b=>()=>doMutate(sp,b)
   const items=[
     {label:'Add attribute',run:()=>editAttrCycle(sp,r,(r.attrs||[]).length)},
@@ -228,7 +247,7 @@ function openNodeMenu(sp,r,x,y){
     {label:'Undo',shortcut:'Ctrl+Z',run:mut({op:'undo'})},
     {label:'Redo',shortcut:'Ctrl+Y',run:mut({op:'redo'})},
     null,
-    {label:'Copy ▸',run:()=>ctx.openMenu(copyKinds.map(([label,k])=>({label,run:()=>copyNode(sp,r,k)})),x+14,y+14)},
+    {label:'Copy ▸',run:()=>ctx.openMenu(copyKinds.map(([l,k])=>({label:`Copy ${l}`,run:()=>copyNode(sp,r,k)})),x+14,y+14)},
     null,
     {label:'Hide element',shortcut:'H',run:()=>ask('hide',sp.frame,{node:r.node}).then(()=>readTree())},
     {label:'Scroll into view',run:()=>ask('scroll_into_view',sp.frame,{node:r.node})},
@@ -366,14 +385,14 @@ async function mount(container,{tab}){
   readTree(tab)
 }
 return {
-  mount,pickNode,
+  mount,pickNode,setPin:(f,n,k,on)=>{flipPin(stOf(ctx.activeTab),`${f}:${n}:${k}`,on);drawTree()},
   captureNode:()=>captureShot(null,null),
   focusSearch:()=>{seekEl?.focus();seekEl?.select()},
   focus:()=>treeEl?.focus(),
   onDirty:tab=>{if(tab===ctx.activeTab)readTree(tab)},
-  onPage:tab=>{const st=stOf(tab);st.docs.clear();st.picked=null;st.crumbs=[];st.pins.clear();st.matches=[];st.matchAt=-1;stylesMod?.clear?.();if(tab===ctx.activeTab)readTree(tab)},
-  onTab:tab=>{if(hostEl)mount(hostEl,{tab})},
-  onTarget:tab=>{if(hostEl)mount(hostEl,{tab})},
+  onPage:tab=>{const st=stOf(tab);st.gen++;clearTimeout(st.timer);st.timer=0;st.reads=false;st.readsAgain=false;st.docs.clear();st.picked=null;st.crumbs=[];st.pins.clear();st.matches=[];st.matchAt=-1;stylesMod?.clear?.();if(tab===ctx.activeTab){if(treeEl)treeEl.scrollTop=0;drawTree();drawCrumbs();readTree(tab)}},
+  onTab:t=>hostEl&&mount(hostEl,{tab:t}),
+  onTarget:t=>hostEl&&mount(hostEl,{tab:t}),
   onGlass:async d=>{
     if(!d)return
     if(d.kind==='move'){const f=await thingAt(d.tab,d.x,d.y);if(f)hoverOverlay(f.frame,f.node)}
@@ -382,7 +401,7 @@ return {
     else if(d.kind==='drag_end'){
       const x=Math.min(d.x0,d.x),y=Math.min(d.y0,d.y),w=Math.abs(d.x-d.x0),h=Math.abs(d.y-d.y0)
       await ov('clear')
-      if(w>=2&&h>=2){const res=await ask('save_screenshot','',{mode:'area',x,y,w,h,filename:'area-screenshot.png'},d.tab).catch(()=>({}));msgAnn(res.ok?`Saved ${res.name}`:'Area screenshot failed')}
+      if(w>=2&&h>=2){const res=await ask('save_screenshot','',{mode:'area',x,y,w,h,filename:'area-screenshot.png'},d.tab).catch(()=>({}));announce(res.ok?`Saved ${res.name}`:'Area screenshot failed')}
     }else if(d.kind==='cancel')ov('clear')
   },
   inspect:async(tab,x,y)=>{const f=await thingAt(tab,x,y);if(f)pickNode(f.frame,f.node,true)},

@@ -177,6 +177,12 @@ def test_microbench_evaluator() -> None:
     sla_ov = [{"name": "page.bench_devtools_overlay_paint", "stats": {"min_ns_per_iter": 600_000.0, "allocs_per_iter": 1.0, "heap_bytes_per_iter": 16.0, "buffer_copies_per_iter": 0.0}}]
     st_sla2, _, _, _, bugs_sla2, _ = evaluate_microbench_entries(sla_ov, None)
     _assert(st_sla2 == "FAIL" and any("BENCH-SLA-" in b.id for b in bugs_sla2), "overlay paint > 0.5ms must FAIL hard SLA")
+    sla_st = [{"name": "page.bench_devtools_styles_500_rules", "stats": {"min_ns_per_iter": 4_500_000.0, "allocs_per_iter": 1.0, "heap_bytes_per_iter": 16.0, "buffer_copies_per_iter": 0.0}}]
+    st_sla3, _, _, _, bugs_sla3, _ = evaluate_microbench_entries(sla_st, None)
+    _assert(st_sla3 == "FAIL" and any("BENCH-SLA-" in b.id for b in bugs_sla3), "styles 500 rules > 4ms must FAIL hard SLA")
+    sla_ly = [{"name": "page.bench_devtools_layout_overlay_paint", "stats": {"min_ns_per_iter": 700_000.0, "allocs_per_iter": 1.0, "heap_bytes_per_iter": 16.0, "buffer_copies_per_iter": 0.0}}]
+    st_sla4, _, _, _, bugs_sla4, _ = evaluate_microbench_entries(sla_ly, None)
+    _assert(st_sla4 == "FAIL" and any("BENCH-SLA-" in b.id for b in bugs_sla4), "layout overlay paint > 0.5ms must FAIL hard SLA")
 
 
 def test_crawl_parity_and_agent_gates() -> None:
@@ -286,7 +292,12 @@ def test_devtools_static_and_kept_fault_injection() -> None:
         elements_js: str,
         kept_has_dt: bool = True,
         styles_js: str = "const ok = 1;",
+        layout_js: str = "const ok = 1;",
+        css_editors_js: str = "const ok = 1;",
         include_overlay: bool = True,
+        include_diagnose: bool = True,
+        include_layout: bool = True,
+        include_css_editors: bool = True,
         iface_txt: str = "// clean\n",
         shell_txt: str = "// clean\n",
     ) -> None:
@@ -297,6 +308,8 @@ def test_devtools_static_and_kept_fault_injection() -> None:
         ]
         if include_overlay:
             rels.append("engine/page/devtools/overlay.blood")
+        if include_diagnose:
+            rels.append("engine/css/diagnose.blood")
         for rel in rels:
             p = root / rel
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -307,6 +320,10 @@ def test_devtools_static_and_kept_fault_injection() -> None:
         (root / "devtools/ui/core.blood").write_text(f"<script>{core_js}</script>\n", encoding="utf-8")
         (root / "devtools/ui/elements.blood").write_text(f'const PART_ELEMENTS: str = r##"{elements_js}"##\n', encoding="utf-8")
         (root / "devtools/ui/styles.blood").write_text(f'const PART_STYLES: str = r##"{styles_js}"##\n', encoding="utf-8")
+        if include_layout:
+            (root / "devtools/ui/layout.blood").write_text(f'const PART_LAYOUT: str = r##"{layout_js}"##\n', encoding="utf-8")
+        if include_css_editors:
+            (root / "devtools/ui/css_editors.blood").write_text(f'const PART_CSS_EDITORS: str = r##"{css_editors_js}"##\n', encoding="utf-8")
         (root / "ui").mkdir(parents=True, exist_ok=True)
         (root / "ui/interface.blood").write_text(iface_txt, encoding="utf-8")
         (root / "ui/shell.blood").write_text(shell_txt, encoding="utf-8")
@@ -349,6 +366,43 @@ def test_devtools_static_and_kept_fault_injection() -> None:
         make_tree(root, "const ok = 1;", "const ok = 1;", include_overlay=False)
         ok, details, bugs, _m = evaluate_devtools_static(root)
         _assert(not ok and any(b.id == "DT-MISSING-FILE" for b in bugs), f"missing overlay.blood must fail: {details}")
+
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        make_tree(root, "const ok = 1;", "const ok = 1;", styles_js="x" * 33_000)
+        ok, details, bugs, _m = evaluate_devtools_static(root)
+        _assert(not ok and any(b.id == "DT-STYLES-BUDGET" for b in bugs), f"33 KB styles.blood must fail: {details}")
+
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        make_tree(root, "const ok = 1;", "const ok = 1;", layout_js="x" * 13_000)
+        ok, details, bugs, _m = evaluate_devtools_static(root)
+        _assert(not ok and any(b.id == "DT-LAYOUT-BUDGET" for b in bugs), f"13 KB layout.blood must fail: {details}")
+
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        make_tree(root, "const ok = 1;", "const ok = 1;", css_editors_js="x" * 29_000)
+        ok, details, bugs, _m = evaluate_devtools_static(root)
+        _assert(not ok and any(b.id == "DT-CSS-EDITORS-BUDGET" for b in bugs), f"29 KB css_editors.blood must fail: {details}")
+
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        make_tree(root, "const ok = 1;", "const ok = 1;", layout_js="el.innerHTML = 'bad';")
+        ok, details, bugs, _m = evaluate_devtools_static(root)
+        _assert(not ok and any(b.id == "DT-FORBIDDEN-SINK" for b in bugs), f"innerHTML in layout.blood must fail: {details}")
+
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        make_tree(root, "const ok = 1;", "const ok = 1;", css_editors_js="el.innerHTML = 'bad';")
+        ok, details, bugs, _m = evaluate_devtools_static(root)
+        _assert(not ok and any(b.id == "DT-FORBIDDEN-SINK" for b in bugs), f"innerHTML in css_editors.blood must fail: {details}")
+
+    for flag in ("include_diagnose", "include_layout", "include_css_editors"):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            make_tree(root, "const ok = 1;", "const ok = 1;", **{flag: False})
+            ok, details, bugs, _m = evaluate_devtools_static(root)
+            _assert(not ok and any(b.id == "DT-MISSING-FILE" for b in bugs), f"missing {flag} must fail: {details}")
 
     with tempfile.TemporaryDirectory() as td:
         root = pathlib.Path(td)

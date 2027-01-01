@@ -214,6 +214,82 @@ pub struct BadFont {
     pub message: str
 }
 
+/// Detailed metadata for a shaped/rendered font face (DevTools Rendered Fonts + `fvar` bounds).
+pub struct RenderedFaceInfo {
+    pub family: str
+    pub full_name: str
+    pub postscript_name: str
+    pub weight: u16
+    pub italic: bool
+    pub slant_deg: f32
+    pub origin: str
+    pub url: str
+    pub axes: Vec<(str, f32, f32, f32)>
+}
+
+@overflow(wrap)
+priv fn tag_to_str(t: u32) -> str {
+    let out = ""
+    out.push_byte(((t >> 24) & 0xFF).to_u8())
+    out.push_byte(((t >> 16) & 0xFF).to_u8())
+    out.push_byte(((t >> 8) & 0xFF).to_u8())
+    out.push_byte((t & 0xFF).to_u8())
+    out
+}
+
+/// Returns `(min, max)` bounds for variable-font axis `tag` on `face`, if present in `fvar`.
+pub fn Fonts.axis_bounds(f: Fonts, face: u32, tag_id: u32) -> Option<(f32, f32)> {
+    if face >= f.faces.len() { return .None }
+    let fid = f.faces[face].look.font
+    if fid >= f.fonts.len() { return .None }
+    for (t, lo, _, hi) in f.fonts[fid].fvar_axes() {
+        if t == tag_id { return .Some((lo, hi)) }
+    }
+    .None
+}
+
+/// Immutable lookup of the first already-loaded face matching query `q` (used by Inactive-CSS `fvar` diagnostics).
+pub fn Fonts.loaded_face_for(f: Fonts, q: Query) -> Option<u32> {
+    for i in 0..f.stacks.len() {
+        let s: view Stack = f.stacks[i]
+        if s.query.families == q.families && s.query.weight == q.weight && s.query.italic == q.italic {
+            for p in s.picks {
+                if p.face != NO_FACE && !p.stand_in { return .Some(p.face) }
+            }
+        }
+    }
+    .None
+}
+
+/// Returns rich metadata for `face` (family, Full/PostScript names, weight/slant, origin/URL, variable axes).
+pub fn Fonts.face_info(f: Fonts, face: u32) -> RenderedFaceInfo {
+    if face >= f.faces.len() {
+        return RenderedFaceInfo { family: "", full_name: "", postscript_name: "", weight: 400, italic: false, slant_deg: 0.0, origin: "built-in", url: "", axes: [] }
+    }
+    let look = f.faces[face].look
+    let fid = look.font
+    let family = f.family_of_face(face)
+    let (full_name, postscript_name) = if fid < f.fonts.len() { (f.fonts[fid].name_record(4), f.fonts[fid].name_record(6)) } else { ("", "") }
+    let (origin, url) = f.face_origin(fid)
+    let weight = if look.weight > 0 { look.weight } else if fid < f.fonts.len() { f.fonts[fid].weight } else { 400 }
+    let italic = look.tilted || fid < f.fonts.len() && f.fonts[fid].italic
+    let slant_deg = look.slant.to_f32() / 4.0
+    let custom_axes = if look.axes != 0 { f.settings_at(look.axes) } else { [] }
+    let axes: Vec<(str, f32, f32, f32)> = []
+    if fid < f.fonts.len() {
+        for (t, lo, def_v, hi) in f.fonts[fid].fvar_axes() {
+            let cur = def_v
+            if t == tag("wght") && look.weight > 0 { cur = look.weight.to_f32() }
+            if t == tag("wdth") && look.stretch > 0 { cur = look.stretch.to_f32() / 10.0 }
+            if t == tag("slnt") && look.lean != 0 { cur = look.lean.to_f32() / 4.0 }
+            if t == tag("opsz") && look.size > 0 { cur = look.size.to_f32() / 4.0 }
+            for ca in custom_axes { if ca.tag == t { cur = ca.value } }
+            axes.push((tag_to_str(t), cur.max(lo).min(hi), lo, hi))
+        }
+    }
+    RenderedFaceInfo { family, full_name, postscript_name, weight, italic, slant_deg, origin, url, axes }
+}
+
 /// The family for text that nobody gave a font, and the last one that any other list falls back to.
 pub const LAST_RESORT: str = "-webkit-standard"
 

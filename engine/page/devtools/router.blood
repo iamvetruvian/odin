@@ -48,12 +48,24 @@ pub struct Tools {
     undo_bytes: u64 = 0
     /// Popover node IDs pinned open by DevTools so light-dismiss ignores them.
     forced_popovers: Set<u32> = Set.new()
+    /// Authoritative Flex overlay recording flag synced into `Tree.record_flex` (`0 B` when closed).
+    pub record_flex: bool = false
+    /// Authoritative forced `@position-try` fallback indices synced into `Tree.forced_try`.
+    pub forced_try: Map<u32, u32> = Map.new()
+    /// Per-session in-memory toggle controlling whether `+` inspector rules survive `Leave`.
+    pub keep_inspector_rules: bool = false
     /// Native Blood paint-time overlay state.
     overlay: Overlay = Overlay {}
     /// The nodes that are open in the tree, by `tree_key`, and its rows, as of this version of the document.
     open: Set<u64> = Set.new()
     rows: Vec<TreeRow> = []
     version: u64 = std.u64.MAX
+    /// Last `dom.version` and `style_version` serialized in `rows_told` (so `Pick` cannot swallow unsent mutations).
+    sent_version: u64 = std.u64.MAX
+    style_version: u64 = std.u64.MAX
+    sent_style: u64 = std.u64.MAX
+    /// Bitmask of initial auto-expanded roots: bit 0 = `<html>`, bit 1 = `<body>`.
+    auto_opened: u8 = 0
     /// How often it was opened up or closed.
     turned: u32 = 0
     /// Somebody wants to hear once (`DIRTY_TREE`) when the document changes.
@@ -116,12 +128,23 @@ fn Page.tools_ask(mut p: Page, id: u32, ask: ToolsAsk) {
     match ask {
         .Leave => {
             p.css.clear_inspector_hidden(mut p.dom)
+            p.css.clear_forced_states(mut p.dom)
+            p.css.clear_forced_starting(mut p.dom)
+            let keep_insp = p.tools.keep_inspector_rules
+            if !keep_insp { p.css.clear_inspector_sheets(mut p.dom) }
+            p.tools.forced_try.clear()
+            p.tree.forced_try.clear()
+            p.tools.record_flex = false
+            p.tree.record_flex = false
+            p.tree.flexes.clear()
+            p.emulate_focused = false
+            p.focused = p.real_focused
             let forced = p.tools.forced_popovers.items()
             for i in forced {
                 if i < p.dom.nodes.len() && p.dom.nodes[i].kind != .Free { let _ = web.force_popover(mut p, dom.NodeId { i }, false) }
             }
             p.clear_all_overlay()
-            p.tools = Tools { picked: p.tools.picked, turn: p.tools.turn }
+            p.tools = Tools { picked: p.tools.picked, turn: p.tools.turn, keep_inspector_rules: keep_insp }
         }
         .Ping => p.out.push(.Tools { id, reply: .Ok })
         .Rows { from, many } => {
@@ -278,6 +301,7 @@ fn Page.tools_ask(mut p: Page, id: u32, ask: ToolsAsk) {
             let n = p.node_called(node)
             p.tools.overlay.foreign_hud = .None
             p.tools.overlay.area_marquee = .None
+            p.tools.overlay.hover_band = 0
             if n.is_some() && p.dom.is_connected(n) {
                 p.update_layout()
                 p.tools.overlay.hover_node = n
@@ -312,20 +336,193 @@ fn Page.tools_ask(mut p: Page, id: u32, ask: ToolsAsk) {
         }
         .OverlayPin { node, kind, on } => {
             let n = p.node_called(node)
-            let code: u8 = match kind { "subgrid" => 2, "flex" => 3, _ => 1 }
+            let code: u8 = match kind { "subgrid" => 2, "flex" => 3, "container" => 4, "scroll-snap" => 5, "anchor" => 6, _ => 1 }
             if n.is_some() {
-                p.tools.overlay.pins.retain({ x => x.0 != n })
+                p.tools.overlay.pins.retain({ x => x.node != n })
                 if on && p.dom.is_connected(n) {
-                    p.tools.overlay.pins.push((n, p.dom.nodes[n.i].turn, code))
+                    p.tools.overlay.pins.push(Pin { node: n, turn: p.dom.nodes[n.i].turn, kind: code, color: 0 })
+                    if code == 3 && !p.tools.record_flex {
+                        p.tools.record_flex = true
+                        p.effect = .Layout
+                        p.update_layout()
+                    }
                 }
                 p.tools.overlay.recompute_active()
                 p.note_overlay_dirty(.None)
             }
             p.out.push(.Tools { id, reply: .Ok })
         }
+        .OverlayPinEx(req) => {
+            let n = p.node_called(req.node)
+            let code: u8 = match req.kind { "subgrid" => 2, "flex" => 3, "container" => 4, "scroll-snap" => 5, "anchor" => 6, _ => 1 }
+            if n.is_some() {
+                p.tools.overlay.pins.retain({ x => x.node != n })
+                if req.on && p.dom.is_connected(n) {
+                    p.tools.overlay.pins.push(Pin { node: n, turn: p.dom.nodes[n.i].turn, kind: code, color: req.color })
+                    if code == 3 && !p.tools.record_flex {
+                        p.tools.record_flex = true
+                        p.effect = .Layout
+                        p.update_layout()
+                    }
+                }
+                p.tools.overlay.recompute_active()
+                p.note_overlay_dirty(.None)
+            }
+            p.out.push(.Tools { id, reply: .Ok })
+        }
+        .OverlayGridOpts(opts) => {
+            p.tools.overlay.grid_opts = opts
+            if p.tools.overlay.active { p.note_overlay_dirty(.None) }
+            p.out.push(.Tools { id, reply: .Ok })
+        }
+        .OverlayBoxBand { node, band } => {
+            let n = p.node_called(node)
+            p.tools.overlay.foreign_hud = .None
+            p.tools.overlay.area_marquee = .None
+            if n.is_some() && p.dom.is_connected(n) {
+                p.update_layout()
+                p.tools.overlay.hover_node = n
+                p.tools.overlay.hover_turn = p.dom.nodes[n.i].turn
+                p.tools.overlay.hover_band = band
+                p.tools.overlay.show_hud = false
+                p.tools.overlay.recompute_active()
+                p.note_overlay_dirty(p.overlay_dirty_area(n))
+            } else {
+                p.clear_transient_overlay()
+            }
+            p.out.push(.Tools { id, reply: .Ok })
+        }
+        .OverlayEyedropper { x, y, pick, show_loupe } => {
+            p.update_layout()
+            let patch = p.sample_eyedropper(x, y)
+            let hex = "#${std.text.fmt_hex_u64((patch.rgba >> 8).to_u64(), 6)}"
+            let json = "{\"rgba\":${patch.rgba},\"hex\":\"$hex\",\"x\":${tenths(x)},\"y\":${tenths(y)},\"pick\":$pick,\"grid\":[${std.text.join(["$b" for b in patch.grid], ",")}]}"
+            if show_loupe && !pick {
+                p.tools.overlay.loupe = .Some(patch)
+                p.tools.overlay.recompute_active()
+                p.note_overlay_dirty(.None)
+            } else {
+                p.tools.overlay.loupe = .None
+                p.tools.overlay.recompute_active()
+                p.note_overlay_dirty(.None)
+            }
+            p.out.push(.Tools { id, reply: .Json(json) })
+        }
+        .OverlayEyedropperLoupe(patch) => {
+            p.tools.overlay.loupe = .Some(patch)
+            p.tools.overlay.recompute_active()
+            p.note_overlay_dirty(.None)
+            p.out.push(.Tools { id, reply: .Ok })
+        }
         .OverlayClear => {
             p.clear_transient_overlay()
             p.out.push(.Tools { id, reply: .Ok })
+        }
+        .StyleAddRule { node, selector } => {
+            let n = p.node_called(node)
+            if n.is_some() && !p.dom.is_element(n) { n = p.dom.parent_element(n) }
+            let told = if n.is_some() && web.add_inspector_rule(mut p, n, selector) is .Some((sh, rl)) {
+                p.update_styles()
+                p.screen.changed = true
+                "{\"ok\":true,\"sheet\":$sh,\"rule\":$rl}"
+            } else { "{\"ok\":false}" }
+            p.out.push(.Tools { id, reply: .Json(told) })
+        }
+        .StyleEditHead { node, sheet, rule, text } => {
+            let n = p.node_called(node)
+            let ok = web.edit_rule_head(mut p, n, sheet, rule, text)
+            if ok {
+                p.update_styles()
+                p.screen.changed = true
+            }
+            p.out.push(.Tools { id, reply: .Json("{\"ok\":$ok}") })
+        }
+        .StyleForceState { node, state, on } => {
+            let n = p.node_called(node)
+            if n.is_some() && !p.dom.is_element(n) { n = p.dom.parent_element(n) }
+            let ok = if n.is_some() { p.css.set_forced_state(mut p.dom, n, state, on) } else { false }
+            if ok {
+                p.update_styles()
+                p.screen.changed = true
+            }
+            let active = if n.is_some() { p.css.forced_states_of(p.dom, n) } else { [] }
+            p.out.push(.Tools { id, reply: .Json("{\"ok\":$ok,\"states\":${list_told([in_quotes(x) for x in active])}}") })
+        }
+        .StyleForceTry { node, index } => {
+            let n = p.node_called(node)
+            if n.is_some() && !p.dom.is_element(n) { n = p.dom.parent_element(n) }
+            if n.is_some() {
+                if index < 0 {
+                    let _ = p.tools.forced_try.remove(n.i)
+                    let _ = p.tree.forced_try.remove(n.i)
+                } else {
+                    p.tools.forced_try.insert(n.i, index.to_u32())
+                    p.tree.forced_try.insert(n.i, index.to_u32())
+                }
+                p.effect = .Layout
+                p.update_layout()
+                p.screen.changed = true
+            }
+            p.out.push(.Tools { id, reply: .Json("{\"ok\":${n.is_some()},\"index\":$index}") })
+        }
+        .StyleClasses { node, toggle, add, on } => {
+            let n = p.node_called(node)
+            if n.is_some() && !p.dom.is_element(n) { n = p.dom.parent_element(n) }
+            p.out.push(.Tools { id, reply: .Json(p.classes_json(n, toggle, add, on)) })
+        }
+        .StyleValueTrace { node, prop, value } => {
+            let n = p.node_called(node)
+            if n.is_some() && !p.dom.is_element(n) { n = p.dom.parent_element(n) }
+            p.out.push(.Tools { id, reply: .Json(p.trace_json(n, prop, value)) })
+        }
+        .StyleComplete { node, kind, prop, prefix } => {
+            let n = p.node_called(node)
+            if n.is_some() && !p.dom.is_element(n) { n = p.dom.parent_element(n) }
+            p.out.push(.Tools { id, reply: .Json(p.complete_json(n, kind, prop, prefix)) })
+        }
+        .StyleLayers { node } => {
+            let n = p.node_called(node)
+            p.out.push(.Tools { id, reply: .Json(p.layers_json(n)) })
+        }
+        .StyleColorConvert { text, target_space, bg_node } => {
+            let bn = p.node_called(bg_node)
+            p.out.push(.Tools { id, reply: .Json(p.color_convert_json(text, target_space, bn)) })
+        }
+        .StyleSetBoxSide { node, prop, value } => {
+            let n = p.node_called(node)
+            if n.is_some() && !p.dom.is_element(n) { n = p.dom.parent_element(n) }
+            let ok = if n.is_some() { (try web.set_box_side(mut p, n, prop, value)) is .Ok(true) } else { false }
+            if ok {
+                p.update_layout()
+                p.screen.changed = true
+            }
+            p.out.push(.Tools { id, reply: .Json("{\"ok\":$ok}") })
+        }
+        .StyleImageInfo { node, url } => {
+            let n = p.node_called(node)
+            p.out.push(.Tools { id, reply: .Json(p.image_info_json(n, url)) })
+        }
+        .StyleImagePreview { url } => {
+            let bytes = p.image_preview_png(url)
+            if bytes.is_empty() { p.out.push(.Tools { id, reply: .Err("Image preview unavailable") }) }
+            else { p.out.push(.Tools { id, reply: .Bytes(move bytes) }) }
+        }
+        .StyleFonts(node) => {
+            let n = p.node_called(node)
+            if n.is_some() && !p.dom.is_element(n) { n = p.dom.parent_element(n) }
+            p.out.push(.Tools { id, reply: .Json("{\"fonts\":${if n.is_none() { "[]" } else { p.rendered_fonts_json(n) }}}") })
+        }
+        .StyleKeepInspector { on } => {
+            p.tools.keep_inspector_rules = on
+            p.out.push(.Tools { id, reply: .Json("{\"on\":$on}") })
+        }
+        .LayoutContainers => {
+            if !p.tools.record_flex {
+                p.tools.record_flex = true
+                p.effect = .Layout
+                p.update_layout()
+            }
+            p.out.push(.Tools { id, reply: .Json(p.layout_containers_json()) })
         }
         .Run(source) => {
             let (made, awaits) = p.compile_typed(source)
@@ -394,7 +591,7 @@ priv fn Page.tell_typed(mut p: Page, id: u32, r: js.Outcome) {
 
 /// Emits `Dirty(DIRTY_TREE)` once when the document changes, and answers any settled typed `await`.
 fn Page.tools_step(mut p: Page) -> bool {
-    if p.tools.waits && p.dom.version != p.tools.version {
+    if p.tools.waits && (p.dom.version != p.tools.sent_version || p.style_version != p.tools.sent_style || p.css.cascade.changed) {
         p.tools.waits = false
         p.out.push(.Tools { id: 0, reply: .Dirty(DIRTY_TREE) })
     }

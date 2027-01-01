@@ -8,6 +8,10 @@ pub struct Applied {
     /// In `Cascade.sheets`, and the rule in there, or `NO_RULE` where none says it.
     pub sheet: u32
     pub rule: u32
+    /// 64-bit cascade rank (`LEVEL`, `TREE`, `ATTRIBUTE`, `LAYER`, `WEIGHT`, `NEARNESS`, `ORDER`).
+    pub rank: u64 = 0
+    /// Per-selector specificity `(a << 16 | b << 8 | c)` aligned with `fits`.
+    pub weights: Vec<u32> = []
     /// For each of the selectors of the rule whether the element fits it.
     pub fits: Vec<bool>
     pub claims: Vec<Claim>
@@ -124,12 +128,12 @@ priv fn Cascade.applied(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.
         let r = if back > ranks.len() { 0 } else { ranks[ranks.len() - back] }
         if r >> LEVEL == BROWSER && std.mem.replace(mut has_hints, false) {
             let claims = [Claim { name: p.css_name(), value: value.clone(), fate: if by.settle([p], PAGE << LEVEL, .Plain).is_empty() { .Counts } else { .Loses } } for (p, value) in k.hinted(mut c, d, mut fonts, n) if !inside || p.is_inherited()]
-            all.push(Gained { block: std.u64.MAX, rank: PAGE << LEVEL, decls: [], it: Applied { by: .Attributes, sheet: 0, rule: NO_RULE, fits: [], claims } })
+            all.push(Gained { block: std.u64.MAX, rank: PAGE << LEVEL, decls: [], it: Applied { by: .Attributes, sheet: 0, rule: NO_RULE, rank: PAGE << LEVEL, weights: [], fits: [], claims } })
         }
         if back > ranks.len() { break }
         let b = k.block(r)
-        // Those only say how something begins.
-        if b.flags & STARTS != 0 { continue }
+        // Those only say how something begins, unless forced active in DevTools.
+        if b.flags & STARTS != 0 && !k.forced_starting.contains(n.i) { continue }
         let number = r & (1 << ATTRIBUTE | ORDER_MASK)
         let i = all.find_index({ x => x.block == number }) ?? all.len()
         if i == all.len() { all.push(k.gained(mut c, d, n, pseudo, r, b)) }
@@ -186,18 +190,21 @@ priv fn Cascade.gained(mut k: Cascade, mut c: Css, d: dom.Dom, n: dom.NodeId, ps
         let (s, text) = (Sheet.new(c.base), k.sheets[ATTRS].texts[b.text].clone())
         let own = x.read_decls(mut c, mut s, text)
         let (decls, claims) = s.claims_in(mut c, mut x, 0, span(0, s.tokens.len()), own, (0, text.len()))
-        return Gained { block: number, rank: plain_rank(rank), decls, it: Applied { by: .Style, sheet: ATTRS, rule: NO_RULE, fits: [], claims } }
+        let pr = plain_rank(rank)
+        return Gained { block: number, rank: pr, decls, it: Applied { by: .Style, sheet: ATTRS, rule: NO_RULE, rank: pr, weights: [], fits: [], claims } }
     }
     let r = k.sheets[b.sheet].rules.find_index({ x => x.list != NO_LIST && x.text == b.text && x.decls.from == b.decls.from && x.decls.to == b.decls.to }) ?? 0
     let list = k.sel.lists[k.sheets[b.sheet].rules[r].list]
     let m = Matcher { host: d.nodes[d.root(n).i].host, top: k.sel.symbol_around(d, n), visits: true, part: pseudo.index().to_u32(), ..Matcher.new() }
     let fits = [k.sel.chains[i].pseudo == pseudo && k.sel.matches(d, mut m, k.sel.chains[i].parts, n) for i in list.from..list.to]
+    let weights = [k.sel.chains[i].weight for i in list.from..list.to]
     // Those from another tree are about more than the element.
     if !fits.any({ x => x }) { fits = Vec.filled(fits.len(), true) }
     let (at, bytes) = (k.sheets[b.sheet].written_in(r.to_u32()), k.sheets[b.sheet].bytes_of(r.to_u32()))
     let (decls, claims) = k.sheets[b.sheet].claims_in(mut c, mut x, b.text, at, b.decls, bytes)
-    let sort_rank = if k.hide_sheet != 0 && b.sheet == k.hide_sheet { std.u64.MAX - 1 } else { plain_rank(rank) }
-    Gained { block: number, rank: sort_rank, decls, it: Applied { by: if rank >> LEVEL is BROWSER | BROWSER_IMPORTANT { .Browser } else { .Rule }, sheet: b.sheet, rule: r.to_u32(), fits, claims } }
+    let pr = plain_rank(rank)
+    let sort_rank = if k.hide_sheet != 0 && b.sheet == k.hide_sheet { std.u64.MAX - 1 } else { pr }
+    Gained { block: number, rank: sort_rank, decls, it: Applied { by: if rank >> LEVEL is BROWSER | BROWSER_IMPORTANT { .Browser } else { .Rule }, sheet: b.sheet, rule: r.to_u32(), rank: pr, weights, fits, claims } }
 }
 
 /// The rank that the declarations of the same block have which aren't important.

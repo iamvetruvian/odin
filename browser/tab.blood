@@ -145,6 +145,8 @@ pub struct Tab {
     /// What that agent asks the user to do there.
     plea: Option<Plea> = .None
     guise: Guise = Guise {}
+    /// Isolated DevTools Quick Rendering & focus emulation overrides (auto-cleared on DevTools close).
+    devtools_guise: Guise = Guise {}
     /// The entry that waits for a yes to send a form again, and whether to reload everything.
     again: Option<(u64, bool)> = .None
     icon_url: str = ""
@@ -176,10 +178,23 @@ struct Guise {
     saving: Option<(bool, str)> = .None
     /// What it gets when somebody is to choose files: these, or nothing if it is false.
     choice: Option<(bool, Vec<str>)> = .None
+    /// DevTools Auto Dark Mode override (`v.night`, and `v.dark` when `prefers-color-scheme` is unset).
+    auto_dark: Option<bool> = .None
+    /// DevTools Emulate a focused page override (`page.Costume.emulate_focused`).
+    emulate_focused: Option<bool> = .None
 }
 
 /// In `Browser.users`.
 const ANYBODY: u32 = std.u32.MAX
+
+/// Whether a `Guise` has no overrides set.
+fn Guise.is_empty(g: Guise) -> bool {
+    g.size.is_none() && g.ratio.is_none() && g.extras.is_none() && g.fresh.is_none()
+        && g.agent.is_none() && g.language.is_none() && g.zone.is_none() && g.touches.is_none()
+        && g.turn.is_none() && g.features.is_none() && g.offline.is_none() && g.mute.is_none()
+        && g.screen.is_none() && g.place.is_none() && g.saving.is_none() && g.choice.is_none()
+        && g.auto_dark.is_none() && g.emulate_focused.is_none()
+}
 
 /// What this one leaves open is as in the other.
 fn Guise.over(g: Guise, other: Guise) -> Guise {
@@ -192,6 +207,8 @@ fn Guise.over(g: Guise, other: Guise) -> Guise {
         offline: if g.offline.is_some() { g.offline } else { other.offline }, mute: if g.mute.is_some() { g.mute } else { other.mute },
         screen: if g.screen.is_some() { g.screen } else { other.screen }, place: if g.place.is_some() { g.place } else { other.place },
         saving: if g.saving.is_some() { g.saving.clone() } else { other.saving.clone() }, choice: if g.choice.is_some() { g.choice.clone() } else { other.choice.clone() },
+        auto_dark: if g.auto_dark.is_some() { g.auto_dark } else { other.auto_dark },
+        emulate_focused: if g.emulate_focused.is_some() { g.emulate_focused } else { other.emulate_focused },
     }
 }
 

@@ -93,3 +93,16 @@ test "the anchor can be in any line of the inline element around both" {
     let two = "<div class=c><span style='position: relative'>one<br><i style='display: inline-block; width: 40px; height: 9px; anchor-name: --a'></i>"
     assert beside("$two<b id=x class=t style='left: anchor(right); top: 0'></b></span></div>") == "40 0 60 30"
 }
+
+test "Anchored getters expose anchor rect, fallback index, and Tree.forced_try overrides selection" {
+    let markup = "<div class=c><i class=a></i><b id=x class=t style='position-area: bottom; height: 300px; position-try-fallbacks: flip-block'></b></div>"
+    let (d, c, t) = sheet_page(ANCHOR_SHEET, markup, PAGE_VIEW)
+    let hit = (try c.select(mut d, dom.DOCUMENT, "#x", true)).ok() ?? []
+    assert !hit.is_empty()
+    let b = t.of_node[hit[0].i]
+    assert b.is_some()
+    if t.anchored.get_view(b.i) is .Some(anc) {
+        assert anc.anchor_box().is_some() && !anc.is_gone() && anc.anchor_rect().width > 0.0
+        assert anc.fallback_index() == 1
+    } else { assert false }
+}

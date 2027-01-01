@@ -126,3 +126,40 @@ test "hud_info reports element label, dimensions, rendered font, WCAG contrast, 
     assert hud.contrast != "" && hud.contrast_ok
     assert hud.role == "button" && hud.acc_name == "Submit"
 }
+
+test "SPEC-03 persistent layout overlays, box_band, and 16x16 pre-overlay eyedropper across transforms" {
+    let html = "<!doctype html><html><body style='margin:0;background:#ffffff'><div id=g style='display:grid;grid-template-columns:60px 60px;gap:8px;width:128px;height:60px;background:#eeeeee'><div>a</div><div>b</div></div><div id=f style='display:flex;gap:6px;width:120px;height:40px'><span>1</span><span>2</span></div><div id=c style='container-type:inline-size;width:120px;height:30px'>c</div><div id=s style='overflow:auto;scroll-snap-type:x mandatory;width:120px;height:30px'>s</div><div id=a style='width:80px;height:40px;margin:10px;padding:6px;border:2px solid #000;background:#ff3300'></div></body></html>"
+    for (scale, pinch) in [(1.0f32, 1.0f32), (1.5, 1.0), (2.0, 1.0), (1.0, 2.5)] {
+        let view = View { width: 800.0, height: 600.0, scale, dark: false, reduced_motion: false, touch: pinch > 1.0 }
+        let l = lab_of([("https://a.example/", html)], Opening.blank(), view)
+        l.run(5000.0)
+        l.p.show()
+        l.run(50.0)
+        let baseline = l.picture.pixels.clone()
+        let g_id = l.ov_find("#g")
+        let f_id = l.ov_find("#f")
+        let c_id = l.ov_find("#c")
+        let s_id = l.ov_find("#s")
+        let a_id = l.ov_find("#a")
+        let _ = l.ov_send(.OverlayGridOpts(GridOverlayOpts { line_numbers: true, negative_numbers: true, line_names: true, track_sizes: true, area_names: true, extend_lines: true }))
+        let _ = l.ov_send(.OverlayPinEx(OverlayPinAsk { node: g_id, kind: "grid", on: true, color: 0x3B82F6FF }))
+        let _ = l.ov_send(.OverlayPinEx(OverlayPinAsk { node: f_id, kind: "flex", on: true, color: 0 }))
+        let _ = l.ov_send(.OverlayPinEx(OverlayPinAsk { node: c_id, kind: "container", on: true, color: 0 }))
+        let _ = l.ov_send(.OverlayPinEx(OverlayPinAsk { node: s_id, kind: "scroll-snap", on: true, color: 0 }))
+        l.p.show()
+        l.run(50.0)
+        assert l.p.tools.overlay.active && l.picture.pixels != baseline
+        // Single-band box model hover.
+        let _ = l.ov_send(.OverlayBoxBand { node: a_id, band: 3 })
+        l.p.show()
+        l.run(50.0)
+        assert l.p.tools.overlay.hover_band == 3
+        // Eyedropper samples pure page color (pre-overlay 16x16 crop) and returns 9x9 RGBA grid (324 bytes).
+        let drop = l.ov_send(.OverlayEyedropper { x: 2.0, y: 2.0, pick: true, show_loupe: false })
+        assert drop.contains("\"grid\":[") && drop.contains("\"hex\":\"#")
+        let _ = l.ov_send(.Leave)
+        l.p.show()
+        l.run(50.0)
+        assert !l.p.tools.overlay.active && l.p.tools.overlay.pins.is_empty()
+    }
+}

@@ -1,0 +1,301 @@
+/// Clean-room W3C CSS Inactive-CSS diagnostics (12 categories, incl. OpenType `fvar` bounds).
+/// Zero Chromium code or tables copied; evaluates only winning (`.Counts`) claims.
+namespace css
+
+pub struct InactiveHint {
+    pub claim_index: u32
+    pub code: str
+    pub message: str
+    pub fix_hint: str
+}
+
+/// Checks winning claims in `applied` against `n`'s computed style, parent display, replacedness,
+/// and rendered variable-font `fvar` axis bounds.
+pub fn Css.diagnose_rule(
+    c: Css, d: dom.Dom, fonts: font.Fonts, n: dom.NodeId,
+    parent_display: Display, is_replaced: bool, applied: Applied,
+) -> Vec<InactiveHint> {
+    let out: Vec<InactiveHint> = []
+    if n.is_none() || n.i >= c.of_node.len() || c.of_node[n.i] == 0 { return out }
+    let s: view Style = c.style(n)
+    let disp = s.display
+    let pos = s.position
+    let is_flex = disp is .Flex | .InlineFlex
+    let is_grid = disp is .Grid | .InlineGrid
+    let is_multicol = s.column_count > 0 || s.column_width > 0.0
+    let parent_flex = parent_display is .Flex | .InlineFlex
+    let parent_grid = parent_display is .Grid | .InlineGrid
+    let is_abs = pos is .Absolute | .Fixed
+    let is_table_internal = disp is .TableRow | .TableRowGroup | .TableHeaderGroup | .TableFooterGroup | .TableColumn | .TableColumnGroup
+    let is_inline_align = disp is .Inline | .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable | .InlineItem | .TableCell | .Ruby | .RubyText
+    let face: Option<u32> = .None
+    let face_looked = false
+
+    for idx in 0..applied.claims.len() {
+        let cl: view Claim = applied.claims[idx]
+        if cl.fate != .Counts { continue }
+        let name = cl.name.ascii_lower_str()
+        if name.starts_with("--") { continue }
+        let ci = idx.to_u32()
+
+        // 1. Flex item properties
+        if name is "flex" | "flex-grow" | "flex-shrink" | "flex-basis" {
+            if !parent_flex {
+                out.push(InactiveHint {
+                    claim_index: ci,
+                    code: "flex-item-only",
+                    message: "$name only applies to flex items (direct children of a flex container).",
+                    fix_hint: "Add display: flex or display: inline-flex to the parent element.",
+                })
+            }
+            continue
+        }
+        if name is "order" | "align-self" {
+            if !parent_flex && !parent_grid {
+                out.push(InactiveHint {
+                    claim_index: ci,
+                    code: "flex-grid-item-only",
+                    message: "$name only applies to flex or grid items.",
+                    fix_hint: "Add display: flex or display: grid to the parent element.",
+                })
+            }
+            continue
+        }
+
+        // 2. Flex container properties
+        if name is "flex-direction" | "flex-wrap" | "flex-flow" | "flex-line-count" {
+            if !is_flex {
+                out.push(InactiveHint {
+                    claim_index: ci,
+                    code: "flex-container-only",
+                    message: "$name only applies to flex containers.",
+                    fix_hint: "Set display: flex or display: inline-flex on this element.",
+                })
+            }
+            continue
+        }
+
+        // 3. Grid container properties
+        if name is "grid-template-rows" | "grid-template-columns" | "grid-template-areas" | "grid-template"
+            | "grid-auto-rows" | "grid-auto-columns" | "grid-auto-flow" {
+            if !is_grid {
+                out.push(InactiveHint {
+                    claim_index: ci,
+                    code: "grid-container-only",
+                    message: "$name only applies to grid containers.",
+                    fix_hint: "Set display: grid or display: inline-grid on this element.",
+                })
+            }
+            continue
+        }
+
+        // 4. Grid item properties
+        if name is "grid-row-start" | "grid-row-end" | "grid-column-start" | "grid-column-end"
+            | "grid-row" | "grid-column" | "grid-area" {
+            if !parent_grid {
+                out.push(InactiveHint {
+                    claim_index: ci,
+                    code: "grid-item-only",
+                    message: "$name only applies to grid items (direct children of a grid container).",
+                    fix_hint: "Add display: grid or display: inline-grid to the parent element.",
+                })
+            }
+            continue
+        }
+
+        // 5. Gap properties
+        if name is "gap" | "row-gap" | "column-gap" | "grid-gap" | "grid-row-gap" | "grid-column-gap" {
+            if !is_flex && !is_grid && !is_multicol {
+                out.push(InactiveHint {
+                    claim_index: ci,
+                    code: "gap-container-only",
+                    message: "$name only applies to flex, grid, or multi-column containers.",
+                    fix_hint: "Set display: flex, display: grid, or column-count/column-width.",
+                })
+            }
+            continue
+        }
+
+        // 6. Alignment properties
+        if name is "justify-content" | "align-items" | "justify-items" {
+            if !is_flex && !is_grid {
+                out.push(InactiveHint {
+                    claim_index: ci,
+                    code: "align-container-only",
+                    message: "$name has no effect unless this element is a flex or grid container.",
+                    fix_hint: "Set display: flex or display: grid on this element.",
+                })
+            }
+            continue
+        }
+
+        // 7. Positioning offsets and z-index
+        if name is "top" | "right" | "bottom" | "left" | "inset"
+            | "inset-inline" | "inset-block" | "inset-inline-start" | "inset-inline-end"
+            | "inset-block-start" | "inset-block-end" {
+            if pos == .Static {
+                out.push(InactiveHint {
+                    claim_index: ci,
+                    code: "static-position",
+                    message: "$name has no effect on an element with position: static.",
+                    fix_hint: "Set position to relative, absolute, fixed, or sticky.",
+                })
+            }
+            continue
+        }
+        if name == "z-index" {
+            if pos == .Static && !parent_flex && !parent_grid {
+                out.push(InactiveHint {
+                    claim_index: ci,
+                    code: "static-z-index",
+                    message: "z-index has no effect on a statically positioned element outside flex or grid.",
+                    fix_hint: "Set position to relative/absolute/fixed/sticky, or make the parent flex/grid.",
+                })
+            }
+            continue
+        }
+
+        // 8. Non-replaced inline box sizing & vertical margins
+        if disp == .Inline && !is_replaced {
+            if name is "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height"
+                | "inline-size" | "block-size" | "min-inline-size" | "min-block-size"
+                | "max-inline-size" | "max-block-size" {
+                out.push(InactiveHint {
+                    claim_index: ci,
+                    code: "inline-size",
+                    message: "$name has no effect on non-replaced inline elements.",
+                    fix_hint: "Set display: inline-block or display: block.",
+                })
+                continue
+            }
+            if name is "margin-top" | "margin-bottom" | "margin-block" | "margin-block-start" | "margin-block-end" {
+                out.push(InactiveHint {
+                    claim_index: ci,
+                    code: "inline-vertical-margin",
+                    message: "$name has no effect on non-replaced inline elements.",
+                    fix_hint: "Set display: inline-block or display: block.",
+                })
+                continue
+            }
+        }
+
+        // 9. Internal table boxes
+        if is_table_internal && (name is "padding" | "padding-top" | "padding-right" | "padding-bottom" | "padding-left"
+            | "padding-inline" | "padding-block" | "padding-inline-start" | "padding-inline-end"
+            | "padding-block-start" | "padding-block-end") {
+            out.push(InactiveHint {
+                claim_index: ci,
+                code: "table-internal-padding",
+                message: "$name has no effect on internal table rows, row groups, or columns.",
+                fix_hint: "Apply padding to table cells (td/th) instead.",
+            })
+            continue
+        }
+        if (is_table_internal || disp == .TableCell) && (name is "margin" | "margin-top" | "margin-right" | "margin-bottom" | "margin-left"
+            | "margin-inline" | "margin-block" | "margin-inline-start" | "margin-inline-end"
+            | "margin-block-start" | "margin-block-end") {
+            out.push(InactiveHint {
+                claim_index: ci,
+                code: "table-internal-margin",
+                message: "$name has no effect on table cells, rows, groups, or columns.",
+                fix_hint: "Use border-spacing on the table or padding on cells instead.",
+            })
+            continue
+        }
+
+        // 10. vertical-align & float
+        if name == "vertical-align" && !is_inline_align {
+            out.push(InactiveHint {
+                claim_index: ci,
+                code: "vertical-align-block",
+                message: "vertical-align only applies to inline, inline-block, or table-cell boxes.",
+                fix_hint: "Use align-items/align-self on a flex or grid container instead.",
+            })
+            continue
+        }
+        if name == "float" {
+            let v = cl.value.trim().ascii_lower_str()
+            if v != "none" && v != "" && (is_abs || parent_flex || parent_grid) {
+                out.push(InactiveHint {
+                    claim_index: ci,
+                    code: "float-ignored",
+                    message: if is_abs { "float has no effect on absolutely or fixed positioned elements." } else { "float has no effect on flex or grid items." },
+                    fix_hint: if is_abs { "Use inset/top/left/right/bottom instead." } else { "Use order, justify-self, or margin: auto instead." },
+                })
+            }
+            continue
+        }
+
+        // 11. CSS Anchor Positioning
+        if name is "position-anchor" | "position-area" | "position-try" | "position-try-fallbacks" | "position-try-order" {
+            if !is_abs {
+                out.push(InactiveHint {
+                    claim_index: ci,
+                    code: "anchor-requires-positioned",
+                    message: "$name only applies to absolutely or fixed positioned elements.",
+                    fix_hint: "Set position: absolute or position: fixed.",
+                })
+            }
+            continue
+        }
+
+        // 12. Variable-font axis bounds (`fvar`)
+        if name == "font-variation-settings" {
+            if !face_looked {
+                face = fonts.loaded_face_for(s.standing_font())
+                face_looked = true
+            }
+            if face is .Some(fid) {
+                for (tag_id, tag_text, val) in parse_variation_pairs(cl.value) {
+                    if fonts.axis_bounds(fid, tag_id) is .Some((lo, hi)) {
+                        if val < lo || val > hi {
+                            out.push(InactiveHint {
+                                claim_index: ci,
+                                code: "axis-out-of-range",
+                                message: "Axis '$tag_text' value $val is outside the font's supported range [$lo, $hi].",
+                                fix_hint: "Clamp '$tag_text' between $lo and $hi.",
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = d
+    out
+}
+
+/// Parses bounded `"tag" num` entries from a `font-variation-settings` declaration value.
+@overflow(wrap)
+priv fn parse_variation_pairs(text: str) -> Vec<(u32, str, f32)> {
+    let out: Vec<(u32, str, f32)> = []
+    let bytes: [u8] = text
+    let i: u64 = 0
+    let n = bytes.len()
+    while i < n && out.len() < 64 {
+        while i < n && (bytes[i] is ' ' | '\t' | '\n' | '\r' | ',') { i += 1 }
+        if i >= n { break }
+        if !(bytes[i] is '"' | '\'') {
+            i += 1
+            continue
+        }
+        let q = bytes[i]
+        i += 1
+        let start = i
+        while i < n && bytes[i] != q { i += 1 }
+        if i >= n { break }
+        let tag_s = text[start..i].clone()
+        i += 1
+        while i < n && (bytes[i] is ' ' | '\t' | '\n' | '\r') { i += 1 }
+        let num_start = i
+        while i < n && (std.text.is_ascii_digit(bytes[i]) || bytes[i] is '.' | '-' | '+') { i += 1 }
+        if tag_s.len() == 4 && i > num_start {
+            let tb: [u8] = tag_s
+            let tag_id = (tb[0].to_u32() << 24) | (tb[1].to_u32() << 16) | (tb[2].to_u32() << 8) | tb[3].to_u32()
+            if (try std.num.parse_f64(text[num_start..i])).ok() is .Some(v) && v.is_finite() {
+                out.push((tag_id, tag_s, v.to_f32()))
+            }
+        }
+    }
+    out
+}
