@@ -404,7 +404,7 @@ fn Browser.arrive_child(mut b: Browser, number: u32, move m: page.In) needs { Ma
 }
 
 /// The document of a frame, or a Worker's script, begins to arrive. What was in its place before ends.
-priv fn Browser.commit_child(mut b: Browser, number: u32, address: str) needs { Machine } {
+fn Browser.commit_child(mut b: Browser, number: u32, address: str) needs { Machine } {
     let i = b.page(number) ?? return
     let .Child(parent) = b.pages[i].role else { return }
     let child = b.pages[i].child

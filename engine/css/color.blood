@@ -213,7 +213,7 @@ priv fn named_color(word: str, dark: bool) -> Option<Color> {
 
 /// All standard CSS named color identifiers (reused by autocomplete).
 pub fn named_color_names() -> Vec<str> {
-    let out: Vec<str> = [x.0 for x in NAMED]
+    let out: Vec<str> = [x.0.clone() for x in NAMED]
     out.push("transparent")
     out.push("currentcolor")
     out

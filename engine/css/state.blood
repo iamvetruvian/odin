@@ -159,7 +159,7 @@ pub fn Css.forced_states_of(c: Css, d: dom.Dom, n: dom.NodeId) -> Vec<str> {
         let bits = d.forced_states.get_cloned(n.i) ?? 0
         if bits != 0 {
             for name in FORCED_STATE_NAMES {
-                if forced_state_of_name(name) is .Some(s) && (bits & state_bit(s)) != 0 { out.push(name) }
+                if forced_state_of_name(name) is .Some(s) && (bits & state_bit(s)) != 0 { out.push(name.clone()) }
             }
         }
     }

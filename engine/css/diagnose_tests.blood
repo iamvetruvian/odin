@@ -12,7 +12,7 @@ priv fn make_doc(markup: str, sheet: str) -> (dom.Dom, Css, font.Fonts) {
     d.append(html, body)
     let st = d.new_element("style")
     d.append(html, st)
-    d.append(st, d.new_text(sheet))
+    d.append(st, d.new_text(sheet.clone()))
     if markup == "link" {
         let a = d.new_element("a")
         d.set_attr(a, "id", "t")

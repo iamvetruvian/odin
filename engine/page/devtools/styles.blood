@@ -355,7 +355,8 @@ pub fn Page.image_info_json(p: Page, _n: dom.NodeId, url: str) -> str {
         return "{\"cached\":true,\"url\":${in_quotes(resolved)},\"width\":${bmp.width},\"height\":${bmp.height},\"mime\":\"$mime\"}"
     }
     if pic.drawing is .Some(dr) {
-        return "{\"cached\":true,\"url\":${in_quotes(resolved)},\"width\":${dr.width.round().to_u32()},\"height\":${dr.height.round().to_u32()},\"mime\":\"image/svg+xml\"}"
+        let (dw, dh) = dr.size()
+        return "{\"cached\":true,\"url\":${in_quotes(resolved)},\"width\":${dw.round().to_u32()},\"height\":${dh.round().to_u32()},\"mime\":\"image/svg+xml\"}"
     }
     "{\"cached\":false,\"url\":${in_quotes(resolved)}}"
 }
@@ -387,7 +388,7 @@ priv fn resolve_css_url(base: str, raw: str) -> str {
     let t = raw.trim()
     if t.starts_with("http://") || t.starts_with("https://") || t.starts_with("data:") || t.starts_with("blob:") { return t.clone() }
     if (try url.parse(base, .None)) is .Ok(b) {
-        if (try url.parse(t, .Some(b))) is .Ok(u) { return u.text().to_owned() }
+        if (try url.parse(t, .Some(b))) is .Ok(u) { return u.text() }
     }
     t.clone()
 }

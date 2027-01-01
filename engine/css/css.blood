@@ -887,7 +887,6 @@ priv fn Css.trace_if(
     for raw_b in branches {
         let b = raw_b.trim()
         if b == "" { continue }
-        let .Some(colon) = b.find(":") else { continue }
         // Find top-level colon outside `style(...)` parentheses.
         let (p_depth, split_at) = (0u32, std.u64.MAX)
         for j in 0..b.len() {
@@ -899,14 +898,13 @@ priv fn Css.trace_if(
                 break
             }
         }
-        let _ = colon
         if split_at == std.u64.MAX { continue }
         let cond = b[..split_at].trim()
         let val = b[split_at + 1..].trim()
         let matched = cond.eq_ignore_ascii_case("else")
         if !matched && cond.ascii_lower_str().starts_with("style(") && cond.ends_with(")") {
             let sc = cond[6..cond.len() - 1].trim()
-            if sc.find(":") is .Some(sc_at) {
+            if (try sc.find(":")) is .Ok(sc_at) {
                 let lhs = sc[..sc_at].trim()
                 let rhs = sc[sc_at + 1..].trim()
                 if lhs.starts_with("--") { matched = c.variable(set, lhs).trim() == rhs }
@@ -939,7 +937,7 @@ priv fn enum_words<T: js.Builtins>() -> Vec<str> { [kebab(T.name(i)) for i in 0.
 
 priv fn push_cand(prefix: str, w: str, mut seen: Set<str>, mut out: Vec<str>, cap: u64) {
     if (prefix == "" || w.ascii_lower_str().starts_with(prefix)) && seen.insert(w.clone()) && out.len() < cap {
-        out.push(w)
+        out.push(w.clone())
     }
 }
 

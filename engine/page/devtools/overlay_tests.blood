@@ -1,14 +1,14 @@
 /// Native Blood overlay pixel, coordinate-transform, HUD, and compositor-guard tests (`SPEC-02`).
 namespace page
 
-priv fn Lab.ov_send(mut l: Lab, move ask: ToolsAsk) -> str {
+fn Lab.ov_send(mut l: Lab, move ask: ToolsAsk) -> str {
     l.tools = []
     l.p.hear(.Tools { id: 31, ask: move ask }, l.now)
     l.run(5000.0)
     if !l.tools.is_empty() { l.tools[l.tools.len() - 1].1.clone() } else { "" }
 }
 
-priv fn Lab.ov_find(mut l: Lab, sel: str) -> str {
+fn Lab.ov_find(mut l: Lab, sel: str) -> str {
     let raw = l.ov_send(.Find { text: sel.clone(), back: false })
     let v = (try std.json.Value.parse(raw)).ok() ?? return ""
     ((v.get("node") ?? std.json.Value.Null).as_str() ?? "").clone()

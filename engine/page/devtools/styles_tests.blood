@@ -40,7 +40,7 @@ test "Styles Pro supports live edits, .cls, :hov emulate_focused, box-side edit,
     let bad_side = l.ov_send(.StyleSetBoxSide { node: t_id.clone(), prop: "background", value: "red" })
     assert bad_side.contains("\"ok\":false")
     // Emulate focused page prevents blur when real focus drops.
-    l.p.dress(Costume { emulate_focused: true, ..l.p.opening.costume.clone() })
+    l.p.hear(.Dress(Costume { emulate_focused: true, ..l.p.opening.costume.clone() }), l.now)
     l.p.hear(.Focused(false), l.now)
     l.run(10.0)
     assert l.p.focused && l.p.emulate_focused
