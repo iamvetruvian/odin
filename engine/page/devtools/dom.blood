@@ -93,7 +93,7 @@ priv fn Page.inner_rows(p: Page, n: dom.NodeId) -> Vec<(dom.NodeId, RowKind, u32
     if x.content.is_some() { out.push((x.content, .Node, 0)) }
     let is_element = x.kind == .Element
     if is_element && p.frame_in(n).is_some() { out.push((n, .Frame, 0)) }
-    if is_element && p.css.pseudo(n, .Marker).is_some() { out.push((n, .Marker, 0)) }
+    if is_element && p.css.pseudo(n, .Marker).is_some() && p.css.dressed_parts(n).contains(.Marker) { out.push((n, .Marker, 0)) }
     if is_element && p.css.pseudo(n, .Before).is_some() { out.push((n, .Before, 0)) }
     let c = x.first
     while c.is_some() {

@@ -24,6 +24,11 @@ priv fn Lab.dt_find(mut l: Lab, sel: str) -> str {
     ((v.get("node") ?? std.json.Value.Null).as_str() ?? "").clone()
 }
 
+priv fn Lab.dt_find_all_count(mut l: Lab, text: str) -> u64 {
+    let raw = l.dt_send(.DomFindAll { text: text.clone() })
+    if (try std.json.Value.parse(raw)).ok() is .Some(v) && v.get_view("nodes") is .Some(arr) && arr.is_array() { arr.len() } else { 0 }
+}
+
 test "virtual rows expose #top-layer, #adopted-style-sheets, pseudos, and truncated attribute expansion" {
     let long_val = "x".repeat(420)
     let html = "<!doctype html><html><body><style>li::marker{color:red}p.ps::before{content:'a'}p.ps::after{content:'b'}</style><p class=ps data-big='$long_val'>hello</p><ul><li>one</li></ul><dialog id=dlg>modal</dialog><div id=pop popover>tip</div><div id=host></div><script>const s = new CSSStyleSheet(); s.replaceSync('p { color: green }'); document.adoptedStyleSheets = [s];const sr = document.getElementById('host').attachShadow({mode:'open'});const ss = new CSSStyleSheet(); ss.replaceSync('span { color: blue }'); sr.adoptedStyleSheets = [ss];sr.innerHTML = '<span>in shadow</span>';document.getElementById('dlg').showModal();document.getElementById('pop').showPopover();</script></body></html>"
@@ -158,14 +163,10 @@ test "DomForcePopover resists light-dismiss and resets cleanly on Leave" {
 test "cross-root XPath, CSS, and text search pierce open/closed ShadowRoot and template, safely handling malformed XPath" {
     let html = "<!doctype html><html><body><p class=hit>needle-light</p><div id=o></div><div id=c></div><template id=tp><span class=hit>needle-tpl</span></template><script>document.getElementById('o').attachShadow({mode:'open'}).innerHTML='<span class=hit>needle-open</span>';document.getElementById('c').attachShadow({mode:'closed'}).innerHTML='<span class=hit>needle-closed</span>';</script></body></html>"
     let l = played(html)
-    let css_all = l.dt_send(.DomFindAll { text: ".hit" })
-    assert css_all.contains("\"total\":4")
-    let xp_all = l.dt_send(.DomFindAll { text: "//span[@class='hit']" })
-    assert xp_all.contains("\"total\":3")
-    let txt_all = l.dt_send(.DomFindAll { text: "needle-" })
-    assert txt_all.contains("\"total\":4")
-    let bad = l.dt_send(.DomFindAll { text: "//div[@@invalid(" })
-    assert bad.contains("\"total\":0")
+    assert l.dt_find_all_count(".hit") == 4
+    assert l.dt_find_all_count("//span[@class='hit']") == 3
+    assert l.dt_find_all_count("needle-") == 4
+    assert l.dt_find_all_count("//div[@@invalid(") == 0
 }
 
 test "all 7 Copy formats, $0-$4 pick history, and tempN global storage work accurately" {
