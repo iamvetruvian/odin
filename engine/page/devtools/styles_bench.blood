@@ -35,7 +35,8 @@ pub fn bench_devtools_styles_500_rules(mut b: std.perf.Bencher) -> u64 {
 /// Paints persistent Grid + Subgrid + multi-line Flex + Anchor overlays in one frame.
 /// Hard SLA: `<= 500,000 ns` (0.5 ms).
 pub fn bench_devtools_layout_overlay_paint(mut b: std.perf.Bencher) -> u64 {
-    let html = """<!doctype html><html><head><style>
+    let html = """
+    <!doctype html><html><head><style>
     body{margin:0}
     #g{display:grid;grid-template-columns:[start] repeat(6, 1fr) [end];grid-template-rows:repeat(6, 28px);gap:4px;grid-template-areas:"a a b b c c" "a a b b c c";width:480px}
     #sub{grid-column:1 / span 3;display:grid;grid-template-columns:subgrid}
@@ -47,7 +48,8 @@ pub fn bench_devtools_layout_overlay_paint(mut b: std.perf.Bencher) -> u64 {
     <div id=g><div id=sub><div>1</div><div>2</div><div>3</div></div><div>x</div><div>y</div><div>z</div></div>
     <div id=f><span>1</span><span>2</span><span>3</span><span>4</span></div>
     <div id=anc>anchor</div><div id=tip>tip</div>
-    </body></html>"""
+    </body></html>
+    """
     let p = Page.new()
     let view = View { width: 800.0, height: 600.0, scale: 1.0, dark: false, reduced_motion: false, touch: false }
     p.hear(.Start { view, seed: [1, 2, 3], picture: .Frames, around: .None }, 1.0e12)

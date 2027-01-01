@@ -36,7 +36,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: (sudo fallocate -l 20G /mnt/room || sudo fallocate -l 12G /mnt/room) && sudo chmod 600 /mnt/room && sudo mkswap -q /mnt/room && sudo swapon /mnt/room && sudo sysctl -w vm.swappiness=10
+      - run: |
+          avail_mb=$(df -Pm /mnt | awk 'NR==2{print $4}')
+          free_mb=$((avail_mb - 10240))
+          if [ "$free_mb" -ge 4096 ]; then
+            swap_gb=$((free_mb / 1024))
+            [ "$swap_gb" -gt 20 ] && swap_gb=20
+            echo "Allocating ${swap_gb}G swapfile (${avail_mb}M available on /mnt)"
+            sudo fallocate -l "${swap_gb}G" /mnt/room && sudo chmod 600 /mnt/room && sudo mkswap -q /mnt/room && sudo swapon /mnt/room && sudo sysctl -w vm.swappiness=10
+          else
+            echo "Skipping swapfile (${avail_mb}M available on /mnt)"
+          fi
       - uses: actions/cache@v4
         with:
           path: ~/.cache/blood
@@ -80,7 +90,17 @@ jobs:
         with:
           persist-credentials: false
       # The compiler and full page.Page tests can take more than the 16 GB of these machines at one moment.
-      - run: (sudo fallocate -l 20G /mnt/room || sudo fallocate -l 12G /mnt/room) && sudo chmod 600 /mnt/room && sudo mkswap -q /mnt/room && sudo swapon /mnt/room && sudo sysctl -w vm.swappiness=10
+      - run: |
+          avail_mb=$(df -Pm /mnt | awk 'NR==2{print $4}')
+          free_mb=$((avail_mb - 10240))
+          if [ "$free_mb" -ge 4096 ]; then
+            swap_gb=$((free_mb / 1024))
+            [ "$swap_gb" -gt 20 ] && swap_gb=20
+            echo "Allocating ${swap_gb}G swapfile (${avail_mb}M available on /mnt)"
+            sudo fallocate -l "${swap_gb}G" /mnt/room && sudo chmod 600 /mnt/room && sudo mkswap -q /mnt/room && sudo swapon /mnt/room && sudo sysctl -w vm.swappiness=10
+          else
+            echo "Skipping swapfile (${avail_mb}M available on /mnt)"
+          fi
       - uses: actions/cache@v4
         with:
           path: ~/.cache/blood
@@ -100,7 +120,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: (sudo fallocate -l 20G /mnt/room || sudo fallocate -l 12G /mnt/room) && sudo chmod 600 /mnt/room && sudo mkswap -q /mnt/room && sudo swapon /mnt/room && sudo sysctl -w vm.swappiness=10
+      - run: |
+          avail_mb=$(df -Pm /mnt | awk 'NR==2{print $4}')
+          free_mb=$((avail_mb - 10240))
+          if [ "$free_mb" -ge 4096 ]; then
+            swap_gb=$((free_mb / 1024))
+            [ "$swap_gb" -gt 20 ] && swap_gb=20
+            echo "Allocating ${swap_gb}G swapfile (${avail_mb}M available on /mnt)"
+            sudo fallocate -l "${swap_gb}G" /mnt/room && sudo chmod 600 /mnt/room && sudo mkswap -q /mnt/room && sudo swapon /mnt/room && sudo sysctl -w vm.swappiness=10
+          else
+            echo "Skipping swapfile (${avail_mb}M available on /mnt)"
+          fi
       - uses: actions/cache@v4
         with:
           path: ~/.cache/blood
