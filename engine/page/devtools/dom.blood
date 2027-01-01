@@ -194,8 +194,8 @@ priv fn in_row(text: str) -> str { in_quotes(cut(std.text.join(cut(text.clone(),
 
 /// Formats a `Dom.curtain` pseudo-element node back into `::view-transition*`.
 priv fn Page.vt_label(p: Page, n: dom.NodeId) -> str {
-    let raw = p.dom.words.text(p.dom.nodes[n.i].name)
-    let trimmed = if raw.starts_with(" ") { raw[1..] } else { raw.to_owned() }
+    let raw = p.dom.words.text(p.dom.nodes[n.i].name).to_owned()
+    let trimmed = if raw.starts_with(" ") { raw[1..].clone() } else { raw }
     let base = if trimmed.starts_with("::") { trimmed } else { "::$trimmed" }
     let id_w = p.dom.nodes[n.i].id
     if id_w != dom.NO_WORD {
@@ -801,7 +801,10 @@ fn Page.apply_dom_mutate(mut p: Page, move op: DomMutateOp) -> ToolsReply {
             match try web.set_attr_one(mut p, n, old_name, name, value) {
                 .Ok(true) => {
                     let after = web.source_of(p, n)
-                    if !path.is_empty() && before != after { p.push_undo(.Attrs { path, before, after }, before.len() + after.len() + path.len() * 4) }
+                    if !path.is_empty() && before != after {
+                        let sz = before.len() + after.len() + path.len() * 4
+                        p.push_undo(.Attrs { path, before, after }, sz)
+                    }
                     p.mutate_reply(n)
                 }
                 .Ok(false) => .Err("Invalid attribute name")
@@ -816,7 +819,10 @@ fn Page.apply_dom_mutate(mut p: Page, move op: DomMutateOp) -> ToolsReply {
             match try web.remove_attr_one(mut p, n, name) {
                 .Ok(true) => {
                     let after = web.source_of(p, n)
-                    if !path.is_empty() { p.push_undo(.Attrs { path, before, after }, before.len() + after.len() + path.len() * 4) }
+                    if !path.is_empty() {
+                        let sz = before.len() + after.len() + path.len() * 4
+                        p.push_undo(.Attrs { path, before, after }, sz)
+                    }
                     p.mutate_reply(n)
                 }
                 .Ok(false) => p.mutate_reply(n)
@@ -830,7 +836,10 @@ fn Page.apply_dom_mutate(mut p: Page, move op: DomMutateOp) -> ToolsReply {
             let before = p.dom.nodes[n.i].text.clone()
             let path = p.dom_path_of(n)
             if (try web.set_source(mut p, n, text.clone())) is .Err(e) { return .Err(web.inspect(mut p, e.value)) }
-            if !path.is_empty() && before != text { p.push_undo(.Text { path, before, after: text }, before.len() + text.len() + path.len() * 4) }
+            if !path.is_empty() && before != text {
+                let sz = before.len() + text.len() + path.len() * 4
+                p.push_undo(.Text { path, before, after: text }, sz)
+            }
             p.mutate_reply(n)
         }
         .SetHtml { node, html } => {
@@ -845,7 +854,8 @@ fn Page.apply_dom_mutate(mut p: Page, move op: DomMutateOp) -> ToolsReply {
             match try web.set_outer_html(mut p, n, html.clone()) {
                 .Ok(inserted) => {
                     if !parent_path.is_empty() {
-                        p.push_undo(.Replace { parent: parent_path, index: idx, before_html, after_count: inserted.len().to_u32(), after_html: html.clone() }, before_html.len() + html.len() + parent_path.len() * 4)
+                        let sz = before_html.len() + html.len() + parent_path.len() * 4
+                        p.push_undo(.Replace { parent: parent_path, index: idx, before_html, after_count: inserted.len().to_u32(), after_html: html.clone() }, sz)
                     }
                     p.mutate_reply(inserted.get_cloned(0) ?? parent)
                 }
@@ -860,7 +870,10 @@ fn Page.apply_dom_mutate(mut p: Page, move op: DomMutateOp) -> ToolsReply {
             match try web.rename_tag(mut p, n, tag.clone()) {
                 .Ok(.Some(renamed)) => {
                     let after = p.dom.full_name(renamed)
-                    if !path.is_empty() && before != after { p.push_undo(.Tag { path, before, after }, before.len() + after.len() + path.len() * 4) }
+                    if !path.is_empty() && before != after {
+                        let sz = before.len() + after.len() + path.len() * 4
+                        p.push_undo(.Tag { path, before, after }, sz)
+                    }
                     p.mutate_reply(renamed)
                 }
                 .Ok(.None) => .Err("Cannot rename tag")
@@ -881,7 +894,8 @@ fn Page.apply_dom_mutate(mut p: Page, move op: DomMutateOp) -> ToolsReply {
                 .Ok(true) => {
                     let to_index = p.child_index(par, n)
                     if !from_parent.is_empty() && !to_parent.is_empty() {
-                        p.push_undo(.Move { from_parent, from_index, to_parent, to_index }, (from_parent.len() + to_parent.len()) * 4 + 16)
+                        let sz = (from_parent.len() + to_parent.len()) * 4 + 16
+                        p.push_undo(.Move { from_parent, from_index, to_parent, to_index }, sz)
                     }
                     p.mutate_reply(n)
                 }
@@ -899,7 +913,10 @@ fn Page.apply_dom_mutate(mut p: Page, move op: DomMutateOp) -> ToolsReply {
             let html = htm.serialize(p.dom, n, true)
             match try web.remove_dom_node(mut p, n) {
                 .Ok(true) => {
-                    if !parent_path.is_empty() { p.push_undo(.Remove { parent: parent_path, index: idx, html }, html.len() + parent_path.len() * 4) }
+                    if !parent_path.is_empty() {
+                        let sz = html.len() + parent_path.len() * 4
+                        p.push_undo(.Remove { parent: parent_path, index: idx, html }, sz)
+                    }
                     p.mutate_reply(parent)
                 }
                 .Ok(false) => .Err("Cannot remove node")
@@ -916,7 +933,10 @@ fn Page.apply_dom_mutate(mut p: Page, move op: DomMutateOp) -> ToolsReply {
             match try web.duplicate_dom_node(mut p, n) {
                 .Ok(copy) if copy.is_some() => {
                     let html = htm.serialize(p.dom, copy, true)
-                    if !parent_path.is_empty() { p.push_undo(.Insert { parent: parent_path, index: idx, count: 1, html }, html.len() + parent_path.len() * 4) }
+                    if !parent_path.is_empty() {
+                        let sz = html.len() + parent_path.len() * 4
+                        p.push_undo(.Insert { parent: parent_path, index: idx, count: 1, html }, sz)
+                    }
                     p.mutate_reply(copy)
                 }
                 .Ok(_) => .Err("Cannot duplicate node")
@@ -933,7 +953,8 @@ fn Page.apply_dom_mutate(mut p: Page, move op: DomMutateOp) -> ToolsReply {
             match try web.paste_html(mut p, par, bef, html.clone()) {
                 .Ok(inserted) => {
                     if !parent_path.is_empty() && !inserted.is_empty() {
-                        p.push_undo(.Insert { parent: parent_path, index: idx, count: inserted.len().to_u32(), html: html.clone() }, html.len() + parent_path.len() * 4)
+                        let sz = html.len() + parent_path.len() * 4
+                        p.push_undo(.Insert { parent: parent_path, index: idx, count: inserted.len().to_u32(), html: html.clone() }, sz)
                     }
                     p.mutate_reply(inserted.get_cloned(0) ?? par)
                 }
