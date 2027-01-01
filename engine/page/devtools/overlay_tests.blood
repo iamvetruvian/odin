@@ -93,6 +93,7 @@ test "area marquee and persistent container pins obey Shown(false), OverlayClear
     assert !l.p.tools.overlay.pins.is_empty() && l.p.tools.overlay.active
     let _ = l.ov_send(.Leave)
     assert !l.p.tools.overlay.active && l.p.tools.overlay.pins.is_empty()
+    l.p.hear(.Shown(true), l.now)
     l.p.show()
     l.run(50.0)
     assert l.picture.pixels == baseline

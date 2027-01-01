@@ -1348,8 +1348,8 @@ test "the interface delegates Inspect to ui.tools.inspect, retires legacy #marks
     assert wrong == "" && asked.any({ x => x.contains("ui.tools.glass_event") })
     assert INTERFACE.contains("ui.tools.inspect") && !INTERFACE.contains("open_tools")
     // Area drag mode emits drag_move and drag_end with x0, y0, x, y.
-    let (drag_asked, drag_wrong, _) = interface_told([state, "{\"name\":\"tools_glass\",\"data\":{\"on\":true,\"tab\":4,\"mode\":\"area\"}}"], [], [(10.0, 20.0), (80.0, 90.0)], 500.0)
-    assert drag_wrong == "" && drag_asked.any({ x => x.contains("\"drag_move\"") && x.contains("\"x0\":10") }) && drag_asked.any({ x => x.contains("\"drag_end\"") && x.contains("\"x\":80") })
+    let (drag_asked, drag_wrong, _) = interface_told([state, "{\"name\":\"tools_glass\",\"data\":{\"on\":true,\"tab\":4,\"mode\":\"area\"}}"], [], [(120.0, 200.0), (200.0, 280.0)], 500.0, "", 0)
+    assert drag_wrong == "" && drag_asked.any({ x => x.contains("\"drag_move\"") && x.contains("\"x0\":120") }) && drag_asked.any({ x => x.contains("\"drag_end\"") && x.contains("\"x\":200") })
 }
 
 test "Elements Pro UI renders adorners, breadcrumbs, Copy submenu, search, hide, undo/redo, store global, and glass overlay RPCs" {
@@ -1359,7 +1359,7 @@ test "Elements Pro UI renders adorners, breadcrumbs, Copy submenu, search, hide,
     let store_reply = quote("{\"name\":\"temp1\",\"text\":\"div#box\"}")
     let attach = "{\"name\":\"tools.attach\",\"data\":{\"tab\":4,\"panel\":\"elements\",\"dock\":\"right\"}}"
     let (asked, loaded, wrong, shows) = devtools_told(
-        [attach, "{\"name\":\"tools.glass\",\"data\":{\"kind\":\"move\",\"tab\":4,\"x\":10,\"y\":12}}", "{\"name\":\"tools.glass\",\"data\":{\"kind\":\"drag_move\",\"tab\":4,\"x0\":5,\"y0\":6,\"x\":45,\"y\":56}}"],
+        [attach, "{\"name\":\"tools.glass\",\"data\":{\"kind\":\"move\",\"tab\":4,\"x\":10,\"y\":12}}", "{\"name\":\"tools.glass\",\"data\":{\"kind\":\"drag_move\",\"tab\":4,\"x0\":5,\"y0\":6,\"x\":45,\"y\":56}}", "{\"name\":\"tools.glass\",\"data\":{\"kind\":\"click\",\"tab\":4,\"x\":10,\"y\":12}}"],
         [],
         [
             ("\"tools.dom.rows\"", rows_reply),

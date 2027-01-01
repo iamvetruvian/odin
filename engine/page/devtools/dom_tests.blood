@@ -33,6 +33,7 @@ test "virtual rows expose #top-layer, #adopted-style-sheets, pseudos, and trunca
     assert rows_json.contains("\"name\":\"#adopted-style-sheets\"")
     // Expand virtual containers and inspect contents.
     let _ = l.dt_send(.Open { node: "top-layer", on: true, deep: false })
+    let _ = l.dt_send(.Open { node: "adopted:1.0", on: true, deep: false })
     let body_id = l.dt_find("body")
     let _ = l.dt_send(.Open { node: body_id, on: true, deep: true })
     let expanded = l.dt_send(.Rows { from: 0, many: 500 })
@@ -70,7 +71,8 @@ test "DOM mutations, 50-entry/4 MiB undo-redo, same-parent move, cycle guard, sh
     assert l.eval("document.getElementById('box').getAttribute('data-k')") == "null"
     let _ = l.dt_send(.DomMutate(.SetAttrs { node: box.clone(), text: "id=\"box\" class=\"new\"" }))
     assert l.eval("document.getElementById('box').className") == "\"new\""
-    let _ = l.dt_send(.DomMutate(.SetText { node: box.clone(), text: "updated" }))
+    let box_txt = web.node_called(l.p, l.p.dom.nodes[l.p.node_called(box).i].first)
+    let _ = l.dt_send(.DomMutate(.SetText { node: box_txt, text: "updated" }))
     assert l.eval("document.getElementById('box').textContent") == "\"updated\""
     let _ = l.dt_send(.DomMutate(.Duplicate { node: box.clone() }))
     assert l.eval("document.querySelectorAll('#box').length") == "2"
@@ -142,7 +144,7 @@ test "DomHide beats inline !important, stays invisible to page JS, surfaces insp
 }
 
 test "DomForcePopover resists light-dismiss and resets cleanly on Leave" {
-    let l = played("<!doctype html><html><body><div id=p popover>menu</div><button id=out>out</button></body></html>")
+    let l = played("<!doctype html><html><body><div id=p popover style='position:fixed;top:0;left:0'>menu</div><button id=out style='position:fixed;top:200px;left:200px'>out</button></body></html>")
     let po = l.dt_find("#p")
     let _ = l.dt_send(.DomForcePopover { node: po, on: true })
     assert l.eval("document.getElementById('p').matches(':popover-open')") == "true"

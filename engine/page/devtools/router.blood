@@ -190,7 +190,7 @@ fn Page.tools_ask(mut p: Page, id: u32, ask: ToolsAsk) {
             p.out.push(.Tools { id, reply: .Json(told) })
         }
         .DomMutate(op) => {
-            let reply = p.apply_dom_mutate(op)
+            let reply = p.apply_dom_mutate(op.clone())
             p.out.push(.Tools { id, reply })
         }
         .DomOuterHtml(node) => {
@@ -297,7 +297,7 @@ fn Page.tools_ask(mut p: Page, id: u32, ask: ToolsAsk) {
         .OverlayHud { x, y, w, h, hud } => {
             p.tools.overlay.hover_node = dom.NONE
             p.tools.overlay.area_marquee = .None
-            p.tools.overlay.foreign_hud = .Some((paint.Rect { x, y, w, h }, hud))
+            p.tools.overlay.foreign_hud = .Some((paint.Rect { x, y, w, h }, hud.clone()))
             p.tools.overlay.recompute_active()
             p.note_overlay_dirty(.None)
             p.out.push(.Tools { id, reply: .Ok })
