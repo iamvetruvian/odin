@@ -271,9 +271,13 @@ test "Tree.flexes stays empty when record_flex is false and captures exact lines
     assert off.flexes.is_empty()
     let on = flex_record_run(true)
     assert on.flexes.len() == 1
-    if on.flexes.get_view(1) is .Some(fi) {
+    let root_i = on.boxes[PAGE.i].node.i
+    if on.flexes.get_view(root_i) is .Some(fi) {
         assert fi.row && fi.lines.len() == 1 && fi.lines[0].items.len() == 2
-        // Trailing gap after the last item must NOT appear in free_gaps.
+        assert fi.lines[0].items[0].0 == 0.0 && fi.lines[0].items[0].1 == 40.0
+        assert fi.lines[0].items[1].0 == 50.0 && fi.lines[0].items[1].1 == 100.0
+        // `free_gaps` includes trailing free space (100.0..200.0) for overlay shading; authored column_gap (40.0..50.0) is excluded.
         assert fi.lines[0].free_gaps.len() == 1
+        assert fi.lines[0].free_gaps[0].0 == 100.0 && fi.lines[0].free_gaps[0].1 == 200.0
     } else { assert false }
 }

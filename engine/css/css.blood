@@ -804,11 +804,11 @@ priv fn Css.trace_var(
 ) -> (str, bool) {
     let (name, fallback) = split_top_comma(inner)
     if !name.starts_with("--") {
-        if steps.len() < 32 { steps.push(TraceStep { expr: whole, resolved: "", source: "invalid var()", ok: false }) }
+        if steps.len() < 32 { steps.push(TraceStep { expr: whole.clone(), resolved: "", source: "invalid var()", ok: false }) }
         return ("", false)
     }
     if seen.contains(name) {
-        if steps.len() < 32 { steps.push(TraceStep { expr: whole, resolved: "", source: "cycle", ok: false }) }
+        if steps.len() < 32 { steps.push(TraceStep { expr: whole.clone(), resolved: "", source: "cycle", ok: false }) }
         return ("", false)
     }
     let val = c.variable(set, name)
@@ -816,15 +816,15 @@ priv fn Css.trace_var(
         seen.push(name.clone())
         let (exp, ok) = c.trace_expand(d, n, set, val.trim(), mut seen, mut steps, depth + 1)
         let _ = seen.try_pop()
-        if steps.len() < 32 { steps.push(TraceStep { expr: whole, resolved: exp.clone(), source: "custom property $name", ok }) }
+        if steps.len() < 32 { steps.push(TraceStep { expr: whole.clone(), resolved: exp.clone(), source: "custom property $name", ok }) }
         return (exp, ok)
     }
     if fallback is .Some(fb) {
         let (exp, ok) = c.trace_expand(d, n, set, fb, mut seen, mut steps, depth + 1)
-        if steps.len() < 32 { steps.push(TraceStep { expr: whole, resolved: exp.clone(), source: "fallback", ok }) }
+        if steps.len() < 32 { steps.push(TraceStep { expr: whole.clone(), resolved: exp.clone(), source: "fallback", ok }) }
         return (exp, ok)
     }
-    if steps.len() < 32 { steps.push(TraceStep { expr: whole, resolved: "", source: "undefined", ok: false }) }
+    if steps.len() < 32 { steps.push(TraceStep { expr: whole.clone(), resolved: "", source: "undefined", ok: false }) }
     ("", false)
 }
 
@@ -834,15 +834,15 @@ priv fn Css.trace_env(
 ) -> (str, bool) {
     let (name, fallback) = split_top_comma(inner)
     if is_inset(name.ascii_lower_str()) {
-        if steps.len() < 32 { steps.push(TraceStep { expr: whole, resolved: "0px", source: "env($name)", ok: true }) }
+        if steps.len() < 32 { steps.push(TraceStep { expr: whole.clone(), resolved: "0px", source: "env($name)", ok: true }) }
         return ("0px", true)
     }
     if fallback is .Some(fb) {
         let (exp, ok) = c.trace_expand(d, n, set, fb, mut seen, mut steps, depth + 1)
-        if steps.len() < 32 { steps.push(TraceStep { expr: whole, resolved: exp.clone(), source: "env fallback", ok }) }
+        if steps.len() < 32 { steps.push(TraceStep { expr: whole.clone(), resolved: exp.clone(), source: "env fallback", ok }) }
         return (exp, ok)
     }
-    if steps.len() < 32 { steps.push(TraceStep { expr: whole, resolved: "", source: "undefined env()", ok: false }) }
+    if steps.len() < 32 { steps.push(TraceStep { expr: whole.clone(), resolved: "", source: "undefined env()", ok: false }) }
     ("", false)
 }
 
@@ -853,7 +853,7 @@ priv fn Css.trace_attr(
     let (spec, fallback) = split_top_comma(inner)
     let parts = spec.split_whitespace()
     if parts.is_empty() {
-        if steps.len() < 32 { steps.push(TraceStep { expr: whole, resolved: "", source: "invalid attr()", ok: false }) }
+        if steps.len() < 32 { steps.push(TraceStep { expr: whole.clone(), resolved: "", source: "invalid attr()", ok: false }) }
         return ("", false)
     }
     let attr_name = parts[0].clone()
@@ -867,15 +867,15 @@ priv fn Css.trace_attr(
         } else {
             "${raw_val.trim()}$unit"
         }
-        if steps.len() < 32 { steps.push(TraceStep { expr: whole, resolved: res.clone(), source: "attr($attr_name)", ok: true }) }
+        if steps.len() < 32 { steps.push(TraceStep { expr: whole.clone(), resolved: res.clone(), source: "attr($attr_name)", ok: true }) }
         return (res, true)
     }
     if fallback is .Some(fb) {
         let (exp, ok) = c.trace_expand(d, n, set, fb, mut seen, mut steps, depth + 1)
-        if steps.len() < 32 { steps.push(TraceStep { expr: whole, resolved: exp.clone(), source: "attr fallback", ok }) }
+        if steps.len() < 32 { steps.push(TraceStep { expr: whole.clone(), resolved: exp.clone(), source: "attr fallback", ok }) }
         return (exp, ok)
     }
-    if steps.len() < 32 { steps.push(TraceStep { expr: whole, resolved: "", source: "missing attribute $attr_name", ok: false }) }
+    if steps.len() < 32 { steps.push(TraceStep { expr: whole.clone(), resolved: "", source: "missing attribute $attr_name", ok: false }) }
     ("", false)
 }
 
@@ -912,11 +912,11 @@ priv fn Css.trace_if(
         }
         if matched {
             let (exp, ok) = c.trace_expand(d, n, set, val, mut seen, mut steps, depth + 1)
-            if steps.len() < 32 { steps.push(TraceStep { expr: whole, resolved: exp.clone(), source: "if($cond)", ok }) }
+            if steps.len() < 32 { steps.push(TraceStep { expr: whole.clone(), resolved: exp.clone(), source: "if($cond)", ok }) }
             return (exp, ok)
         }
     }
-    if steps.len() < 32 { steps.push(TraceStep { expr: whole, resolved: "", source: "no matching if() branch", ok: false }) }
+    if steps.len() < 32 { steps.push(TraceStep { expr: whole.clone(), resolved: "", source: "no matching if() branch", ok: false }) }
     ("", false)
 }
 
