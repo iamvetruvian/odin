@@ -757,7 +757,12 @@ priv fn set_rule_head(mut p: page.Page, i: u32, r: u32, text: str) -> bool {
     k.sheets[i] = move s
     if ok && has_inner { k.read_selectors(p.css, mut p.dom) }
     p.css.cascade = move k
-    if ok && kind == .Media { let _ = p.css.cascade.check_view(mut p.css, p.viewport()) }
+    if ok && kind == .Media {
+        let vp = p.viewport()
+        let k2 = std.mem.replace(mut p.css.cascade, css.Cascade.new())
+        let _ = k2.check_view(mut p.css, vp)
+        p.css.cascade = move k2
+    }
     ok
 }
 

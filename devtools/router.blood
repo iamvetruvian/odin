@@ -240,7 +240,7 @@ priv fn Browser.ask_tools_rpc(mut b: Browser, run: u32, window: u32, name: str, 
         "tools.styles.emulate_quick" => {
             let t = b.check_tools_tab(window, p.count("tab"))?
             let key = p.text("key") ?? ""
-            let val = p.all.get("value")
+            let val = (try p.all.get("value")).ok()
             b.apply_emulate_quick(t, key, val)
             return b.told(run, "{\"result\":{\"ok\":true,\"overrides\":${b.overrides_json(t)}}}")
         }
@@ -947,7 +947,7 @@ priv fn Browser.finish_layout_containers_sub(mut b: Browser, sub_id: u32, reply:
         for fi in 0..b.tools_layout_containers[pi].frames.len() {
             if b.tools_layout_containers[pi].frames[fi].0 != sub_id { continue }
             let raw = match reply {
-                .Json(txt) if (try std.json.Value.parse(txt)).ok().is_some() => txt.clone()
+                .Json(txt) => if (try std.json.Value.parse(txt)).ok().is_some() { txt.clone() } else { "{}" }
                 _ => "{}"
             }
             b.tools_layout_containers[pi].frames[fi].3 = true

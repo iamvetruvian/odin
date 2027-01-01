@@ -128,7 +128,10 @@ fn Page.tools_ask(mut p: Page, id: u32, ask: ToolsAsk) {
     match ask {
         .Leave => {
             p.css.clear_inspector_hidden(mut p.dom)
-            p.css.clear_forced_states(mut p.dom)
+            if !p.dom.forced_states.is_empty() {
+                p.css.cascade.changed = true
+                p.dom.clear_forced_states()
+            }
             p.css.clear_forced_starting(mut p.dom)
             let keep_insp = p.tools.keep_inspector_rules
             if !keep_insp { p.css.clear_inspector_sheets(mut p.dom) }
