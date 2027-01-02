@@ -411,6 +411,8 @@ priv fn as_far(p: page.Page, n: dom.NodeId, turned: f64, from: f32, to: f32) -> 
 
 /// The fingers moved `n` by so much at `t`, or what is there now has to be all of it. Answers whether it can go that way.
 priv fn follow_hand(mut p: page.Page, n: dom.NodeId, node: dom.NodeId, t: f64, by: (f32, f32)) -> bool {
+    // Under a driver each turn asks all that is below the mouse anew. What the last one scrolls gets the rest of its way before that.
+    if p.web.glides.hand.node != node { follow_on(mut p, std.f64.INFINITY) }
     let now = user_place(p, n)
     let h = std.mem.replace(mut p.web.glides.hand, no_fingers())
     if h.node != node { h = Fingers { node, to: now, put: now } }
@@ -446,10 +448,10 @@ priv fn Fingers.place(h: Fingers, t: f64) -> (f32, f32) {
     (x, y)
 }
 
-/// Takes what the fingers move a frame further.
-priv fn follow_on(mut p: page.Page) {
+/// Takes what the fingers move to where it is at `t`.
+priv fn follow_on(mut p: page.Page, t: f64) {
     if p.web.glides.hand.moves.is_empty() { return }
-    let (h, t) = (std.mem.replace(mut p.web.glides.hand, no_fingers()), p.screen.time)
+    let h = std.mem.replace(mut p.web.glides.hand, no_fingers())
     let n = if h.node == p.dom.html() { page_scroller(p.dom) } else { h.node }
     if n.is_none() || h.node != p.dom.html() && box_of(p, n).is_none() { return }
     h.to = h.moved(user_place(p, n))
@@ -498,15 +500,24 @@ pub fn look_at_rest(mut p: page.Page) -> bool {
     p.web.input.rested = (p.web.input.x, p.web.input.y, p.dom.hover)
     let n = would_roll(p)
     p.web.input.leads = n.is_some() && n == page_scroller(p.dom)
-    if p.web.input.leads { p.web.input.awaits = p.vm.now }
+    // Where a script may keep the wheel for itself the page mostly goes on all the same. So there is room for that, too, but nobody goes ahead of the page.
+    let page = page_scroller(p.dom)
+    if page.is_some() && below_mouse(p) == page { p.web.input.awaits = p.vm.now }
     p.web.input.box = (if p.web.input.leads { dom.NONE } else { n }, p.vm.now)
     rests_there(p) != known
 }
 
-/// What the wheel would scroll where the mouse is, the page or a box in it. `NONE` also where a script may keep the wheel for itself.
+/// What the wheel would scroll where the mouse is, the page or a box in it. `NONE` also where a script may keep the wheel for itself, and beside an open list,
+/// which goes away then.
 priv fn would_roll(p: page.Page) -> dom.NodeId {
+    let n = if holds_wheel(p, p.dom.hover) { dom.NONE } else { below_mouse(p) }
+    if p.web.input.menu.box.is_some() && n != p.web.input.menu.box { dom.NONE } else { n }
+}
+
+/// The same if no script does.
+priv fn below_mouse(p: page.Page) -> dom.NodeId {
     let (n, page, (up, down)) = (p.dom.hover, page_scroller(p.dom), page_ends(p))
-    if n.is_some() && p.dom.is_frame(n) || holds_wheel(p, n) { return dom.NONE }
+    if n.is_some() && p.dom.is_frame(n) { return dom.NONE }
     if carriers(p, n).find({ x => x != page && user_scrolls(p, x, false) }) is .Some(x) { return x }
     if up + down > 0.0 && user_scrolls(p, page, false) { page } else { dom.NONE }
 }
@@ -624,7 +635,8 @@ priv fn start_pan(mut p: page.Page, n: dom.NodeId) -> bool {
     if !around.contains(page) { around.push(page) }
     for x in around {
         let (across, down) = (can_scroll(p, x, true), can_scroll(p, x, false))
-        if !across && !down { continue }
+        // Over a field with a long text somebody wants to scroll the page.
+        if !across && !down || p.dom.is_tag(x, .Input) { continue }
         let at = user_place(p, x)
         p.web.glides.pan = .Some(Pan { node: x, across, down, at, put: at, speed: (0.0, 0.0), since: p.vm.now })
         pan_to(mut p, 0.0, 0.0)
@@ -674,7 +686,7 @@ pub fn glide(mut p: page.Page) {
     // A tab that nobody saw for a while has no boxes before the layout of this frame, and would seem to end where it begins.
     if p.tree.boxes.is_empty() { return }
     pan_on(mut p)
-    follow_on(mut p)
+    follow_on(mut p, p.screen.time)
     for g in std.mem.take(mut p.web.glides.all) {
         let is_page = g.node == p.dom.html()
         let n = if is_page { page_scroller(p.dom) } else { g.node }
@@ -702,9 +714,7 @@ pub fn glide(mut p: page.Page) {
             p.web.glides.all.push(Glide { roll_x, roll_y, x, y, put: user_place(p, n), since: p.screen.time, turn: .Some(Turn { to: (t.to.0 + by_x, t.to.1 + by_y), ..t }), ..g })
             continue
         }
-        let (x, y) = if g.is_thrown() { (g.x.slower(by_x, left), g.y.slower(by_y, left)) } else if g.turn.is_some() || g.is_to_element { (g.x.after(by_x, ms, g.pace), g.y.after(by_y, ms, g.pace)) } else {
-            (Way { at: g.x.at + by_x, ..g.x }.after(0.0, ms, g.pace), Way { at: g.y.at + by_y, ..g.y }.after(0.0, ms, g.pace))
-        }
+        let (x, y) = if g.is_thrown() { (g.x.slower(by_x, left), g.y.slower(by_y, left)) } else { (g.further(g.x, by_x, ms), g.further(g.y, by_y, ms)) }
         // What a finger threw runs into the end of the box, and stops there.
         let is_there = is_at_end(p, n, x, true) && is_at_end(p, n, y, false)
         let (x, y) = if is_there { (resting(x.to), resting(y.to)) } else { (x, y) }
@@ -712,6 +722,14 @@ pub fn glide(mut p: page.Page) {
         p.web.glides.all.push(Glide { x, y, pace: if g.is_thrown() { g.pace - ms } else { g.pace }, put: if g.turn.is_some() { user_place(p, n) } else { scroll_of(p.dom, g.node) }, since: p.screen.time, ..g })
     }
     keep_promises(mut p)
+}
+
+/// What else moved it by so much moves the place where it goes, too, unless that is one that a script named, or the start, as with Home.
+priv fn Glide.further(g: Glide, w: Way, by: f32, ms: f32) -> Way {
+    let x = if g.is_to_element || g.turn.is_some() && (w.to != 0.0 || w.at == 0.0) { w.after(by, ms, g.pace) } else { Way { at: w.at + by, ..w }.after(0.0, ms, g.pace) }
+    // Its last pixels took several frames each, and scripts that wait until it stands thought it did. In Chrome none lasts for two: site/js/smoothend.html
+    let from = w.at + by
+    if (x.at - from).abs() < 1.0 { Way { at: from + (x.to - from).max(-1.0).min(1.0), ..x } } else { x }
 }
 
 priv fn is_at_end(p: page.Page, n: dom.NodeId, w: Way, across: bool) -> bool { (w.at - w.to).abs() < 1.0 || (held_place(p, n, w.at, across) - w.at).abs() >= 1.0 }

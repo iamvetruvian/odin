@@ -46,8 +46,9 @@ namespace cocoa
     services: u64
     /// What reads aloud, once somebody wanted that: `on_speak`.
     voice: u64
-    /// `keep_secret`
+    /// `keep_secret`, and what the keyboard wrote before that.
     is_secret: bool
+    wrote: u64
     /// What macOS says by where this computer is: `locate`.
     finder: u64
     /// `watch_pads`, and whether something moved on one of them since the browsers heard.
@@ -59,6 +60,8 @@ namespace cocoa
     zones: u32
     /// The screen is dark, so nobody sees a window. macOS says that of no window itself.
     sleeps: bool
+    /// `NSAccessibilityUnregisterUniqueIdForUIElement`, once somebody looked for it among all libraries.
+    unnumbers: u64
 }
 
 fn head() -> Head needs { Kit, std.Unsafe } { std.ffi.Ptr.from_raw<Head>(room_of(sure(get(app(), c"delegate")))).read() }
@@ -81,11 +84,13 @@ struct Line {
     /// Where the memory for its pictures is, from which this process only reads.
     sheet: u64
     source: u64
-    /// `Order.Awake`, `Order.Downloading`, `Order.Locate` and `Order.Pads`
+    /// `Order.Awake`, `Order.Downloading`, `Order.Locate`, `Order.Pads`, `Order.Heard` and `Order.Stays`
     awake: bool
     loads: bool
     locates: bool
     pads: bool
+    heard: bool
+    stays: bool
 }
 
 /// So many at a time.
@@ -113,7 +118,7 @@ priv fn add_line(fd: i32, memory: i32) -> bool needs { Kit, Pointer, std.Unsafe 
     // What the browser says counts also while a menu is open or somebody pulls a window larger: AppKit has a loop of its own then, and that serves
     // the queue, too.
     let source = sure(Kit.source(Kit.readable(), fd.to_u64(), 0, Kit.main_queue()))
-    std.ffi.MutPtr.from_raw<Line>(h.lines).add(free ?? 0).write(Line { is_open: true, number: h.last, fd, sheet, source: source.raw, awake: false, loads: false, locates: false, pads: false })
+    std.ffi.MutPtr.from_raw<Line>(h.lines).add(free ?? 0).write(Line { is_open: true, number: h.last, fd, sheet, source: source.raw, awake: false, loads: false, locates: false, pads: false, heard: false, stays: false })
     Kit.with(source, h.last.to_u64())
     Kit.on_source(source, Kit.on_orders())
     Kit.on_cancel(source, Kit.on_lost())
@@ -122,7 +127,8 @@ priv fn add_line(fd: i32, memory: i32) -> bool needs { Kit, Pointer, std.Unsafe 
     tell(h.last, .Ways(ways()))
     tell(h.last, .Sought(sought()))
     tell(h.last, .Ready(about(.None, .None)))
-    Kit.resume(source)
+    // The first one is heard once we know what started us: `on_launched`.
+    if h.last != 0 { Kit.resume(source) }
     keep_head(Head { last: h.last + 1, ..head() })
     true
 }
@@ -163,9 +169,9 @@ pub fn run(room: u64) -> u8 needs { Kit, Pointer, std.Unsafe } {
     let _ = Kit.flag_number(app, Kit.sel(c"setActivationPolicy:"), regular)
     set(app, c"setDelegate:", .Some(head))
     let lines = Kit.calloc(MOST_LINES, std.mem.size_of<Line>())
-    keep_head(Head { block: block(0, Kit.on_chosen()), passing: block(1, Kit.on_passing()), cover: block(2, Kit.on_cover()), pad: block(3, Kit.on_pad_moved()), panel: 0, asks: 0, asker: 0, saves: .None, lines, last: 0, app: 0, room, holds: false, key: 0, pastes: 0, kinds: 0, awake: 0, stays: 0, arrives: 0, zones: 0, knows_media: false, has_media: false, media_of: 0, plays: false, asked: 0, answers: 0, services: 0, voice: 0, is_secret: false, finder: 0, pads: 0, pads_moved: false, sleeps: false, rubs: false })
-    let (down, drag, up, pen) = (1u64 << 1, 1u64 << 6, 1u64 << 2, 1u64 << PEN_COMES)
-    let _ = Kit.get_block(class(c"NSEvent"), Kit.sel(c"addLocalMonitorForEventsMatchingMask:handler:"), down | drag | up | pen, place_of_block(1))
+    keep_head(Head { block: block(0, Kit.on_chosen()), passing: block(1, Kit.on_passing()), cover: block(2, Kit.on_cover()), pad: block(3, Kit.on_pad_moved()), panel: 0, asks: 0, asker: 0, saves: .None, lines, last: 0, app: 0, room, holds: false, key: 0, pastes: 0, kinds: 0, awake: 0, stays: 0, arrives: 0, zones: 0, knows_media: false, has_media: false, media_of: 0, plays: false, asked: 0, answers: 0, services: 0, voice: 0, is_secret: false, wrote: 0, finder: 0, pads: 0, pads_moved: false, sleeps: false, rubs: false, unnumbers: 0 })
+    let (down, drag, up, pen, right) = (1u64 << 1, 1u64 << 6, 1u64 << 2, 1u64 << PEN_COMES, 1u64 << 3 | 1u64 << 4)
+    let _ = Kit.get_block(class(c"NSEvent"), Kit.sel(c"addLocalMonitorForEventsMatchingMask:handler:"), down | drag | up | pen | right, place_of_block(1))
     make_menus(head)
     // What the user changes in the settings of the system counts at once.
     let system = sure(get(class(c"NSWorkspace"), c"sharedWorkspace"))
@@ -188,11 +194,13 @@ priv const NOT_FILLED: std.ffi.CStr = c"windowDidFailToEnterFullScreen:"
 priv const NOT_LEFT: std.ffi.CStr = c"windowDidFailToExitFullScreen:"
 /// It is through with that: `Pane.turns`.
 priv const TURNED: std.ffi.CStr = c"odinTurned:"
+/// It may be its turn now, or once more: `fill`.
+priv const FILLS: std.ffi.CStr = c"odinFill:"
 
 priv fn make_classes() needs { Kit } {
     let (event, note, over, by_method) = (Kit.on_event(), Kit.on_note(), Kit.on_over(), c"v@:@")
     make_class(c"OdinHead", c"NSObject", std.mem.size_of<Head>(), [c"NSApplicationDelegate", c"NSMenuDelegate"], [
-        (c"applicationShouldTerminate:", Kit.on_quit(), c"Q@:@"), (c"application:openURLs:", Kit.on_open(), c"v@:@@"), (c"odinPick:", Kit.on_pick(), by_method),
+        (c"applicationShouldTerminate:", Kit.on_quit(), c"Q@:@"), (c"application:openURLs:", Kit.on_open(), c"v@:@@"), (c"applicationDidFinishLaunching:", Kit.on_launched(), by_method), (c"odinPick:", Kit.on_pick(), by_method),
         (c"applicationSupportsSecureRestorableState:", Kit.yes(), c"B@:@"), (c"applicationShouldHandleReopen:hasVisibleWindows:", Kit.on_reopen(), c"B@:@B"),
         (c"validateMenuItem:", Kit.can_pick(), c"B@:@"), (c"applicationDockMenu:", Kit.dock_menu(), c"@@:@"), (c"observeValueForKeyPath:ofObject:change:context:", Kit.on_changed(), c"v@:@@@^v"),
         (c"odinLooks:", Kit.on_looks(), by_method), (c"odinWish:", Kit.on_wish(), c"q@:@"), (c"menuNeedsUpdate:", Kit.on_lists(), by_method),
@@ -217,7 +225,7 @@ priv fn make_classes() needs { Kit } {
         (c"viewDidChangeEffectiveAppearance", note, c"v@:"), (c"windowDidResize:", note, by_method), (c"windowDidMove:", note, by_method),
         (c"windowDidBecomeKey:", note, by_method), (c"windowDidResignKey:", note, by_method), (c"windowDidChangeOcclusionState:", note, by_method),
         (c"windowDidChangeScreen:", note, by_method), (c"windowDidChangeBackingProperties:", note, by_method),
-        (WILL_FILL, note, by_method), (DID_FILL, note, by_method), (DID_LEAVE, note, by_method), (WILL_LEAVE, note, by_method), (NOT_FILLED, note, by_method), (NOT_LEFT, note, by_method), (TURNED, note, by_method),
+        (WILL_FILL, note, by_method), (DID_FILL, note, by_method), (DID_LEAVE, note, by_method), (WILL_LEAVE, note, by_method), (NOT_FILLED, note, by_method), (NOT_LEFT, note, by_method), (TURNED, note, by_method), (FILLS, note, by_method),
         (c"odinBars:", Kit.on_bars(), by_method),
         (c"windowShouldClose:", Kit.on_close(), c"B@:@"),
         (c"insertText:replacementRange:", Kit.on_insert(), c"v@:@{_NSRange=QQ}"),
@@ -357,6 +365,8 @@ priv fn obey(l: Line) needs { Kit, Pointer, std.Unsafe } {
             keep_line(Line { pads: on, ..l })
             return watch_pads()
         }
+        .Heard => return keep_line(Line { heard: true, ..l })
+        .Stays => return keep_line(Line { stays: true, ..l })
         .Says { ask, .. } | .Entries { ask, .. } => return note_answer(ask, bytes)
         .Downloading(on) => {
             keep_line(Line { loads: on, ..l })
@@ -369,7 +379,7 @@ priv fn obey(l: Line) needs { Kit, Pointer, std.Unsafe } {
             return stay_awake()
         }
         .Stale(id) | .Happens { id, .. } | .Gone { id, .. } | .Give { id, .. } | .Offer { id, .. } | .Seek { id, .. } => id
-        .Close(id) | .Show(id) | .Beat(id) | .Leave(id) | .Zoom(id) | .Press(id) | .PutAway(id) | .Raise(id) | .Drag(id) => id
+        .Close(id) | .Show(id) | .Beat(id) | .Leave(id) | .Zoom(id) | .Press(id) | .PutAway(id) | .Raise(id) | .Lead(id) | .Drag(id) => id
         .Title { id, .. } | .Least { id, .. } | .Begin { id, .. } | .Put { id, .. } | .Slide { id, .. } | .Cursor { id, .. } | .Pointer { id, .. } | .Caret { id, .. } | .Dim { id, .. } | .Fill { id, .. } | .Move { id, .. } | .Hold { id, .. } | .Choose { id, .. } | .SaveAs { id, .. } | .Menu { id, .. } | .Bar { id, .. } | .Buttons { id, .. } | .Float { id, .. } | .Hole { id, .. } | .Film { id, .. } => id
     }
     let (w, view) = find(l.number, id) ?? return
@@ -413,7 +423,11 @@ priv fn obey(l: Line) needs { Kit, Pointer, std.Unsafe } {
             swap(mut p.dim, .Some(text("\n${std.text.join(what, "\n")}\n")))
             keep(view, p)
         }
-        .Fill { on, .. } => if about(.Some(w), .Some(view)).full != on { set(w, c"toggleFullScreen:", .None) }
+        .Fill { on, .. } => {
+            keep(view, Pane { fills: on, tries: 3, ..pane(view) })
+            fill(w, view)
+        }
+        .Bar { high, .. } => keep(view, Pane { has_lights: high > 0.0, ..pane(view) })
         .Zoom(_) => set(w, c"zoom:", .None)
         .Press(_) => {
             let wish = words(get_one(sure(get(class(c"NSUserDefaults"), c"standardUserDefaults")), c"stringForKey:", .Some(text("AppleActionOnDoubleClick"))))
@@ -422,6 +436,7 @@ priv fn obey(l: Line) needs { Kit, Pointer, std.Unsafe } {
         .PutAway(_) => set(w, c"miniaturize:", .None)
         // A new one comes by itself with its first picture.
         .Raise(_) => if pane(view).is_out { bring(w) }
+        .Lead(_) => if pane(view).is_out { set(w, c"makeKeyAndOrderFront:", .None) }
         .Move { left, top, width, height, .. } => {
             let high = rect(sure(get(sure(get(class(c"NSScreen"), c"screens")), c"firstObject")), c"frame").height
             let place = Rect { x: left.to_f64(), y: high - (top + height).to_f64(), width: width.to_f64(), height: height.to_f64() }
@@ -434,7 +449,7 @@ priv fn obey(l: Line) needs { Kit, Pointer, std.Unsafe } {
         .Choose { many, kinds, folder, of_safari, .. } => choose(w, view, many, kinds, folder, of_safari)
         .SaveAs { ask, folder, name, .. } => save_as(w, view, ask, folder, name)
         .Stale(_) => keep(view, Pane { stamp: pane(view).stamp.wrapping_add(1), ..pane(view) })
-        .Happens { of, what, text, .. } => if what is "polite" | "assertive" { announce(w, text, what == "assertive") } else if thing_for(view, of) is .Some(x) { happens(x, what) }
+        .Happens { of, what, text, with, .. } => if what is "polite" | "assertive" { announce(w, text, what == "assertive") } else if thing_for(view, of) is .Some(x) { if with.is_empty() { happens(x, what) } else { happens_with(view, x, what, with) } }
         .Gone { page, items, .. } => drop_things(view, page, items)
         .Give { what, at, across, pixels, .. } => give(w, view, what, at, across, pixels)
         .Offer { how, text, url, x, y, .. } => offer(view, how, text, url, x, y)
@@ -464,14 +479,19 @@ priv fn is_usual(take: bool) -> bool needs { Kit } {
     words(get(get_one(class(c"NSBundle"), c"bundleWithURL:", .Some(there)) ?? return false, c"bundleIdentifier")) == name
 }
 
-/// While somebody types a password no other program hears the keyboard, and it writes letters whatever language it was set to.
+/// While somebody types a password no other program hears the keyboard, and it writes letters whatever language it was set to. What it wrote before it writes again afterwards:
+/// an input method would stay with its letters.
 priv fn keep_secret(view: Obj, on: bool) needs { Kit, Pointer, std.Unsafe } {
     let h = head()
     if h.is_secret == on { return }
     let turn = Kit.dlsym(EVERYWHERE, if on { c"EnableSecureEventInput" } else { c"DisableSecureEventInput" })
     if turn != 0 { let _ = Pointer.call(turn, 0, 0, 0, 0) }
     let keyboards: Option<Obj> = if on { constant(c"NSAllRomanInputSourcesLocaleIdentifier") } else { .None }
-    if get(view, c"inputContext") is .Some(method) { set(method, c"setAllowedInputSourceLocales:", if keyboards is .Some(x) { .Some(array([x])) } else { .None }) }
+    if get(view, c"inputContext") is .Some(method) {
+        if on { swap(mut h.wrote, get(method, c"selectedKeyboardInputSource")) }
+        set(method, c"setAllowedInputSourceLocales:", if keyboards is .Some(x) { .Some(array([x])) } else { .None })
+        if !on && object(h.wrote) is .Some(x) { set(method, c"setSelectedKeyboardInputSource:", .Some(x)) }
+    }
     keep_head(Head { is_secret: on, ..h })
 }
 
@@ -535,23 +555,32 @@ priv fn on_event(me: Obj, _name: Sel, event: Obj) { provide { Kit, std.Unsafe } 
 
 /// The mouse moves with the button down, or that goes up, and AppKit doesn't know yet. On macOS 15 a bar with a toolbar in it keeps a mouse for itself that
 /// went down there and leaves it like that, and our tabs are there. So what follows a press on them comes to the view from here, and so does the press itself if it gave the
-/// window the keyboard: of that one the view hears nothing there. Only here one sees that the window had none before.
+/// window the keyboard: of that one the view hears nothing there. Only here one sees that the window had none before. The right button, and a click with Control, it keeps for itself
+/// altogether, and a tab had no menu.
 @target(os: "macos")
 @c_fn("odin_cocoa_passing")
 priv fn on_passing(_block: u64, event: Obj) -> Option<Obj> {
     provide { Kit, std.Unsafe } {
-        if number(event, c"type") == PEN_COMES { meet_pen(event); return .Some(event) }
+        let kind = number(event, c"type")
+        if kind == PEN_COMES { meet_pen(event); return .Some(event) }
         let w = get(event, c"window") ?? return .Some(event)
         let view = view_of(w) ?? return .Some(event)
-        if number(event, c"type") == 1 {
+        if kind is 1 | 3 | 4 {
             let (p, a, at) = (pane(view), about(.Some(w), .Some(view)), spot_in(view, event))
             let (x, y) = (at.x.to_f32(), turned(view, at.y).to_f32())
-            p.wakes = !a.focused
-            // Beside the buttons of the system, and not at an edge that somebody may pull.
-            p.waits = p.wakes && x > a.buttons && x < a.width - 5.0 && y > 5.0 && y < a.bar
-            if p.waits { swap(mut p.press, .Some(event)) }
-            keep(view, p)
-            return .Some(event)
+            // Beside the buttons of the system.
+            let in_bar = x > a.buttons && y < a.bar
+            if kind == 1 {
+                p.wakes = !a.focused
+                // Not at an edge that somebody may pull.
+                p.waits = p.wakes && in_bar && x < a.width - 5.0 && y > 5.0
+                if p.waits { swap(mut p.press, .Some(event)) }
+                keep(view, p)
+            }
+            let is_right = kind != 1 || a.focused && number(event, c"modifierFlags").to_u32() & CONTROL != 0
+            if !in_bar || !is_right { return .Some(event) }
+            take_event(view, event)
+            return .None
         }
         if pane(view).waits && object(pane(view).press) is .Some(press) { take_event(view, press) }
         if pane(view).tracks {
@@ -569,6 +598,18 @@ priv fn on_equivalent(me: Obj, _name: Sel, event: Obj) -> bool { provide { std.U
 /// For so many seconds at most a window waits for its picture in another size.
 priv const LONG_ENOUGH: f64 = 0.12
 
+/// The window goes to the whole screen or back, as the browser wants it. macOS turns one at a time and refuses the others, also for a moment after that
+/// (.work/exp/tools/mac6-probe/turn10.m), so where two come back together the second one waits, and whoever was refused asks again.
+priv fn fill(w: Obj, view: Obj) needs { Kit, std.Unsafe } {
+    let p = pane(view)
+    if p.tries == 0 || fills_screen(w) == p.fills { return }
+    for x in all_of(get(app(), c"windows")) { if view_of(x) is .Some(v) && pane(v).turns != 0 { return note_later(view, FILLS, 0.2) } }
+    keep(view, Pane { tries: p.tries - 1, ..p })
+    set(w, c"toggleFullScreen:", .None)
+}
+
+priv fn note_later(view: Obj, what: std.ffi.CStr, seconds: f64) needs { Kit } { Kit.send_later(view, Kit.sel(c"performSelector:withObject:afterDelay:"), Kit.sel(what), .None, seconds) }
+
 /// Something about the window is another now. If that is its size, the picture in that size comes to the screen together with it, so that nothing
 /// flickers and nothing trembles while somebody pulls it larger. A page that takes longer than that gets its picture later.
 @target(os: "macos")
@@ -576,12 +617,14 @@ priv const LONG_ENOUGH: f64 = 0.12
 priv fn on_note(me: Obj, name: Sel, _note: Option<Obj>) {
     provide { std.Unsafe } { provide { Kit, Pointer } {
         let w = get(me, c"window") ?? return
-        // On a whole screen the toolbar would lie over our tabs.
-        if get(w, c"toolbar") is .Some(bar) && (name == Kit.sel(WILL_FILL) || name == Kit.sel(DID_LEAVE)) { set_flag(bar, c"setVisible:", name == Kit.sel(DID_LEAVE)) }
+        if name == Kit.sel(FILLS) { return fill(w, me) }
+        // On the way to the whole screen the toolbar would lie over our tabs.
+        for (then, shows) in [(WILL_FILL, false), (DID_FILL, true), (NOT_FILLED, true)] { if name == Kit.sel(then) && get(w, c"toolbar") is .Some(bar) { set_flag(bar, c"setVisible:", shows) } }
         if name == Kit.sel(DID_FILL) { watch_bar(w, me) }
         if name == Kit.sel(WILL_FILL) || name == Kit.sel(WILL_LEAVE) { keep(me, Pane { turns: pane(me).turns + 1, ..pane(me) }) }
         // That it can be seen again macOS says some 20 ms after that.
-        for end in [DID_FILL, DID_LEAVE, NOT_FILLED, NOT_LEFT] { if name == Kit.sel(end) { Kit.send_later(me, Kit.sel(c"performSelector:withObject:afterDelay:"), Kit.sel(TURNED), .None, 0.5) } }
+        for end in [DID_FILL, DID_LEAVE, NOT_FILLED, NOT_LEFT] { if name == Kit.sel(end) { note_later(me, TURNED, 0.5) } }
+        for end in [NOT_FILLED, NOT_LEFT] { if name == Kit.sel(end) { note_later(me, FILLS, 1.0) } }
         if name == Kit.sel(TURNED) { keep(me, Pane { turns: pane(me).turns.saturating_sub(1), ..pane(me) }) }
         tell_about(w, me)
         if name == Kit.sel(c"windowDidBecomeKey:") {
@@ -680,11 +723,19 @@ priv fn on_close(me: Obj, _name: Sel, _window: Option<Obj>) -> bool {
 @target(os: "macos")
 @c_fn("odin_cocoa_quit")
 priv fn on_quit(_me: Obj, _name: Sel, _app: Option<Obj>) -> u64 {
-    // Mostly it ends right away, and this process with it. Whoever shuts the computer down hears a no only if somebody still has to be asked.
+    // Mostly it ends right away, and this process with it. Whoever shuts the computer down hears a no only if somebody still has to be asked, and a page may take a moment to say
+    // whether it objects. macOS itself waits for 45 seconds, and this for some 28.
     provide { std.Unsafe } { provide { Kit, Pointer } {
-        for l in all_lines() { if l.is_open { tell(l.number, .Quit) } }
-        for _ in 0..100 {
-            for l in all_lines() { if l.is_open && hears(l, 0) { obey(l) } }
+        // Empty places of the list have the number of the first browser.
+        let all = [l for l in all_lines() if l.is_open]
+        for l in all {
+            keep_line(Line { heard: false, stays: false, ..l })
+            tell(l.number, .Quit)
+        }
+        for i in 0..2_000 {
+            for l in all { while line(l.number) is .Some(x) && !x.stays && hears(x, 0) { obey(x) } }
+            // One that says nothing at all for some 2 seconds hangs, and nobody shall wait for that.
+            if all_lines().any({ l => l.is_open && (l.stays || i >= 150 && !l.heard) }) { break }
             let _ = Kit.usleep(10_000)
         }
     } }
@@ -696,6 +747,12 @@ priv fn on_quit(_me: Obj, _name: Sel, _app: Option<Obj>) -> u64 {
 @target(os: "macos")
 @c_fn("odin_cocoa_open")
 priv fn on_open(_me: Obj, _name: Sel, _app: Option<Obj>, addresses: Option<Obj>) { provide { Kit, std.Unsafe } { tell_app(.Opens([words(get(x, c"absoluteString")) for x in all_of(addresses)])) } }
+
+/// If a link started us, the browser has heard of it by now, and opens its window for that one. macOS 27 tells it only after what waits for us, such as the order for a window, so for a moment an
+/// empty tab showed there.
+@target(os: "macos")
+@c_fn("odin_cocoa_launched")
+priv fn on_launched(_me: Obj, _name: Sel, _note: Option<Obj>) { provide { Kit, std.Unsafe } { if line(0) is .Some(l) && object(l.source) is .Some(source) { Kit.resume(source) } } }
 
 /// A click on the icon in the Dock. AppKit brings back a window that was put away, but knows of no other.
 @target(os: "macos")
@@ -717,7 +774,7 @@ priv fn can_pick(_me: Obj, _name: Sel, item: Obj) -> bool {
         if what == "be quiet" { return object(head().voice) is .Some(voice) && flag(voice, c"isSpeaking") }
         // In a window nearly all of them do something, and without one these.
         if window_in_front() is .Some(view) { return !words(object(pane(view).dim)).contains("\n$what\n") }
-        what.starts_with("visit ") || what.starts_with("reopen ") || what is "about" | "settings" | "new tab" | "new window" | "private window" | "reopen" | "address" | "open file" | "history" | "bookmarks" | "downloads" | "clear" | "website" | "report"
+        what.starts_with("visit ") || what.starts_with("reopen ") || what is "about" | "settings" | "settings to-bring" | "new tab" | "new window" | "private window" | "reopen" | "address" | "open file" | "history" | "bookmarks" | "downloads" | "clear" | "website" | "report"
     }
 }
 

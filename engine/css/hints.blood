@@ -208,7 +208,8 @@ priv fn table_hints(d: dom.Dom, n: dom.NodeId, mut s: Style) {
         "box" | "border" => ALL_SIDES
         _ => return
     }
-    draw_sides(mut s, sides, if width > 0.0 { width } else { 1.0 }, line, .Hidden)
+    // Its lines are flat in any colour, and there are none with `border=0`.
+    draw_sides(mut s, sides, if d.has_attr(n, "border") { width } else { 1.0 }, .Solid, .Hidden)
 }
 
 /// Cells, rows, groups of rows, and columns: what they say themselves, and what their table says for them.
@@ -394,9 +395,11 @@ priv fn svg_hints(mut c: Css, mut k: Cascade, d: dom.Dom, n: dom.NodeId, mut x: 
             // Attributes that only share the name of a property, such as `rotate` on text.
             _ => continue
         }
-        let text = d.nodes[n.i].attrs[i].value.clone()
+        let text = d.nodes[n.i].attrs[i].value.trim()
         let v = tokenize(mut c.words, text)
         if !is_waiting(c, v) {
+            // What is no length on an `<svg>`, such as `auto`, is all there is, as in Chrome: .work/exp/tmp/lang/frames/svgsize.js.
+            if p is .Width | .Height && d.nodes[n.i].tag == .Svg && !is_length(mut c, x, p, v) { text = "100%" }
             apply_text(mut c, mut x, p, text)
             continue
         }
@@ -477,6 +480,13 @@ priv fn attr_length(mut c: Css, mut x: Cx, p: Prop, text: str) -> Option<Length>
     r.quirk = false
     let out = r.length(mut c, ANY) catch { Bad => return .None }
     if r.done() { .Some(out) } else { .None }
+}
+
+/// Whether an attribute is a length or a percentage, calculated or not, where a unit may be missing.
+priv fn is_length(mut c: Css, x: Cx, p: Prop, v: [Token]) -> bool {
+    let r = Reader.new(x, p, v)
+    r.quirk = true
+    (try r.length(mut c, ANY)).is_ok() && r.done()
 }
 
 /// `scriptlevel`: how deep, and whether that is only the step from the parent.
@@ -649,7 +659,7 @@ pub fn pixels(d: dom.Dom, n: dom.NodeId, name: str) -> Option<f32> {
 priv const MAX_NUMBER: i64 = 0x7FFF_FFFF
 
 /// Text behind the number doesn't matter.
-priv fn integer(text: str) -> Option<i64> {
+fn integer(text: str) -> Option<i64> {
     let b: [u8] = text
     let i: u64 = 0
     while is_space(peek(b, i)) { i += 1 }

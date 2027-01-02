@@ -19,11 +19,11 @@ fn read_answer(mut rx: std.bytes.Bytes, mut seen: u64) -> Option<Answer> fails {
     let bytes: [u8] = rx.view_of()
     let end = head_end(bytes, if seen > 3 { seen - 3 } else { 0 })
     seen = bytes.len()
-    let about = "HTTP/"
+    let about = "HTTP"
     // Some servers send a body with a 304, and it may come only after the next request went out. As in Chrome four bytes of that don't matter.
     let start: u64 = 0
-    while start < 5 && start < bytes.len() && !std.bytes.eq(bytes[start..std.num.min(start + 5, bytes.len())], about[..std.num.min(5, bytes.len() - start)]) { start += 1 }
-    if start == 5 {
+    while start < 5 && start < bytes.len() && !std.text.eq_ignore_ascii_case(latin(bytes[start..std.num.min(start + 4, bytes.len())]), about[..std.num.min(4, bytes.len() - start)]) { start += 1 }
+    if start == 5 || end.is_some() && start == bytes.len() {
         // A TLS server that doesn't understand plain text says so in TLS.
         fail .Failed(if bytes[0] == 21 { "The server wants https:, not http:" } else { "The server doesn't speak HTTP" })
     }
@@ -35,12 +35,14 @@ fn read_answer(mut rx: std.bytes.Bytes, mut seen: u64) -> Option<Answer> fails {
     rx.consume(stop)
     seen = 0
 
-    // `HTTP/1.1 200 OK`
+    // `HTTP/1.1 200 OK`. Boxes at home also say `HTTP/1.1  200 OK`, `HTTP/1.1 200OK` or `HTTP/1.1 OK`, which other browsers read: `site/js/odds`.
     let first = lines[0].trim()
-    let words = first.splitn(" ", 3)
-    let status = if words.len() > 1 && words[1].len() == 3 { std.num.parse_u64(words[1]) ?? 0 } else { 0 }
-    if status < 100 { fail .Failed("The server doesn't speak HTTP") }
-    let a = Answer { status: status.to_u16(), reason: if words.len() > 2 { words[2].trim() } else { "" }, headers: [], keeps: true }
+    let version = first.split(" ")[0].clone()
+    let rest = first[version.len()..].clone().trim()
+    let end = rest.find_byte_from(0, { c => !std.text.is_ascii_digit(c) }) ?? rest.len()
+    let status = if end == 0 { 200u64 } else { std.num.parse_u64(rest[..end]) ?? 0 }
+    if status < 100 || status > 999 { fail .Failed("The server doesn't speak HTTP") }
+    let a = Answer { status: status.to_u16(), reason: rest[end..].clone().trim(), headers: [], keeps: true }
     for i in 1..lines.len() {
         let line = lines[i].clone()
         if line.trim_view().is_empty() { continue }
@@ -56,7 +58,7 @@ fn read_answer(mut rx: std.bytes.Bytes, mut seen: u64) -> Option<Answer> fails {
         if url.is_token(name) { a.headers.push((move name, line[colon + 1..].clone().trim_matches(" \t\r"))) }
     }
     let connection = std.text.lower(header(a.headers, "connection") ?? "")
-    a.keeps = !connection.contains("close") && (words[0] != "HTTP/1.0" || connection.contains("keep-alive"))
+    a.keeps = !connection.contains("close") && (version != "HTTP/1.0" || connection.contains("keep-alive"))
     .Some(move a)
 }
 
@@ -102,7 +104,7 @@ struct Body {
 enum Ends { Nowhere, AfterLength, AfterChunks, WithConnection }
 
 /// How the body of `a` is sent, when it answers a request with `method`.
-fn Body.of(a: Answer, method: str) -> Body fails { Error } {
+fn Body.of(a: Answer, method: str, stream: bool = false) -> Body fails { Error } {
     if method == "HEAD" || a.status < 200 || a.status == 204 || a.status == 304 { return Body { ends: .Nowhere, done: true } }
     if header(a.headers, "transfer-encoding") is .Some(coding) && std.text.lower(coding) != "identity" {
         // aa.com.tr says so twice, and sends it once, as other browsers read it.
@@ -110,10 +112,15 @@ fn Body.of(a: Answer, method: str) -> Body fails { Error } {
         return Body { ends: .AfterChunks }
     }
     let length = header(a.headers, "content-length") ?? return Body { ends: .WithConnection }
-    // The same length twice is fine. Two lengths are an attempt to fool somebody.
+    // On HTTP/1 all lengths must agree. On HTTP/2 check only separate fields.
     let parts = length.split(",")
-    for p in parts { if p.trim() != parts[0].trim() { fail .Failed("The server gave two lengths for its answer") } }
-    let left = std.num.parse_u64(parts[0].trim()) ?? fail .Failed("The server gave a wrong length for its answer: $length")
+    if !stream || a.headers.count({ x => x.0 == "content-length" }) > 1 {
+        for p in parts { if p.trim() != parts[0].trim() { fail .Failed("The server gave two lengths for its answer") } }
+    }
+    // On HTTP/2 only END_STREAM ends the answer, even with a wrong length (Chrome, tools/slownet/pieces69).
+    if stream { return Body { ends: .WithConnection } }
+    // Some boxes say -1 when they don't know, and nonsense counts as that in Chrome, too: `site/js/odds`. Such a connection serves nobody else.
+    let left = std.num.parse_u64(parts[0].trim()) ?? return Body { ends: .WithConnection }
     Body { ends: .AfterLength, left, done: left == 0 }
 }
 
@@ -143,7 +150,7 @@ fn Body.take(mut b: Body, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes) fai
     }
 }
 
-/// The server closed the connection.
+/// The server closed the connection or ended the stream.
 fn Body.end(mut b: Body) fails { Error } {
     if !b.done && !(b.ends is .WithConnection) { fail .Failed("The connection broke off in the middle of the answer") }
     b.done = true
@@ -156,9 +163,13 @@ fn target_of(u: url.Url) -> str {
     target
 }
 
-/// The value of a header as it goes out. What scripts set is one byte per character.
+/// The value of a header as it goes out. What scripts set is one byte per character. Only test suites can set others, and those go as UTF-8.
 fn header_bytes(name: str, value: str) -> Vec<u8> {
-    if name == "Cookie" || value.is_ascii() { std.bytes.of_str(value) } else { [c.to_u8() for c in value.chars()] }
+    if name == "Cookie" || value.is_ascii() || [c for c in value.chars()].any({ c => c > 0xFF }) { std.bytes.of_str(value) } else { [c.to_u8() for c in value.chars()] }
+}
+
+test "a header goes out with one byte per character, or as UTF-8 if that is too little" {
+    assert header_bytes("X", "a\u{E4}") == [97, 0xE4] && header_bytes("X", "\u{10A}") == [0xC4, 0x8A] && header_bytes("Cookie", "\u{E4}") == [0xC3, 0xA4]
 }
 
 /// The start of a request. The caller has checked all names and values.
@@ -174,9 +185,21 @@ fn write_request(method: str, target: str, u: url.Url, headers: [(str, str)]) ->
     out
 }
 
+test "how boxes at home begin an answer, and what they say when they don't know how long it is" {
+    for (first, status, reason) in [("HTTP/1.1 404 Not Found", 404u16, "Not Found"), ("HTTP/1.1  200  OK", 200, "OK"), ("HTTP/1.0 200OK", 200, "OK"), ("http/1.1 200 ok", 200, "ok"), ("HTTP/1.1 OK", 200, "OK"), ("HTTP 302", 302, ""), ("HTTP/1.1 99 x", 0, ""), ("HTTP/1.1 99999", 0, "")] {
+        let (rx, seen) = (std.bytes.Bytes.new(), 0u64)
+        rx.push_str("$first\r\nContent-Length: -1\r\n\r\n")
+        let (got, said) = if move (try read_answer(mut rx, mut seen)) is .Ok(.Some(a)) {
+            assert Body.of(a, "GET")?.ends is .WithConnection
+            (a.status, a.reason)
+        } else { (0u16, "") }
+        assert got == status && said == reason
+    }
+}
+
 test "a few bytes too many of the answer before don't matter, and more of them do" {
     // They can come in any pieces.
-    for (sent, status) in [("HTTP/1.1 200 OK\r\n\r\n", 200u16), ("TESTHTTP/1.1 201 OK\r\nA: b\r\n\r\n", 201), ("\r\nHTTP/1.1 204 No\r\n\r\n", 204), ("<html>HTTP/1.1 200 OK\r\n\r\n", 0), ("\u{15}\u{3}\u{1}\u{0}\u{2}\u{2}\u{16}", 0)] {
+    for (sent, status) in [("HTTP/1.1 200 OK\r\n\r\n", 200u16), ("TESTHTTP/1.1 201 OK\r\nA: b\r\n\r\n", 201), ("\r\nHTTP/1.1 204 No\r\n\r\n", 204), ("<html>HTTP/1.1 200 OK\r\n\r\n", 0), ("\u{15}\u{3}\u{1}\u{0}\u{2}\u{2}\u{16}", 0), ("\n\n", 0), ("\r\n\r\n", 0)] {
         let (rx, seen, got) = (std.bytes.Bytes.new(), 0u64, 0u16)
         let all = std.bytes.of_str(sent)
         for i in 0..all.len() {

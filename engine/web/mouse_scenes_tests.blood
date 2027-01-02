@@ -148,6 +148,38 @@ key Tab
 "##) == ""
 }
 
+test "a layer that goes at the press leaves the caret to what lay below it, and Tab goes on there" {
+    assert play(r##"
+<style>* { margin: 0; height: 20px } .o { position: fixed; inset: 0; height: auto }</style><button id=a>a</button><input id=i value="in it"><p id=p>some words</p><button id=b>b</button><div id=w></div>
+> watch('mousedown focus blur'); const lay = (html, type, f) => { by('w').innerHTML = html; by('o')['on' + type] = f; by('a').focus(); said() }; const at = () => (document.activeElement.id || '-') + getSelection().type
+> lay('<i id=o class=o></i>', 'mousedown', () => by('o').remove())
+mouse down i
+= mousedown o, blur a, focus i
+mouse up i
+> lay('<i id=o class=o></i>', 'pointerdown', () => by('o').remove())
+mouse down p
+= mousedown w, blur a
+mouse up p
+> at()
+= -Caret
+key Tab
+> document.activeElement.id
+= b
+> lay('<i id=o class=o></i>', 'mousedown', () => by('o').remove())
+mouse down b
+= mousedown o, blur a
+mouse up b
+> lay('<u id=u><i id=o class=o></i></u>', 'mousedown', () => by('u').remove())
+mouse down i
+= mousedown o, blur a
+mouse up i
+> lay('<i id=o class=o>words of its own all over the place, and more of them than one could read in one go</i>', 'mousedown', () => by('o').remove())
+mouse down a
+= mousedown o, blur a
+mouse up a
+"##) == ""
+}
+
 test "dragging something onto something" {
     assert play(r##"
 <div id=a style="height: 50px" draggable=true>drag</div><div id=z style="height: 50px">zone</div>
@@ -185,6 +217,25 @@ act drag #a #z
 = undefined
 > said()
 = dragstart a, pointercancel a, drag a, dragenter a, dragover a, drag a, dragover a, drag a, dragover a, drag a, dragenter z, dragleave a, dragover z, drag a, dragover z, drag a, dragover z, drop z, hey move, dragend a, ended move
+"##) == ""
+}
+
+test "a drag begins where the button went down, however far the mouse has gone since" {
+    assert play(r##"
+<div id=a style="height: 50px" draggable=true>drag</div><p id=t>text</p>
+> const seen = {}, all = ['mousedown', 'dragstart', 'drag']; for (const type of all) addEventListener(type, e => seen[type] ??= [e.clientX, e.clientY, e.pageY, e.screenX, e.screenY].join())
+  const now = () => [seen.dragstart === seen.mousedown, seen.drag === seen.mousedown, all.forEach(type => delete seen[type])].join('')
+mouse down a
+mouse move a+40+20
+mouse up a+40+20
+> now()
+= truefalse
+> getSelection().selectAllChildren(by('t'))
+mouse down t
+mouse move t+40+20
+mouse up t+40+20
+> now()
+= truefalse
 "##) == ""
 }
 
@@ -317,6 +368,30 @@ test "a page finds words in itself, one after the other" {
 = true,a,0,false true,b,0,false true,b,1,false true,c,0,true false,c,0,true
 > [go('one', false, true), go('ONE', true), go('one', true, false, true), go('nothing', false, false, true)].join(' ')
 = true,b,1,false false,b,1,false true,c,0,true false,c,0,true
+> c.style.textTransform = 'uppercase'; c.textContent = 'ß'; go('S', true)
+= false,body,0,true
+"##) == ""
+}
+
+test "a field says once that text in it is selected, when the button is up and after the click" {
+    // As in Chrome: tools/lang-do-fieldmouse.js. Toolbars that come up at `select` flashed while somebody selected.
+    assert play(r##"
+<style>* { margin: 0; border: 0; padding: 0; font: 20px/30px monospace }</style><input id=i value="one two three four" style="width: 300px">
+> watch('select mouseup click dblclick'); said()
+mouse down i+-140+0
+= 
+mouse move i+-60+0
+= 
+mouse move i+0+0
+= 
+mouse up i+0+0
+= mouseup i, click i, select i
+click i+-130+0 2
+= mouseup i, click i, mouseup i, click i, dblclick i, select i
+click i+-130+0
+= mouseup i, click i
+key Shift+ArrowRight
+= select i
 "##) == ""
 }
 
@@ -426,6 +501,16 @@ test "the selected text is what shows, with the line ends up to where it goes" {
 "##) == ""
 }
 
+test "what stands loose in a drawing is no text of the page, such as the 0 that scripts leave there" {
+    assert play(r##"
+<p id=g>Go on<svg width=20 height=20>0<g>1</g><text y=15>2<tspan>3</tspan></text><foreignObject width=20 height=20>4</foreignObject></svg></p>
+> by('g').innerText
+= Go on\n23\n4
+> getSelection().selectAllChildren(document.body); String(getSelection())
+= Go on\n23\n4
+"##) == ""
+}
+
 test "a click on its label opens a select, and a script's click doesn't" {
     assert play(r##"
 <style>select:open { margin-top: 7px }</style><label id=l for=s>Label</label><select id=s><option>a<option>b<option>c</select><label id=m for=t>More</label><select id=t multiple><option>x</select>
@@ -445,6 +530,61 @@ click m
 "##) == ""
 }
 
+test "a click on the title of a group, or on a choice that nobody can take, leaves the list open, where Page Down goes 19 choices on" {
+    assert play(r##"
+<style>* { margin: 0 } select { position: absolute; top: 0; left: 0; width: 100px; height: 20px; appearance: none; border: 0; padding: 0; font: 10px monospace }</style><select id=s><option>a<optgroup label=B><option disabled>b<option>c</optgroup></select><select id=p style="left: 200px"></select>
+> const now = () => [by('s').matches(':open'), by('s').value].join(' ')
+click s
+click s+0+43
+> now()
+= true a
+click s+0+64
+> now()
+= true a
+click s+0+88
+> now()
+= false c
+> by('p').innerHTML = '<option>x'.repeat(40); by('p').focus()
+key Alt+ArrowDown PageDown PageDown PageUp ArrowDown Enter
+> by('p').selectedIndex
+= 20
+"##) == ""
+}
+
+test "an open list has the wheel to itself, a turn elsewhere only puts it away, and what a field suggests goes as the page scrolls" {
+    assert play(r##"
+<style>* { margin: 0 } body { height: 3000px } select, input { position: absolute; top: 0; left: 0; width: 100px; height: 20px; appearance: none; border: 0; padding: 0; font: 10px monospace } #i { left: 200px } #p { position: absolute; top: 300px }</style><select id=s><option>a<option>b</select><input id=i list=l><datalist id=l><option>x</datalist><p id=p>p</p>
+> let turns = 0; const now = () => [by('s').matches(':open'), by('s').value, scrollY, turns].join(' '); addEventListener('wheel', () => turns++); now()
+= false a 0 0
+wheel p 0 50
+> now()
+= false a 50 1
+wheel p 0 -50
+click s
+wheel s+0+30 0 50
+> now()
+= true a 0 2
+key ArrowDown
+wheel p 0 50
+> now()
+= false b 0 2
+wheel p 0 50
+> now()
+= false b 50 3
+> scrollTo(0, 0); by('i').focus()
+key ArrowDown
+click i+0+20
+> by('i').value
+= x
+> by('i').value = ''
+key ArrowDown
+wheel p 0 50
+click i+0+70
+> [now(), by('i').value].join()
+= false b 50 4,
+"##) == ""
+}
+
 test "two clicks beside a line take its last word, also where a space follows that nobody sees" {
     assert play(r##"
 <style>* { margin: 0; font: 20px/30px monospace } p { width: 11ch; height: 90px }</style><p id=a>The Price considerably more</p><p id=b>
@@ -457,6 +597,96 @@ click a+50+-30 2
 click b+50+-30 2
 > now()
 = word
+"##) == ""
+}
+
+test "two clicks beyond the last letter of a line in an editor only put the caret there, so that nothing typed takes the place of a word" {
+    assert play(r##"
+<style>* { margin: 0; font: 20px/30px monospace } #e { width: 300px; height: 300px } i { display: inline-block; width: 20px; height: 20px }</style><div id=e contenteditable><p id=a>Dear Ada</p><p id=b>a <b>word</b></p><p id=c style="width: 250px">one considerably longer line</p><p id=d>to <span id=n contenteditable=false>Bo</span></p></div>
+> const now = p => getSelection() + '|' + by(p).innerHTML
+click a 2
+key x
+> now('a')
+= |Dear Adax
+click b+-90+0 2
+> now('b')
+= word|a <b>word</b>
+click b 2
+key y
+> now('b')
+= |a <b>wordy</b>
+click c+120+-15 2
+> now('c')
+= |one considerably longer line
+click n 2
+> now('d')
+= Bo|to <span id="n" contenteditable="false">Bo</span>
+click e+0+140 2
+key u
+> now('d')
+= |to <span id="n" contenteditable="false">Bo</span>u
+"##) == ""
+}
+
+test "two clicks beyond the end of a line in a text area only put the caret there, but on its last line they take the word, as in Chrome" {
+    assert play(r##"
+<style>textarea { font: 20px/30px monospace; border: 0; padding: 0; width: 300px; height: 90px }</style><textarea id=t>in the garden&#10;with (words)&#10;last one</textarea>
+> const now = () => { const [a, b] = [by('t').selectionStart, by('t').selectionEnd]; return a + '-' + b }
+click t+100+-30 2
+> now()
+= 13-13
+key x
+click t+-25+-30 2
+> now()
+= 7-14
+click t+100+0 2
+> now()
+= 27-27
+click t+100+30 2
+> now()
+= 33-36
+"##) == ""
+}
+
+test "Enter with Control or Alt adds nothing to a text and sends no form, but the page hears of it" {
+    assert play(r##"
+<form onsubmit="log.push('sent'); return false"><input id=i value=one><textarea id=t>one</textarea><button id=b>go</button></form><div id=e contenteditable>one</div><input id=c type=checkbox>
+> window.log = []; addEventListener('keypress', e => log.push(e.key + e.keyCode)); const now = () => log.splice(0).join() + ' ' + by('t').value.length + by('e').innerHTML
+click i
+key Control+Enter Alt+Enter Enter
+> now()
+= Enter10,Enter13,sent 3one
+click t
+key Control+Enter Control+Shift+Enter Alt+Enter Meta+Enter
+> now()
+= Enter10,Enter10,Enter13 3one
+click e
+key Control+Enter Alt+Enter Meta+Enter
+> now()
+= Enter10,Enter13 3one
+> by('c').focus()
+key Shift+Space
+> by('c').checked
+= true
+"##) == ""
+}
+
+test "Space presses a button or a box whatever else is held, and a click by the keys says what that is" {
+    assert play(r##"
+<form onsubmit="return false"><button id=b type=button>b</button><input id=c type=checkbox><input id=t><button id=go>go</button></form>
+> window.log = []; addEventListener('click', e => log.push(['shift', 'ctrl', 'alt', 'meta'].filter(k => e[k + 'Key']).join('+') + ' ' + e.target.id)); const now = () => log.splice(0).join()
+  by('b').focus()
+key Space Shift+Space Control+Space Alt+Space Enter Shift+Enter Control+Enter
+> now()
+=  b,shift b,ctrl b,alt b, b,shift b
+> by('c').focus()
+key Shift+Space Control+Shift+Space Control+Space
+> now() + by('c').checked
+= shift c,shift+ctrl c,ctrl ctrue
+> by('t').focus()
+key Enter Shift+Enter
+> now()
+=  go,shift go
 "##) == ""
 }
 
@@ -670,6 +900,25 @@ click g+0+20 3
 "##) == ""
 }
 
+test "three clicks take a picture or a name at the end of a paragraph along" {
+    assert play(r##"
+<style>* { margin: 0; font: 20px/30px monospace } img { width: 20px; height: 20px } #e { width: 300px }</style><div id=e contenteditable><p id=a>so good <img></p><p id=b><img> hi <i contenteditable=false>@Ada</i></p><p id=c>end</p></div><p id=d>on <b>it</b> <img></p>
+> const now = () => by('e').innerHTML.replace(/ id="\w+"/g, ''), got = () => { const r = getSelection().getRangeAt(0); return r.toString() + '|' + r.cloneContents().querySelectorAll('img, i').length }
+click d+-100+0 3
+> got()
+= on it |1
+click a+-140+0 3
+> got()
+= so good |1
+click a+100+0 3
+> got()
+= so good |1
+key x
+> now()
+= <p>x<img> hi <i contenteditable="false">@Ada</i></p><p>end</p>
+"##) == ""
+}
+
 test "three clicks in a text box take the line with its end" {
     assert play(r##"
 <textarea id=t style="font: 16px/20px monospace; width: 200px; height: 60px; padding: 0; border: 0">one two&#10;&#10;three</textarea>
@@ -794,6 +1043,34 @@ click k
 = blur in, focus k, click k, blur k, focus b
 click n
 = blur b, focus n, click n
+"##) == ""
+}
+
+test "with Alt the mouse selects words of a link, and neither takes it along nor clicks it" {
+    assert play(r##"
+<p><a id=a href=#x>one two three four</a></p>
+> watch('click dragstart selectstart'); 0
+mouse move a+-20+0
+mouse down a+-20+0 Alt
+= selectstart #text
+mouse move a+-10+0 Alt
+mouse move a+20+0 Alt
+mouse up a+20+0 Alt
+= 
+> [getSelection().toString().length > 2, location.hash].join()
+= true,#y
+> getSelection().removeAllRanges()
+mouse down a+-20+0
+mouse move a+-10+0
+= dragstart a
+mouse move a+20+0
+mouse up a+20+0
+> location.hash
+= #y
+click a
+= click a
+> location.hash
+= #x
 "##) == ""
 }
 
@@ -1115,6 +1392,23 @@ click p
 "##) == ""
 }
 
+test "a click with Shift goes on by words after two clicks, on the page, in an editor and in a field" {
+    assert play(r##"
+<style>body { margin: 0; font: 20px monospace } p, div, input, textarea { display: block; width: 400px; height: 30px; margin: 0; padding: 0; border: 0; font: inherit; white-space: pre }</style><p id=a>alpha beta gamma</p><div id=b contenteditable>alpha beta gamma</div><input id=c value="alpha beta gamma"><textarea id=d>alpha beta gamma</textarea>
+> const seen = []; for (const x of ['a', 'b', 'c', 'd']) by(x).onclick = e => seen.push(e.shiftKey ? x + getSelection() : '')
+click a+-180+0 2
+click a+-100+0 1 Shift
+click b+-180+0 2
+click b+-100+0 1 Shift
+click c+-180+0 2
+click c+-100+0 1 Shift
+click d+-180+0 2
+click d+-100+0 1 Shift
+> seen.join('').trim()
+= aalpha beta gammabalpha beta gammacalpha beta gammadalpha beta gamma
+"##) == ""
+}
+
 test "in a field that is only read nothing says that it deletes, and a click with Shift from elsewhere only sets the caret" {
     assert play(r##"
 <input id=a readonly value="read only">
@@ -1268,6 +1562,27 @@ click host+-95+0
 click host+-30+0
 > at()
 = 4 4
+"##) == ""
+}
+
+test "blur() on a host takes the focus from what has it in its shadow tree, and from nothing else" {
+    assert play(r##"
+<span id=host></span><span id=other></span><input id=i>
+> by('host').attachShadow({ mode: 'open' }).appendChild(document.createElement('input')).focus(); const at = () => document.activeElement.id; by('other').blur(); const before = at(); by('host').blur(); const after = at(); by('i').focus(); by('host').blur(); [before, after, at()].join()
+= host,,i
+"##) == ""
+}
+
+test "text can be selected in an element that passes the focus on to a button" {
+    assert play(r##"
+<span id=host style="display: inline-block"></span>
+> by('host').attachShadow({ mode: 'open', delegatesFocus: true }).innerHTML = '<span>some words that go on for a while</span> <button>k</button>'
+mouse move host+-60+0
+mouse down host+-60+0
+mouse move host
+mouse up host
+> [document.activeElement.id, getSelection().toString().length > 2].join()
+= host,true
 "##) == ""
 }
 
@@ -1450,8 +1765,110 @@ key x
 act press Control+c
 > into('<p>abcd</p>')
 act press Control+v
-> got.replaceAll('"', "'")
-= <pre><span class='l' style='display: block;'>if</span><span class='l' style='display: block;'>  go</span></pre>
+> now()
+= "<p>ab</p><pre><span class='l' style='display: block;'>if</span><span class='l' style='display: block;'>  go</span></pre><p>cd</p>"
+"##) == ""
+}
+
+test "up and down go on in the column where Page Up or Page Down left the caret" {
+    assert play(r##"
+<textarea id=t rows=9 cols=20>mmmmmm\nmmmmmm\nmmmmmm</textarea><pre id=e contenteditable>mmmmmm\nmmmmmm\nmmmmmm</pre>
+> by('t').value = by('e').textContent = 'mmmmmm\nmmmmmm\nmmmmmm'; by('t').focus(); by('t').setSelectionRange(10, 10)
+key PageUp ArrowDown
+> by('t').selectionStart
+= 7
+key PageDown ArrowUp
+> by('t').selectionStart
+= 13
+> by('t').style = 'font: 16px/20px monospace; padding: 0; border: 0; height: 160px'; by('t').value = Array(8).fill('mm').join('\n'); by('t').setSelectionRange(0, 0)
+key PageDown
+> by('t').selectionStart
+= 23
+> by('t').style.height = '60px'; by('t').setSelectionRange(4, 4)
+key Shift+PageDown PageUp
+> by('t').selectionStart
+= 0
+> by('e').focus(); getSelection().collapse(by('e').firstChild, 10)
+key PageUp ArrowDown
+> getSelection().focusOffset
+= 7
+key PageDown ArrowUp
+> getSelection().focusOffset
+= 13
+"##) == ""
+}
+
+test "Enter opens one empty line and not two, also behind Shift and Enter and in front of a bold word, and Backspace takes it away again" {
+    assert play(r##"
+<div id=e contenteditable></div>
+> const fill = (html, find, i = 0) => { by('e').innerHTML = html; by('e').focus(); const n = document.createTreeWalker(by('e'), 4); while (find && n.nextNode() && !n.currentNode.data.includes(find)); getSelection().collapse(find ? n.currentNode : by('e').firstChild, i) }, now = () => by('e').innerHTML
+  fill('<p><br></p>')
+key Shift+Enter Enter x
+> now()
+= <p><br><br></p><p>x</p>
+> fill('<ul><li><br></li></ul>'); getSelection().collapse(by('e').firstChild.firstChild, 0)
+key Shift+Enter Enter x
+> now()
+= <ul><li><br><br></li><li>x</li></ul>
+> fill('<p><u>one</u> <a href="#x">two</a></p>', 'one', 3)
+key Enter Enter x
+> now()
+= <p><u>one</u></p><p><br></p><p>x<a href="#x">two</a></p>
+> fill('<b>one</b> two', 'one')
+key Enter
+> now()
+= <div><b><br></b></div><b>one</b> two
+key Backspace x
+> now()
+= <div><b>xone</b> two</div>
+"##) == ""
+}
+
+test "Page Up and Page Down leave what is selected where no page follows, and the end of a last line that nobody sees is nothing to delete" {
+    assert play(r##"
+<textarea id=t></textarea><div id=e contenteditable=plaintext-only></div>
+> by('t').value = 'abcd'; by('e').textContent = 'abcd'
+  const field = () => by('t').selectionStart + ' ' + by('t').selectionEnd, host = () => getSelection().anchorOffset + ' ' + getSelection().focusOffset
+  by('t').focus(); by('t').setSelectionRange(1, 4)
+key PageDown
+> field()
+= 1 4
+> by('t').setSelectionRange(0, 2)
+key PageUp
+> field()
+= 0 2
+key PageDown
+> field()
+= 4 4
+> by('e').focus(); getSelection().setBaseAndExtent(by('e').firstChild, 1, by('e').firstChild, 4)
+key PageDown
+> host()
+= 1 4
+> getSelection().setBaseAndExtent(by('e').firstChild, 0, by('e').firstChild, 2)
+key PageUp
+> host()
+= 0 2
+key PageDown Enter Shift+ArrowRight Backspace x
+> by('e').textContent
+= abcdx
+> by('e').innerHTML = '<p>one\n\n</p><p>two</p>'; getSelection().collapse(by('e').firstChild.firstChild, 4)
+key ArrowRight x
+> by('e').textContent
+= one\n\nxtwo
+"##) == ""
+}
+
+test "Backspace in the first of two empty lines takes nothing, and in the only line of an editor all that is around it" {
+    assert play(r##"
+<div id=e contenteditable></div>
+> const fill = html => { by('e').innerHTML = html; by('e').focus(); getSelection().collapse(by('e').firstChild, 0) }; fill('<p><br></p><p><br></p>')
+key Backspace x
+> by('e').innerHTML
+= <p>x</p><p><br></p>
+> fill('<h2><br></h2>')
+key Backspace x
+> by('e').innerHTML
+= x
 "##) == ""
 }
 
@@ -1701,23 +2118,98 @@ key ArrowDown ArrowDown ArrowDown
 "##) == ""
 }
 
-test "in fields and editors inside of something draggable the mouse selects text" {
+test "in something draggable the mouse selects the words of a text area or an editor. Beside those and in a field of one line it takes along what is around" {
     assert play(r##"
-<div id=d draggable=true style="height: 200px; width: 300px"><input id=i value=hello draggable=true><p id=e contenteditable>some text</p></div>
-> watch('dragstart dragend')
-mouse down i
-mouse move i+30+0
-=
-mouse up i+30+0
-mouse down e
-mouse move e+30+0
-=
-mouse up e+30+0
-mouse down d+0+80
-mouse move d+30+80
+<style>* { margin: 0; border: 0; padding: 0; font: 10px/20px monospace } input, textarea, p { display: block; width: 200px; height: 20px }</style>
+<div id=d draggable=true><input id=i value="some words"><textarea id=t>some words</textarea><p id=e contenteditable>some words</p><input id=n draggable=true value="some words"><input id=o disabled></div>
+> watch('dragstart dragend'); by('n').ondragstart = e => { e.preventDefault() }
+  const now = () => document.activeElement.id + ' ' + (getSelection() + '' !== ''); 0
+mouse down i+-70+0
+mouse move i+-67+0
+mouse move i+-40+0
 = dragstart d
-mouse up d+30+80
+mouse up i+-40+0
 = dragend d
+> now()
+= i false
+mouse down i+-60+0 Shift
+mouse move i+-40+0 Shift
+=
+mouse up i+-40+0 Shift
+> now()
+= i true
+mouse down t+-70+0
+mouse move t+-40+0
+=
+mouse up t+-40+0
+> now()
+= t true
+> by('t').setSelectionRange(0, 0)
+mouse down t+50+0
+mouse move t+80+0
+= dragstart d
+mouse up t+80+0
+= dragend d
+mouse down e+-70+0
+mouse move e+-40+0
+=
+mouse up e+-40+0
+> now()
+= e true
+> getSelection().collapse(by('e'), 0)
+mouse down e+50+0
+mouse move e+80+0
+= dragstart d
+mouse up e+80+0
+= dragend d
+> by('e').innerHTML = '<b id=w draggable=true>some words</b>'
+mouse down w+-20+0
+mouse move w+10+0
+=
+mouse up w+10+0
+> now()
+= e true
+mouse down n+-70+0
+mouse move n+-40+0
+= dragstart n
+mouse up n+-40+0
+> now()
+= n true
+> by('i').focus(); by('i').select()
+mouse down i+-70+0
+mouse move i+-40+0
+= dragstart i
+mouse up i+-40+0
+= dragend i
+mouse down o
+mouse move o+30+0
+= dragstart d
+mouse up o+30+0
+= dragend d
+"##) == ""
+}
+
+test "what the mouse takes along is decided when it first moves, and not when the button goes down" {
+    assert play(r##"
+<style>* { margin: 0 } div { height: 50px; width: 300px }</style><div id=a>some words</div><div id=b draggable=true>some words</div><div id=c>some words</div>
+> watch('dragstart dragend')
+mouse down a
+> by('a').draggable = true
+mouse move a+30+0
+= dragstart a
+mouse up a+30+0
+= dragend a
+mouse down b
+> by('b').draggable = false
+mouse move b+30+0
+=
+mouse up b+30+0
+mouse down c
+mouse move c+30+0
+> by('c').draggable = true
+mouse move c+60+0
+=
+mouse up c+60+0
 "##) == ""
 }
 
@@ -1770,6 +2262,14 @@ click b
 = slot>button>root>host b>slot>button>root
 > const r = by('host').getBoundingClientRect(); [document.elementFromPoint(r.x + 12, r.y + 12).id, by('host').shadowRoot.elementFromPoint(r.x + 12, r.y + 12).localName].join()
 = host,p
+> const d = document.body.appendChild(document.createElement('div')); d.attachShadow({ mode: 'open' }).innerHTML = '<slot></slot>'; d.innerHTML = '<input id=box><textarea id=area></textarea>'
+> ['box', 'area'].map(id => { const r = by(id).getBoundingClientRect(); return document.elementFromPoint(r.x + 12, r.y + 8).id + ' ' + document.elementsFromPoint(r.x + 12, r.y + 8)[0].id }).join()
+= box box,area area
+> const stack = (root, n) => { const r = n.getBoundingClientRect(); return root.elementsFromPoint(r.x + 4, r.y + 9).map(e => e.id || e.localName).join(' ') }
+> d.id = 'd'; d.shadowRoot.innerHTML = '<p id=wrap><slot></slot></p>'; d.innerHTML = 'text'; stack(d.shadowRoot, d.shadowRoot.firstChild) + ', ' + stack(document, d)
+= wrap d body html, d body html
+> d.remove(); document.body.insertAdjacentHTML('beforeend', '<div id=under>own text</div><div id=over style="margin-top: -18px"><i style="display: contents">text</i></div>'); stack(document, by('over'))
+= over under body html
 "##) == ""
 }
 
@@ -1785,7 +2285,7 @@ click d+-300+0
 = true
 > by('d').closedBy = 'any'
 click d+-300+0
-= pointerdown d, mousedown d, pointerup d, mouseup d, cancel d, close d, toggle d
+= pointerdown d, mousedown d, pointerup d, mouseup d, cancel d, blur d, close d, toggle d
 > document.head.appendChild(document.createElement('style')).textContent = '#d::backdrop { display: none }'
   by('d').closedBy = 'none'; by('d').showModal()
 > said()
@@ -1939,6 +2439,58 @@ out
 click l 1 Alt
 out
 = GET https://shop.example/x as a file 
+"##) == ""
+}
+
+test "the middle button gets what was chosen with keys or by a click, and gives it to the field that has the keyboard" {
+    assert play(r##"
+<style>body { margin: 0; font: 20px monospace } input, textarea, div { display: block; width: 300px; height: 30px; padding: 0; border: 0 } #f { position: absolute; left: -500px }</style><input id=i value=ab><input id=s value=link><input id=w type=password value=secret><div id=t>a terminal</div><textarea id=f></textarea>
+> by('i').focus(); by('s').onclick = () => by('s').select(); by('t').onmousedown = e => { e.preventDefault(); by('f').focus() }
+key Control+a
+out
+= selected ab
+key Shift
+out
+=
+click s
+out
+= cursor text, selected link, something else
+> by('w').focus()
+key Control+a
+out
+=
+middle t
+out
+= cursor default, wants what is selected
+paste xy
+> by('f').value
+= xy
+mouse down t middle
+mouse move t+20+0
+mouse up t+20+0 middle
+out
+=
+> addEventListener('mouseup', e => e.preventDefault())
+middle t
+out
+=
+> by('t').oncontextmenu = () => { by('f').style = 'left: 0; top: 90px; z-index: 1; width: 300px' }
+right t
+out
+= menu  to edit undo
+"##) == ""
+}
+
+test "the keys held down for a click on the button of a form say where its answer goes, as with a link" {
+    assert play(r##"
+<form action=/search><input name=q value=a><button id=b>Go</button></form><form action=/send method=post target=_blank><button id=c>Go</button></form>
+click b 1 Control
+click b 1 Control+Shift
+click b 1 Shift
+click c 1 Control
+click b
+out
+= cursor default, GET https://shop.example/search?q=a in a new tab behind this one, GET https://shop.example/search?q=a in a new tab, GET https://shop.example/search?q=a in a new window, POST https://shop.example/send in a new tab behind this one, GET https://shop.example/search?q=a
 "##) == ""
 }
 
@@ -2559,6 +3111,35 @@ out
 "##) == ""
 }
 
+test "the menu of the right button knows what can be undone, and where a text brings its looks along" {
+    assert play(r##"
+<input id=a><textarea id=b></textarea><div id=c contenteditable>words <input id=d></div><div id=e contenteditable=plaintext-only>words</div>
+right a
+out
+= cursor text, menu  to edit
+> by('a').focus()
+key x
+out
+right b
+out
+= menu  to edit undo
+key Control+z
+out
+right a
+out
+= menu  to edit redo
+right d
+out
+= menu  to edit redo
+right c
+out
+= menu  to edit undo redo rich
+right e
+out
+= menu  to edit undo redo
+"##) == ""
+}
+
 test "a key brings the menu of what has the focus" {
     assert play(r##"
 <input id=a value="some words" style="position: absolute; left: 30px; top: 50px; height: 20px; box-sizing: border-box">
@@ -2701,6 +3282,88 @@ mouse move a+-20+0
 mouse up a+-20+0
 > [by('a').selectionStart, by('a').selectionEnd].join()
 = 5,8
+"##) == ""
+}
+
+test "where the page puts another text under the mouse after the press, pulling it selects nothing" {
+    assert play(r##"
+<style>* { margin: 0; font: 20px/30px monospace } p { width: 200px }</style><p id=a>one</p><p id=p>pressed</p><p id=b>two</p>
+mouse down p+-50+0
+> by('p').textContent = 'changed'; 0
+= 0
+mouse move p+-20+0
+mouse move b
+mouse up b
+> getSelection().isCollapsed
+= true
+"##) == ""
+}
+
+test "pulling the mouse over an empty box that can't be selected takes nothing from beside it" {
+    assert play(r##"
+<style>* { margin: 0; font: 20px/30px monospace } #c { position: absolute; left: 100px; top: 0; width: 300px; height: 200px } #e { margin-top: 60px; height: 60px; user-select: none }</style><p>one</p><p>two</p><p>three</p><p>four</p><p>five</p><p>six</p><div id=c><div id=e></div></div>
+mouse down c+0+-80
+mouse move e
+mouse up e
+> String(getSelection()).length
+= 0
+"##) == ""
+}
+
+test "what a page forbids to select while something is dragged isn't selected once that is down" {
+    assert play(r##"
+<style>* { margin: 0; font: 20px/30px monospace }</style><p contenteditable>zero</p><p id=a>one word</p><p id=b>two words</p><p id=c>three words</p><p id=d contenteditable>four</p>
+> document.onpointermove = e => { if (e.buttons && e.clientY > 70) document.body.style.userSelect = 'none' }; document.onpointerup = () => document.body.style.userSelect = ''; 0
+= 0
+mouse down a+0+0
+mouse move b
+mouse move c
+mouse move d
+mouse up d
+> getSelection().isCollapsed
+= true
+"##) == ""
+}
+
+test "nothing stays selected either where one part of the page can still be selected meanwhile" {
+    assert play(r##"
+<style>* { margin: 0; font: 20px/30px monospace }</style><p id=a>one word</p><p id=b>two words</p><p id=c style="user-select: text">three words</p>
+> document.onpointermove = e => { if (e.buttons) document.body.style.userSelect = 'none' }; document.onpointerup = () => document.body.style.userSelect = ''; 0
+= 0
+mouse down a+0+0
+mouse move b
+mouse up b
+> getSelection().isCollapsed
+= true
+"##) == ""
+}
+
+test "over what can't be selected the mouse selects up to the next that can, or to the end of the last" {
+    assert play(r##"
+<style>* { margin: 0; font: 20px/30px monospace } i { user-select: none; display: block }</style><p id=a>one</p><i id=b>two</i><p id=c>three</p><i id=d>four</i>
+> const now = () => { const s = getSelection(); return s.anchorNode.data + ' to ' + s.focusNode.data + ' ' + s.focusOffset }; 0
+= 0
+mouse down a
+mouse move b
+> now()
+= one to three 0
+mouse move d
+> now()
+= one to three 5
+mouse up d
+"##) == ""
+}
+
+test "on a canvas the mouse selects nothing, and what is selected stays" {
+    assert play(r##"
+<style>* { margin: 0; font: 20px/30px monospace } canvas { display: block }</style><p id=a>one two</p><canvas id=c width=200 height=60></canvas><p id=b>three</p>
+> getSelection().selectAllChildren(by('a')); 0
+= 0
+mouse down c
+mouse move b
+mouse up b
+> String(getSelection())
+= one two
 "##) == ""
 }
 

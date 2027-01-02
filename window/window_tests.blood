@@ -292,7 +292,7 @@ test "symbols to characters" {
     for (sym, want) in samples { assert character(sym) is .Some(c) && text_of(c) == want }
     let others: [u32; 7] = [0, 0x01A4, 0x0100_D800, 0x0111_0000, 0xFF0D, 0xFE51, 0xFFFF_FFFF]
     for sym in others { assert character(sym).is_none() }
-    assert name_of(0xFFBE) == .Some("F1") && name_of(0xFFD5) == .Some("F24") && name_of(0xFF52) == .Some("ArrowUp")
+    assert name_of(0xFFBE) == .Some("F1") && name_of(0xFFD5) == .Some("F24") && name_of(0xFF52) == .Some("ArrowUp") && name_of(0xFF0A) == .Some("Enter")
     assert place_of(9) == "Escape" && place_of(38) == "KeyA" && place_of(225) == "BrowserSearch"
     assert place_of(8) == "Unidentified" && place_of(92) == "Unidentified" && place_of(255) == "Unidentified"
 }
@@ -312,14 +312,15 @@ test "modifiers and layouts pick the symbol" {
     assert end.key == "End" && end.text == "" && end.code == "ShiftRight" || end.key == "End"
 }
 
-test "keys have the numbers that Windows gives them, whatever is held with them" {
+test "keys have the numbers that Chrome gives them, whatever is held with them" {
     let k = Keyboard { map: parse_keymap(keymap([])), ..Keyboard.new() }
     assert [k.turn(50, state, true).number for state in [0u32, SHIFT_BIT, LOCK_BIT, CONTROL_BIT, 1 << 13]] == [65, 65, 65, 65, 0]
-    // German, Swedish, French, Hungarian, Russian and Dvorak. 0 is what a US keyboard has there.
+    // German, Swedish, French, Hungarian, Japanese, Russian and Dvorak. 0 is what a US keyboard has there.
     for (sign, place, want) in [
-        ("z", "KeyY", 90u8), ("y", "KeyZ", 89), ("ü", "BracketLeft", 221), ("+", "BracketRight", 187), ("ß", "Minus", 219), ("", "Equal", 221), ("-", "Slash", 189), ("<", "IntlBackslash", 226), ("1", "Digit1", 49), ("+", "NumpadAdd", 0),
-        ("å", "BracketLeft", 221), ("ö", "Semicolon", 192), ("ä", "Quote", 222), ("'", "Backslash", 191), ("§", "Backquote", 220), ("+", "Minus", 187), ("a", "KeyQ", 65), (",", "KeyM", 188), (";", "Comma", 190), ("&", "Digit1", 0),
-        ("0", "Backquote", 48), ("я", "KeyZ", 0), ("ж", "Semicolon", 0), ("ю", "Period", 0), (";", "KeyZ", 186), ("s", "Semicolon", 83), ("/", "BracketLeft", 191), (";", "Semicolon", 0), ("'", "Quote", 0), ("", "ArrowLeft", 0),
+        ("z", "KeyY", 90u8), ("y", "KeyZ", 89), ("ü", "BracketLeft", 186), ("+", "BracketRight", 187), ("ß", "Minus", 219), ("", "Equal", 0), ("-", "Slash", 189), ("<", "IntlBackslash", 0), ("1", "Digit1", 49), ("+", "NumpadAdd", 0),
+        ("å", "BracketLeft", 221), ("ö", "Semicolon", 192), ("ä", "Quote", 0), ("'", "Backslash", 191), ("§", "Backquote", 220), ("+", "Minus", 187), ("a", "KeyQ", 65), (",", "KeyM", 188), (";", "Comma", 190), ("-", "Digit6", 0),
+        ("0", "Backquote", 48), ("ö", "Digit0", 192), ("[", "BracketRight", 0), ("@", "BracketLeft", 0), (":", "Quote", 186), ("^", "Equal", 0), ("я", "KeyZ", 0), ("ж", "Semicolon", 0), (".", "Slash", 191), (";", "KeyZ", 186),
+        ("s", "Semicolon", 83), (";", "Semicolon", 186), ("'", "Quote", 222), ("", "ArrowLeft", 0),
     ] { assert number_of(sign, place) == want }
 }
 
@@ -355,6 +356,13 @@ test "dead keys" {
     let _ = k.turn(56, 0, true)
     let both = k.turn(50, SHIFT_BIT, true)
     assert both.key == "Á" && both.text == "Á"
+}
+
+test "the accent of a dead key stays in the field it was typed in" {
+    let d = stage()
+    assert typed(mut d.keyboard, [(54, 0)]) == ""
+    d.leave_method()
+    assert typed(mut d.keyboard, [(50, 0)]) == "a"
 }
 
 test "the Compose key" {
@@ -735,30 +743,30 @@ test "windows: around the content is its shadow, which nobody sees around a larg
     let w = d.new_window("One", 800, 500)
     let (all, extents) = (requests(mut d), atom(d, "_GTK_FRAME_EXTENTS"))
     let plate = d.windows[0].plate
-    // Both can let something through, and the content lies 32 pixels within the other.
+    // Both can let something through, and the content lies 20 pixels within the other.
     let made = [x.clone() for x in all if x.0 == CREATE_WINDOW]
-    assert made.len() == 2 && made[0].1 == 32 && made[0].2.view_of()[..4] == [w.id, d.screen.root, 0, pair(864, 564)] && made[1].1 == 32 && made[1].2.view_of()[..4] == [plate, w.id, pair(32, 32), pair(800, 500)]
-    assert all.any({ x => x.0 == CHANGE_PROPERTY && x.2[1] == extents && x.2.view_of()[5..] == [32, 32, 32, 32] })
+    assert made.len() == 2 && made[0].1 == 32 && made[0].2.view_of()[..4] == [w.id, d.screen.root, 0, pair(840, 540)] && made[1].1 == 32 && made[1].2.view_of()[..4] == [plate, w.id, pair(20, 20), pair(800, 500)]
+    assert all.any({ x => x.0 == CHANGE_PROPERTY && x.2[1] == extents && x.2.view_of()[5..] == [20, 20, 20, 20] })
     // The mouse is heard 12 pixels far, and what is opaque leaves out the corners.
-    assert all.any({ x => x.0 == 150 && x.2 == [0x200, w.id, 0, pair(20, 20), pair(824, 524)] }) && all.any({ x => x.0 == CHANGE_PROPERTY && x.2[1] == atom(d, "_NET_WM_OPAQUE_REGION") && x.2.view_of()[5..9] == [32, 42, 800, 480] })
+    assert all.any({ x => x.0 == 150 && x.2 == [0x200, w.id, 0, pair(8, 8), pair(824, 524)] }) && all.any({ x => x.0 == CHANGE_PROPERTY && x.2[1] == atom(d, "_NET_WM_OPAQUE_REGION") && x.2.view_of()[5..9] == [20, 35, 800, 470] })
     assert d.free_edges(w) == 15
-    let events = hear(mut d, [sized(w, 100, 80, 964, 664)])
-    assert events.len() == 1 && events[0].kind is .Resized { width, height } && (width, height) == (900, 600) && d.place_of(w) == (132, 112)
-    assert requests(mut d).any({ x => x.0 == CONFIGURE_WINDOW && x.2 == [plate, PLACE_AND_SIZE, 32, 32, 900, 600] })
+    let events = hear(mut d, [sized(w, 100, 80, 940, 640)])
+    assert events.len() == 1 && events[0].kind is .Resized { width, height } && (width, height) == (900, 600) && d.place_of(w) == (120, 100)
+    assert requests(mut d).any({ x => x.0 == CONFIGURE_WINDOW && x.2 == [plate, PLACE_AND_SIZE, 20, 20, 900, 600] })
     // Large it has the size of the screen, and the shadow lies beyond that.
-    let events = hear(mut d, [sized(w, 0xFFE0, 0xFFE0, 1664, 1064)])
+    let events = hear(mut d, [sized(w, 0xFFEC, 0xFFEC, 1640, 1040)])
     assert events.len() == 1 && events[0].kind is .Resized { width, height } && (width, height) == (1600, 1000) && d.place_of(w) == (0, 0)
     let events = tell_state(mut d, w, GROWN)
     let all = requests(mut d)
     assert events.len() == 1 && events[0].kind is .Framed && d.frame(w) == (true, true) && d.free_edges(w) == 0 && d.shape_of(w) == (900.0, 600.0, true)
-    assert all.any({ x => x.0 == 150 && x.2.view_of()[3..] == [pair(32, 32), pair(1600, 1000)] }) && all.any({ x => x.0 == CLEAR_AREA }) && !all.any({ x => x.0 == PUT_IMAGE })
+    assert all.any({ x => x.0 == 150 && x.2.view_of()[3..] == [pair(20, 20), pair(1600, 1000)] }) && all.any({ x => x.0 == CLEAR_AREA }) && !all.any({ x => x.0 == PUT_IMAGE })
     // In half of the screen it goes on at the sides.
     let _ = tell_state(mut d, w, ["MAXIMIZED_VERT"])
     assert d.free_edges(w) == 12 && requests(mut d).count({ x => x.0 == PUT_IMAGE }) == 2
     // The window manager hears that there is no shadow before the window shall fill the screen, and that there is one again before it no longer shall.
     let _ = tell_state(mut d, w, [])
-    let _ = hear(mut d, [sized(w, 100, 80, 964, 664)])
-    for (on, rim, size, inner) in [(true, 0u32, (1600u16, 1000u16), (1600u32, 1000u32)), (false, 32, (964, 664), (900, 600))] {
+    let _ = hear(mut d, [sized(w, 100, 80, 940, 640)])
+    for (on, rim, size, inner) in [(true, 0u32, (1600u16, 1000u16), (1600u32, 1000u32)), (false, 20, (940, 640), (900, 600))] {
         let _ = requests(mut d)
         d.set_full_screen(w, on)
         let all = requests(mut d)
@@ -773,7 +781,7 @@ test "windows: around the content is its shadow, which nobody sees around a larg
     let _ = requests(mut d)
     let events = hear(mut d, [message(87, 0, 32, [(8, 0)])])
     assert events.len() == 1 && events[0].kind is .Framed && d.free_edges(w) == 0
-    assert requests(mut d).any({ x => x.0 == CONFIGURE_WINDOW && x.2 == [w.id, PLACE_AND_SIZE, 28, 28, 908, 608] })
+    assert requests(mut d).any({ x => x.0 == CONFIGURE_WINDOW && x.2 == [w.id, PLACE_AND_SIZE, 16, 16, 908, 608] })
 }
 
 test "windows: a plain edge goes when the window is large, whatever the desktop says first" {
@@ -810,14 +818,14 @@ test "windows: the mouse on the shadow makes it larger, and on the bar takes it 
     let d = stage_with_manager()
     let w = d.new_window("One", 800, 500)
     let (plate, _) = (d.windows[0].plate, requests(mut d))
-    for (x, y, direction, pointer) in [(22u16, 22u16, 0u32, css.Cursor.NwseResize), (400, 30, 1, .NsResize), (840, 25, 2, .NeswResize), (836, 300, 3, .EwResize), (838, 538, 4, .NwseResize), (400, 540, 5, .NsResize), (25, 536, 6, .NeswResize), (28, 300, 7, .EwResize)] {
+    for (x, y, direction, pointer) in [(10u16, 10u16, 0u32, css.Cursor.NwseResize), (400, 18, 1, .NsResize), (828, 13, 2, .NeswResize), (824, 300, 3, .EwResize), (826, 526, 4, .NwseResize), (400, 528, 5, .NsResize), (13, 524, 6, .NeswResize), (16, 300, 7, .EwResize)] {
         assert hear(mut d, [mouse_on(6, 0, w.id, x, y)]).is_empty() && edge_pointer(d.windows[0].edge) == pointer && requests(mut d).is_empty()
         assert hear(mut d, [mouse_on(4, 1, w.id, x, y)]).is_empty()
         let all = requests(mut d)
         assert all.len() == 2 && all[0].0 == UNGRAB_POINTER && all[1].2[4] == atom(d, "_NET_WM_MOVERESIZE") && all[1].2.view_of()[5..8] == [x.to_u32() + 100, y.to_u32() + 100, direction]
     }
     // On its way to the content it comes by the window around that, and then it has the pointer of the page.
-    assert hear(mut d, [mouse_on(7, 1, w.id, 40, 40)]).is_empty() && d.windows[0].edge == 0
+    assert hear(mut d, [mouse_on(7, 1, w.id, 28, 28)]).is_empty() && d.windows[0].edge == 0
     let events = hear(mut d, [mouse_on(7, 0, plate, 8, 9), mouse_on(4, 1, plate, 8, 9)])
     assert events.len() == 2 && events[1].window == w && events[1].kind is .Mouse(m) && m.kind == .Down && (m.x, m.y) == (8.0, 9.0)
     d.drag_window(w)
@@ -830,16 +838,38 @@ test "windows: the mouse on the shadow makes it larger, and on the bar takes it 
 test "windows: the shadow goes on below round corners" {
     let d = stage_with_manager()
     let w = d.new_window("One", 800, 500)
-    let _ = requests(mut d)
+    for (code, is_front) in [(9u8, true), (10, false)] {
+        let _ = requests(mut d)
+        let _ = hear(mut d, [message(code, 0, 32, [(4, w.id)])])
+        // The rim has another shadow then, too.
+        assert requests(mut d).count({ x => x.0 == PUT_IMAGE }) == 4
+        provide { std.os.Libc, std.Unsafe, Memory, odin.Paper } {
+            d.shared.refused = true
+            d.begin(w, 0, 0, 3, 2)
+            for _ in 0..2 { d.put([0, 0x8080_8080, 0xFF12_3456]) }
+        }
+        let all = requests(mut d)
+        let row = all[all.find_index({ x => x.0 == PUT_IMAGE }) ?? 0].2.view_of()[5..8].to_vec()
+        // As dark as the shadow is there, half as much, and nothing where the window is opaque.
+        let (one, two) = (GNOME.at(0.5, 0.5, 800.0, 500.0, is_front), GNOME.at(1.5, 0.5, 800.0, 500.0, is_front) >> 24)
+        assert one >> 24 > 5 && row == [one, 0x8080_8080 + (two * 127 / 255 << 24), 0xFF12_3456]
+    }
+}
+
+test "windows: one on X has the colour of the bar until its first picture, and none from then on" {
+    let d = stage()
+    let w = d.new_window("One", 800, 500, false, .None, 0xFF11_2233)
+    let (plate, all) = (d.windows[1].plate, requests(mut d))
+    assert all.any({ x => x.0 == CREATE_WINDOW && x.2[0] == plate && x.2[6] & 3 == 2 && x.2[7] == 0xFF11_2233 }) && d.is_unseen(w)
     provide { std.os.Libc, std.Unsafe, Memory, odin.Paper } {
         d.shared.refused = true
-        d.begin(w, 0, 0, 3, 2)
-        for _ in 0..2 { d.put([0, 0x8080_8080, 0xFF12_3456]) }
+        for _ in 0..2 {
+            d.begin(w, 0, 0, 1, 1)
+            d.put([0xFF12_3456])
+        }
     }
-    let row = requests(mut d)[0].2.view_of()[5..8].to_vec()
-    // As dark as the shadow is there, half as much, and nothing where the window is opaque.
-    let (one, two) = (shade_of(soft_within(32.5, 864.0) * soft_within(28.5, 564.0)) >> 24, shade_of(soft_within(33.5, 864.0) * soft_within(28.5, 564.0)) >> 24)
-    assert one > 20 && row == [one << 24, 0x8080_8080 + (two * 127 / 255 << 24), 0xFF12_3456]
+    let all = requests(mut d)
+    assert [x.0 for x in all] == [CHANGE_WINDOW, PUT_IMAGE, PUT_IMAGE] && all[0].2 == [plate, 1, 0] && !d.is_unseen(w)
 }
 
 test "windows: the size that one has without all the room of the screen" {
@@ -860,6 +890,71 @@ test "windows: the size that one has without all the room of the screen" {
     assert !d.shape_of(w).2
     let _ = hear(mut d, [sized[2].clone()])
     assert d.shape_of(w) == (700.0, 500.0, false)
+    // Others tell first that it has all of it.
+    d.screen = Screen { width: 1920, height: 1080, ..d.screen }
+    let _ = hear(mut d, [news.clone()])
+    let _ = hear(mut d, [property(d, atom(d, "ATOM"), 32, 0, both)])
+    assert d.shape_of(w) == (700.0, 500.0, true)
+    let _ = hear(mut d, [sized[0].clone()])
+    assert d.shape_of(w) == (700.0, 500.0, true)
+    // So does a new window, and the screen may be hardly larger than that.
+    for (width, height) in [(1920u32, 1080u32), (560, 340)] {
+        d.screen = Screen { width, height, ..d.screen }
+        let w = d.new_window("Large", 500, 300, true)
+        let _ = hear(mut d, [message(28, 0, 32, [(4, w.id), (8, atom(d, "_NET_WM_STATE"))])])
+        let _ = hear(mut d, [property(d, atom(d, "ATOM"), 32, 0, both)])
+        assert d.shape_of(w) == (500.0, 300.0, true)
+        let _ = hear(mut d, [message(22, 0, 32, [(8, w.id), (20, pair(width.to_u16(), height.to_u16()))])])
+        assert d.shape_of(w) == (500.0, 300.0, true)
+    }
+}
+
+@target(os: "linux")
+test "X: a window takes another shape, with its shadow around that" {
+    let d = stage_with_manager()
+    d.screen = Screen { width: 1920, height: 1080, ..d.screen }
+    let w = d.new_window("One", 500, 300)
+    let _ = tell_state(mut d, w, GROWN)
+    d.outbox.clear()
+    d.take_shape(w, 620.0, 520.0, false)
+    let (all, more) = (requests(mut d), 2 * d.shadow().wide)
+    assert all.len() == 2 && all[0].0 == SEND_EVENT && all[1].0 == CONFIGURE_WINDOW && all[1].2 == [w.id, 12, 620 + more, 520 + more]
+    d.take_shape(w, 620.0, 520.0, true)
+    assert requests(mut d).is_empty()
+}
+
+@target(os: "linux")
+test "X: windows wait until the desktop looks after them, and let nothing through where nobody says that it does" {
+    provide { std.sys.Host, std.os.Libc, Memory, odin.Sockets, std.tasks.PoolTasks } {
+        for (empty, is_there) in [(0u32, true), (3, true), (std.u32.MAX, false)] {
+            let (d, (ours, theirs)) = (stage(), (try odin.new_line()).ok() ?? (-1i32, -1i32))
+            d.fd = ours
+            d.screen.clear = 0x99
+            scope {
+                // Stands for the server, whose list isn't there for so many questions.
+                let asked: std.tasks.Task<u32, std.tasks.NoError> = fork {
+                    let (question, count) = (Vec.zeroed_u8(24), 0u32)
+                    while (try std.sys.read_raw(theirs, mut question)) == .Ok(24) {
+                        count += 1
+                        let answer = message(1, 0, 32, [(8, if count > empty { 33 } else { 0 })])
+                        answer.put_u16_le(2, count.to_u16())
+                        let _ = try std.os.write_raw_all(theirs, answer.view_of())
+                    }
+                    count
+                }
+                let before = std.sys.Clock.now()
+                assert (try d.wait_for_list()).is_ok()
+                let took = std.sys.Clock.now() - before
+                std.sys.close_raw(ours)
+                let count = std.tasks.Task.join_ok(move asked)
+                if is_there { assert count == empty + 1 } else { assert count > 3 && took >= FOR_LIST }
+            }
+            std.sys.close_raw(theirs)
+            d.fd = -1
+            mix_ink(mut d)
+            assert (d.clear.visual == 0x99) == is_there
+        }
+    }
 }
 
 @target(os: "linux")

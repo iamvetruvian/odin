@@ -52,7 +52,7 @@ pub fn find(t: Tree, d: dom.Dom, c: css.Css, mut fonts: font.Fonts, mut vm: js.V
         while all.next(wanted, i, false, false) is .Some(at) {
             if i == 0 && !is_reachable(d, c, all.letters.view_of()[at..at + wanted.len()]) { break }
             i = at + wanted.len()
-            note_find(mut out, all.letters.view_of()[at..i])
+            note_find(mut out, d, all.letters.view_of()[at..i])
             if out.places.len() >= MAX_FOUND { return out }
         }
     }
@@ -82,12 +82,12 @@ pub fn words_in(t: Tree, d: dom.Dom, c: css.Css, root: dom.NodeId) -> Vec<Writte
         if x.lines.len == 0 || x.kind == .Marker || !d.is_inside(x.node, root) { continue }
         seen.text.clear()
         seen.letters.clear()
-        seen.add_lines(t, c, x.lines)
+        seen.add_lines(t, d, c, x.lines)
         for (from, to) in spell.words(seen.text) {
             let w = Written { text: spell.written(seen.text.view_of()[from..to]), parts: [] }
             for l in seen.letters.view_of()[from..to] {
                 let n = w.parts.len()
-                if n > 0 && w.parts[n - 1].0 == l.node.i { w.parts[n - 1].2 = l.to } else { w.parts.push((l.node.i, l.from, l.to)) }
+                if n > 0 && w.parts[n - 1].0 == l.node.i { w.parts[n - 1] = (l.node.i, std.num.min(w.parts[n - 1].1, l.from), std.num.max(w.parts[n - 1].2, l.to)) } else { w.parts.push((l.node.i, l.from, l.to)) }
             }
             out.push(move w)
         }
@@ -148,8 +148,7 @@ pub fn find_aim(t: Tree, d: dom.Dom, c: css.Css, mut fonts: font.Fonts, mut vm: 
             }
             let part = [x for x in all.letters.view_of()[start..end] if x.node.is_some() && d.is_text(x.node)]
             if part.is_empty() || !is_reachable(d, c, part) { break }
-            let (first, last) = (part[0], part[part.len() - 1])
-            return .Some((Place { node: first.node, at: first.from }, Place { node: last.node, at: last.to }))
+            return .Some(both_ends(d, part))
         }
     }
     .None
@@ -210,7 +209,7 @@ priv fn is_whole(c: u32) -> bool { c >= 0x0E00 && c < 0x0F00 || c >= 0x1780 && c
 priv fn Seen.add_box(mut s: Seen, t: Tree, d: dom.Dom, c: css.Css, mut fonts: font.Fonts, b: BoxId) {
     let x = t.boxes[b.i]
     if x.lines.len > 0 && x.kind != .Marker {
-        s.add_lines(t, c, x.lines)
+        s.add_lines(t, d, c, x.lines)
         s.add_gap()
     }
     if !d.is_element(x.node) || !d.is_tag(x.node, .Svg) { return }
@@ -233,11 +232,24 @@ priv fn Seen.add_gap(mut s: Seen) {
     s.letters.push(Letter { node: dom.NONE, from: 0, to: 0 })
 }
 
+/// The runs of a line in the order in which the document has them: in the tree they stand from left to right, also those of Hebrew and Arabic.
+priv fn Tree.as_written(t: Tree, d: dom.Dom, line: u32) -> Vec<u32> {
+    let runs = t.lines[line].runs
+    let out = [r for r in runs.from..runs.from + runs.len]
+    if out.any({ r => t.runs[r].back }) { js.sort_by(mut out, { a, b => t.runs[a].cmp_written(d, t.runs[b]) }) }
+    out
+}
+
+priv fn Run.cmp_written(a: Run, d: dom.Dom, b: Run) -> Ordering {
+    if a.node == b.node { return a.from.cmp(b.from) }
+    if d.is_earlier(dom.Point { node: a.node, at: 0 }, dom.Point { node: b.node, at: 0 }) { .Less } else { .Greater }
+}
+
 /// Adds what lines show. Between two of them is a space, unless one hangs there already.
-priv fn Seen.add_lines(mut s: Seen, t: Tree, c: css.Css, lines: Range) {
+priv fn Seen.add_lines(mut s: Seen, t: Tree, d: dom.Dom, c: css.Css, lines: Range) {
+    let next = if lines.len > 0 { t.as_written(d, lines.from) } else { [] }
     for i in lines.from..lines.from + lines.len {
-        let runs = t.lines[i].runs
-        for r in runs.from..runs.from + runs.len {
+        for r in next {
             let run: view Run = t.runs[r]
             // What only a stylesheet says is no part of the text, as in Chrome.
             if c.styles[run.style].visibility != .Visible || t.boxes[run.parent.i].pseudo is .Before | .After { continue }
@@ -248,10 +260,15 @@ priv fn Seen.add_lines(mut s: Seen, t: Tree, c: css.Css, lines: Range) {
                 at = end
             }
         }
+        if i + 1 == lines.from + lines.len { break }
+        next = t.as_written(d, i + 1)
         // A long word can go on in the next line.
-        let next = if i + 1 < lines.from + lines.len && t.lines[i + 1].runs.len > 0 { source_at(t.runs[t.lines[i + 1].runs.from], 0) } else { 0 }
-        if s.letters.len() > 0 && next > 0 && s.letters[s.letters.len() - 1].to == next && s.letters[s.letters.len() - 1].node == t.runs[t.lines[i + 1].runs.from].node { continue }
-        if i + 1 < lines.from + lines.len { s.add(' ', Letter { node: dom.NONE, from: 0, to: 0 }) }
+        if next.len() > 0 && s.letters.len() > 0 {
+            let last = s.letters[s.letters.len() - 1]
+            let first: view Run = t.runs[next[0]]
+            if first.from > 0 && last.to == first.from && last.node == first.node { continue }
+        }
+        s.add(' ', Letter { node: dom.NONE, from: 0, to: 0 })
     }
 }
 
@@ -293,14 +310,32 @@ priv fn Seen.folded(s: Seen, mut vm: js.Vm, mut forms: Forms) -> Seen {
             out.letters.push(of)
         }
         let last = out.letters.len()
-        if from == to && last > 0 && out.letters[last - 1].node == of.node { out.letters[last - 1].to = of.to }
+        if from == to && last > 0 && out.letters[last - 1].node == of.node { out.letters[last - 1].to = std.num.max(out.letters[last - 1].to, of.to) }
     }
     out
 }
 
-priv fn note_find(mut out: Found, part: [Letter]) {
-    let (first, last) = (part[0], part[part.len() - 1])
-    out.places.push((Place { node: first.node, at: first.from }, Place { node: last.node, at: last.to }))
+/// Where those of the letters that are from the text `n` begin and end there. They come in the order that one sees them in, so with two
+/// directions in a line the last can be in front of the first.
+priv fn reach(part: [Letter], n: dom.NodeId) -> (u32, u32) {
+    let (from, to) = (std.u32.MAX, 0u32)
+    for x in part {
+        if x.node != n { continue }
+        from = std.num.min(from, x.from)
+        to = std.num.max(to, x.to)
+    }
+    (from, to)
+}
+
+/// Where letters begin and end in the document.
+priv fn both_ends(d: dom.Dom, part: [Letter]) -> (Place, Place) {
+    let (a, b) = (part[0].node, part[part.len() - 1].node)
+    if b.is_some() && !d.is_before(a, b) && d.is_before(b, a) { std.mem.swap(mut a, mut b) }
+    (Place { node: a, at: reach(part, a).0 }, Place { node: b, at: reach(part, b).1 })
+}
+
+priv fn note_find(mut out: Found, d: dom.Dom, part: [Letter]) {
+    out.places.push(both_ends(d, part))
     let i: u64 = 0
     while i < part.len() {
         let from = i
@@ -308,6 +343,6 @@ priv fn note_find(mut out: Found, part: [Letter]) {
         let n = part[from].node.i
         if n == 0 { continue }
         let k = out.marks.ensure(n, [])
-        out.marks.push_at(k, (part[from].from, part[i - 1].to))
+        out.marks.push_at(k, reach(part[from..i], part[from].node))
     }
 }

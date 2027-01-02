@@ -116,6 +116,10 @@ test "commands about text" {
 = <p>one [two] <i>x</i> three</p>
 <p>o[ne <b>two</b> <i><u>x</u></i> <a href="#">l</a> <span style="color:red">y</span> th]ree</p> ; removeFormat
 = <p>o[ne two x <a href="#">l</a> y th]ree</p>
+<p><b style="all: unset">[ab]cd</b></p> ; fontName Arial
+= <p><b style="all: unset"><font face="Arial">[ab]</font>cd</b></p>
+<p style="all: unset">[ab]cd</p> ; bold
+= <p style="all: unset"><b>[ab]</b>cd</p>
 <p>one [two] three</p> ; createLink https://a.example/
 = <p>one <a href="https://a.example/">[two]</a> three</p>
 <p>one <a href="#">t[w]o</a> three</p> ; unlink
@@ -324,6 +328,14 @@ on|e<br>two ; insertUnorderedList
 = <ul><li>on|e</li></ul>two
 | ; insertUnorderedList
 = <ul><li>|<br></li></ul>
+o[ne<ul>tw]o</ul> ; insertUnorderedList
+= <ul><li>o[ne</li><li>tw]o</li></ul>
+o[ne<ul>tw]o</ul> ; insertOrderedList
+= <ol><li>o[ne</li><li>tw]o</li></ol>
+<ul>on|e</ul> ; insertUnorderedList
+= <div>on|e</div>
+<li>on|e</li> ; insertUnorderedList
+= <ul><li>on|e</li></ul>
 f[oo<br>b]ar<br>baz ; indent
 = <blockquote style="margin: 0 0 0 40px; border: none; padding: 0px;">f[oo<br>b]ar</blockquote>baz
 <p>on|e</p> ; indent
@@ -350,6 +362,14 @@ f[oo<br>b]ar<br>baz ; indent
 = <p style="text-align: left;">on|e</p>
 on|e ; justifyCenter
 = <div style="text-align: center;">on|e</div>
+<h2>o|ne<br>two<br>three</h2> ; justifyRight
+= <h2><div style="text-align: right;">o|ne</div>two<br>three</h2>
+<p>one<br>t|wo</p> ; justifyRight
+= <p>one<br><div style="text-align: right;">t|wo</div></p>
+<p>[one<br>two]</p> ; justifyRight
+= <p style="text-align: right;">[one<br>two]</p>
+<p><b>o|ne<br>two</b></p> ; justifyRight
+= <p style="text-align: right;"><b>o|ne</b></p><p><b>two</b></p>
 <ul><li>on|e</li></ul> ; justifyCenter
 = <ul><li style="text-align: center;">on|e</li></ul>
 <p>on|e</p> ; insertHorizontalRule
@@ -430,6 +450,24 @@ one| ; defaultParagraphSeparator p ; insertParagraph ; type x ; defaultParagraph
 = <p>ay|<b>e</b></p>
 <p>x <a href="#">t[wo]</a> y</p> ; type z
 = <p>x <a href="#">tz|</a> y</p>
+<p><a href="#">[one]</a> two</p> ; type x
+= <p>x| two</p>
+<p><a href="#">[one</a></p><p>two]</p> ; type x
+= <p>x|</p>
+<h2><i><a href="#">[one]</a></i></h2> ; type x
+= <h2><i>x|</i></h2>
+<p>a <a href="#">[one]</a></p> ; type x ; type y
+= <p>a <a href="#">x</a>y|</p>
+<p>a <a href="#"><b>[on</b>e]</a></p> ; type x
+= <p>a <b>x|</b></p>
+<p>a <a href="#">[o<b>ne]</b></a></p> ; type x
+= <p>a x|</p>
+<p>a <a href="#"><b>[one]</b></a> b</p> ; type x
+= <p>a <a href="#"><b>x|</b></a> b</p>
+<p><a href="#">[on]e</a></p> ; type x
+= <p><a href="#">x|e</a></p>
+<p><a href="#"><b>[on</b>]e</a></p> ; type x
+= <p><a href="#"><b>x|</b>e</a></p>
 <p>a|<i>bd</i>c</p> ; forwardDelete ; type z
 = <p>az|<i>d</i>c</p>
 <p>a|</p> ; bold ; insertUnorderedList ; type z
@@ -462,6 +500,22 @@ foo[<p>]bar</p> ; delete
 = <table><tbody><tr><td>f|</td><td>r</td></tr></tbody></table>
 <p>f[oo</p><table><tbody><tr><td>ba]r</td></tr></tbody></table> ; delete
 = <p>f|</p><table><tbody><tr><td>r</td></tr></tbody></table>
+<table><tbody><tr><td>foo</td><td>[bar</td></tr></tbody></table><ul><li>ba]z</li></ul> ; delete
+= <table><tbody><tr><td>foo</td><td><br></td></tr></tbody></table><ul><li>|z</li></ul>
+<table><tbody><tr><td>foo</td><td><p>[bar</p></td></tr></tbody></table><ul><li>ba]z</li></ul> ; delete
+= <table><tbody><tr><td>foo</td><td><br></td></tr></tbody></table><ul><li>|z</li></ul>
+<table><tbody><tr><td>[bar</td></tr></tbody></table><ul><li>ba]z</li></ul> ; delete
+= <ul><li>|z</li></ul>
+<table><tbody><tr><td>foo</td><td>[<hr><p>]<br></p></td></tr></tbody></table> ; delete
+= <table><tbody><tr><td>foo</td><td>|<br></td></tr></tbody></table>
+<div><p>foo</p>[bar</div><ul><li>ba]z</li></ul> ; delete
+= <div><p>foo</p></div><ul><li>|z</li></ul>
+<div><img src="pic.png"><p>foo</p><b>[bar</b></div><ul><li>ba]z</li></ul> ; delete
+= <div><img src="pic.png"><p>foo</p></div><ul><li>|z</li></ul>
+<div><hr>[bar</div><ul><li><p>ba]z</p></li></ul> ; delete
+= <div><hr></div><ul><li><p>|z</p></li></ul>
+<div><p>[bar</p></div><ul><li>ba]z</li></ul> ; delete
+= <ul><li>|z</li></ul>
 <p>foo</p><table><tbody><tr><td>|bar</td></tr></tbody></table> ; delete
 = <p>foo</p><table><tbody><tr><td>|bar</td></tr></tbody></table>
 <table><tbody><tr><td>bar</td></tr></tbody></table><p>|foo</p> ; delete
@@ -625,6 +679,38 @@ on|e ; insertHTML <p>x</p><p>y</p>
 = <p>on<a href="x">x</a>y|e</p>
 <p>on|e</p> ; insertHTML <b>x</b> ; type y
 = <p>on<b>xy|</b>e</p>
+<p>u <span class="k">a|bc</span></p> ; insertHTML x
+= <p>u <span class="k">ax|bc</span></p>
+<p>u <a href="#">a|bc</a></p> ; insertHTML <i>x</i>
+= <p>u <a href="#">a<i>x|</i>bc</a></p>
+<p>u <a href="#">a|bc</a></p> ; insertHTML <a href="x">y</a>
+= <p>u <a href="#">a</a><a href="x">y|</a><a href="#">bc</a></p>
+<p>u <span class="k"><b>a|bc</b></span></p> ; insertHTML x
+= <p>u <span class="k"><b>a</b>x|<b>bc</b></span></p>
+<p>u <span style="color: red">a|bc</span></p> ; insertHTML x
+= <p>u <span style="color: red">a</span>x|<span style="color: red">bc</span></p>
+<p>u <span style="background: red">a|bc</span></p> ; insertHTML x
+= <p>u <span style="background: red">ax|bc</span></p>
+<p>u <code>[abc]</code> v</p> ; insertHTML &lt;
+= <p>u <code>&lt;|</code> v</p>
+<p>on|e</p> ; insertHTML x<!--c-->
+= <p>onx|<!--c-->e</p>
+<p>one| two</p> ; insertParagraph
+= <p>one</p><p>|&nbsp;two</p>
+one| two ; insertParagraph
+= one<div>|&nbsp;two</div>
+<p>one |<b>two</b></p> ; insertParagraph
+= <p>one&nbsp;</p><p><b>|two</b></p>
+<p>  [one] two</p> ; type x
+= <p>  x| two</p>
+<p>[one] <b>two</b></p> ; type x
+= <p>x| <b>two</b></p>
+<p><b>one</b> [two] three</p> ; type x
+= <p><b>one</b> x| three</p>
+<p><b>one</b> [two]</p> ; type x ; type  
+= <p><b>one</b> x&nbsp;|</p>
+<p>  |<a href="x">one</a></p> ; type x
+= <p>x|<a href="x">one</a></p>
 <p>a  [b]  c</p> ; delete
 = <p>a&nbsp;| c</p>
 <p>a |b</p> ; type  
@@ -677,6 +763,106 @@ on|e ; insertHTML <p>x</p><p>y</p>
 = <p>a</p><p>x|b</p>
 <p>a</p>x|<p>b</p> ; insertParagraph ; type y
 = <p>a</p>x<div>y|</div><p>b</p>
+"##) == ""
+}
+
+test "paragraphs that come in at the ends of a block in a link go on in it" {
+    // The lines are those of Chrome, which takes some of them out of the link.
+    assert wrong(r##"
+<a href="#"><div>|b c</div></a> ; insertHTML <p>x</p>
+= <a href="#"><div>x|b c</div></a>
+<a href="#"><div>b c|</div></a> ; insertHTML <p>x</p>
+= <a href="#"><div>b cx|</div></a>
+<p>a</p><a href="#"><div>|b c</div></a> ; insertHTML <p>x</p><p>y</p>
+= <p>a</p><a href="#"><div>x</div><div>y|b c</div></a>
+<p>a</p><a href="#"><div>b c|</div></a> ; insertHTML <p>x</p><p>y</p>
+= <p>a</p><a href="#"><div>b cx</div><p>y|</p></a>
+<a href="#"><h3>b</h3><p>c|</p></a> ; insertHTML <p>x</p>
+= <a href="#"><h3>b</h3><p>cx|</p></a>
+<ul><li><a href="#"><div>|b c</div></a></li></ul> ; insertHTML <p>x</p>
+= <ul><li><a href="#"><div>x|b c</div></a></li></ul>
+<p><a href="#">b c|</a></p> ; insertHTML <p>x</p><p>y</p>
+= <p><a href="#">b c</a>x</p><p>y|</p>
+"##) == ""
+}
+
+test "who writes at the ends of a card stays on its line, and Enter goes on in the card" {
+    // As in Chrome: .work/exp/tmp/driver-wild/card.html, card2.html and card3.html.
+    assert wrong(r##"
+<p>a</p><a href="#"><div>b c|</div></a><p>z</p> ; insertParagraph ; type x
+= <p>a</p><a href="#"><div>b c</div><div>x|</div></a><p>z</p>
+<p>a</p><a href="#"><div>b c|</div></a> ; insertParagraph ; type x
+= <p>a</p><div><a href="#">b c</a></div><div>x|</div>
+<p>a</p><a href="#"><div>b c|</div></a><p>z</p> ; insertLineBreak ; type x
+= <p>a</p><a href="#"><div>b c<br>x|</div></a><p>z</p>
+<p>a</p><a href="#"><div>|b c</div></a><p>z</p> ; insertParagraph ; type x
+= <p>a</p><div><br></div><div>x|<a href="#">b c</a></div><p>z</p>
+<p>a</p><a href="#"><h3>b</h3><p>c|</p></a><p>z</p> ; type x
+= <p>a</p><a href="#"><h3>b</h3><p>cx|</p></a><p>z</p>
+<a href="#"><h3>b</h3><p>c|</p></a> ; type x
+= <h3><a href="#">b</a></h3><p><a href="#">c</a>x|</p>
+<a href="#"><h3>|b</h3><p>c</p></a> ; type x
+= <h3>x|<a href="#">b</a></h3><p><a href="#">c</a></p>
+<a href="#"><div><b>ab|</b></div></a> ; type x
+= <div><b><a href="#">ab</a>x|</b></div>
+z<a href="#"><div>|b</div></a> ; type x
+= z<a href="#"><div>x|b</div></a>
+<div><a href="#" id="i"><div><img src="data:,x"><p>c|</p></div></a></div> ; type x
+= <div><div><a href="#" id="i"><img src="data:,x"></a><p><a href="#">c</a>x|</p></div></div>
+<ul><li><a href="#"><div>b c|</div></a></li><li>z</li></ul> ; insertParagraph ; type x
+= <ul><li><div><a href="#">b c</a></div></li><li><div>x|</div></li><li>z</li></ul>
+"##) == ""
+}
+
+test "text of several lines stays in the cell that it comes into" {
+    // As in Chrome.
+    let p = page_with("<div id=e contenteditable><table><tbody><tr><td>ab</td><td>c</td></tr></tbody></table></div>")
+    assert ran(mut p, "const e = document.getElementById('e'), cell = e.querySelector('td'); e.focus(); getSelection().collapse(cell.firstChild, 1); document.execCommand('insertText', false, 'v\\nw'); cell.parentNode.innerHTML")
+        == "<td>av<br>wb</td><td>c</td>"
+}
+
+test "a list that comes into an item that is the editor itself stays in there" {
+    let p = page_with("<ul><li id=e contenteditable>x</li></ul>")
+    assert ran(mut p, "const e = document.getElementById('e'); e.focus(); getSelection().collapse(e.firstChild, 1); document.execCommand('insertHTML', false, '<ul><li>a</li><li>b</li></ul>'); e.parentNode.innerHTML")
+        == "<li id=\"e\" contenteditable=\"\">x<ul><li>a</li><li>b</li></ul></li>"
+}
+
+test "a new line with only a comment in it shows, and takes what is typed" {
+    assert wrong(r##"
+<p>one|<!--c--></p> ; insertParagraph ; type x
+= <p>one</p><p><!--c-->x|</p>
+<p>one|<!--c--></p> ; insertParagraph
+= <p>one</p><p>|<!--c--><br></p>
+"##) == ""
+}
+
+test "the caret never comes into a comment, nor does what is typed then" {
+    assert wrong(r##"
+<p>a<img src="data:,x">|<!--c-->b</p> ; insertParagraph ; type x
+= <p>a<img src="data:,x"></p><p><!--c-->x|b</p>
+<p>a|b</p> ; insertHTML <!--c-->
+= <p>a<!--c-->|b</p>
+<ul><li>a</li><li>|<!--c--><div></div></li></ul> ; insertParagraph ; insertParagraph ; type x
+= <ul><li>a</li></ul><!--c--><div><br></div><div>x|</div>
+"##) == ""
+}
+
+test "what comes into a paragraph of an item stays in that item" {
+    assert wrong(r##"
+<ul><li><p>|<br></p></li><li>b</li></ul> ; insertHTML <p>x</p>
+= <ul><li><p>x|</p></li><li>b</li></ul>
+<ul><li><p>|<br></p></li><li>b</li></ul> ; insertHTML <p>x</p><p>y</p>
+= <ul><li><p>x</p><p>y|</p></li><li>b</li></ul>
+<ul><li><p>ab|</p></li><li>c</li></ul> ; insertHTML <p>x</p>
+= <ul><li><p>abx|</p></li><li>c</li></ul>
+<ul><li><p>|ab</p><p>d</p></li></ul> ; insertHTML <p>x</p><p>y</p>
+= <ul><li><p>x</p><p>y|ab</p><p>d</p></li></ul>
+<p>|<br></p> ; insertHTML <p></p> ; type x
+= <p>x|</p>
+<p>ab|</p> ; insertHTML <p></p> ; type x
+= <p>abx|</p>
+<ul><li><a href="#"><p>[a</p></a>]</li><li>b</li></ul> ; insertHTML <h2>x</h2>
+= <ul><li><a href="#"><h2>x|</h2></a></li><li>b</li></ul>
 "##) == ""
 }
 

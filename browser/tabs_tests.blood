@@ -61,12 +61,20 @@ test "tabs that came from one another stay together, and one that closes gives w
             b.select(a)
             for name in ["one", "two"] { b.follow(on_a, name, true) }
             assert strip(b) == "*a one two z"
-            // One in front is next to where it came from, and leads back to the others.
-            b.follow(on_a, "three", false)
-            assert strip(b) == "a *three one two z"
+            // One in front is next to where it came from, and leads back there, also after a look at that page.
+            for looks_back in [false, true] {
+                b.follow(on_a, "three", false)
+                assert strip(b) == "a *three one two z"
+                if looks_back { for i in [0u64, 1] { b.select(b.tabs[i].id) } }
+                b.close_tab(b.active())
+                assert strip(b) == "*a one two z"
+            }
+            for i in [1u64, 1] { b.close_tab(b.tabs[i].id) }
+            // One that waits behind leads on to the next of them, and the last one back.
+            for name in ["one", "two"] { b.follow(on_a, name, true) }
+            b.select(b.tabs[1].id)
             b.close_tab(b.active())
-            assert strip(b) == "a *one two z"
-            b.close_tab(b.active())
+            assert strip(b) == "a *two z"
             b.close_tab(b.active())
             assert strip(b) == "*a z"
             // Whoever went elsewhere in between goes on with the neighbour.
@@ -155,6 +163,22 @@ priv fn for_a_program() -> str needs { std.sys.Fs, std.sys.Env } {
 }
 
 priv fn frame_to(id: u32, address: str, move sandbox: Option<str> = .None) -> page.Out { .Child(page.Child { id, kind: .Frame, url: address.clone(), source: .None, module: false, sandbox, name: "", view: DEFAULT_VIEW }) }
+
+test "the empty page that a frame in a sandbox begins with fires no second load event" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (_, top) = b.pretend_tab("https://a.example/")
+            for (child, begins) in [(5u32, true), (6, false)] {
+                let frame = b.pretend(.Child(top), child, "about:blank")
+                let i = b.page(frame) ?? return
+                if begins { b.pages[i].source = .Some(page.Made.html("")) }
+                let _ = b.sent(top)
+                b.say(frame, .Reached(.Loaded))
+                assert b.sent(top).any({ m => if begins { m is .ChildStays { empty: false, .. } } else { m is .ChildLoaded(_) } })
+            }
+        }
+    } }
+}
 
 test "a frame starts another program" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
@@ -256,6 +280,27 @@ test "a server asks for a name, and a link for another program" {
                 assert b.tabs[t].outside.is_none()
                 b.send(number, .Paste(page.Clip { text: "" }))
             }
+            // At the end of a sign-in for another program its server leads there. The page stays, and what led the user to that server counts, once.
+            for (leads, asks) in [(true, true), (false, false)] {
+                b.load(id, .None, page.Navigation { by_user: leads, ..typed("https://login.example/") }, .Push)
+                assert b.tabs[t].going.is_some()
+                let next = b.arrived(id, "", page.Head { id: 0, url: "https://login.example/done", redirected: false, status: 302, status_text: "", headers: [("location", address.clone())], visibility: .Basic })
+                assert b.page(next).is_none() && b.tabs[t].live == number && !b.tabs[t].loading
+                assert if b.tabs[t].outside is .Some(x) { asks && x.address == address && x.who == "login.example" } else { !asks }
+                b.answer(id, .None)
+            }
+            // A sandbox that doesn't allow hand-off to another program forbids it also through a server.
+            let k = b.page(number) ?? 0
+            b.pages[k].sandbox = .Some("allow-scripts".clone())
+            b.load(id, .None, page.Navigation { by_user: true, ..typed("https://login.example/") }, .Push)
+            let _ = b.arrived(id, "", page.Head { id: 0, url: "https://login.example/done", redirected: false, status: 302, status_text: "", headers: [("location", address.clone())], visibility: .Basic })
+            assert b.tabs[t].outside.is_none()
+            b.pages[k].sandbox = .None
+            b.load(id, .None, page.Navigation { by_user: true, ..typed("https://login.example/") }, .Push)
+            let _ = b.arrived(id, "", page.Head { id: 0, url: "https://login.example/done", redirected: false, status: 302, status_text: "", headers: [("location", address.clone())], visibility: .Basic })
+            assert b.tabs[t].outside.is_some()
+            b.answer(id, .None)
+            b.send(number, .Paste(page.Clip { text: "" }))
             b.say(number, ask)
             assert b.tabs[t].outside is .Some(x) && x.address == address && !x.is_calm && x.program == if std.os.linux() { "Letters" } else { "" }
             b.answer(id, .None)
@@ -324,9 +369,19 @@ test "a text is looked for in the page and in its frames" {
                 assert b.news.any({ x => x is .Found { at: a, count: 5, .. } && a == want })
                 assert b.sent(top).any({ m => m is .ShowChild { id: 6, y } && y == 40.0 }) == (at == two)
             }
+            // After Escape even the answer to clearing the marks must not lose the place for F3.
+            b.find(id, "", false, .Done)
+            assert b.steps(top) == "view" && b.steps(one) == "look" && b.steps(two) == "look"
+            b.say(top, .Found { count: 0, at: 0, y: 0.0 })
+            b.find(id, "x", false, .Again)
+            assert b.steps(top) == "next" && b.steps(one) == "look" && b.steps(two) == "look"
+            b.say(top, .Found { count: 2, at: 2, y: 0.0 })
+            b.find(id, "", false, .Done)
+            b.find(id, "x", false, .Again)
+            assert b.steps(top) == "view look" && b.steps(one) == "look look" && b.steps(two) == "look first"
             // Clearing the text leaves the focus alone. Closing the bar gives it to the page with the match.
             b.find(id, "", false)
-            assert b.steps(top) == "look" && b.steps(two) == "look"
+            assert b.tabs[b.tab(id) ?? 0].finding.is_none() && b.steps(top) == "look" && b.steps(two) == "look"
             // The page itself doesn't have it, and what they say needn't be true.
             b.find(id, "y", false)
             assert b.steps(top) == "view" && b.steps(two) == "look"
@@ -335,8 +390,41 @@ test "a text is looked for in the page and in its frames" {
             b.say(one, .Found { count: std.u32.MAX, at: 0, y: 0.0 })
             assert b.steps(two) == "first"
             b.say(two, .Found { count: 1, at: std.u32.MAX, y: std.f32.INFINITY })
-            b.find(id, "", false, true)
-            assert b.tabs[b.tab(id) ?? 0].finding.is_none() && b.steps(top) == "look" && b.steps(two) == "view"
+            b.find(id, "", false, .Done)
+            assert b.steps(top) == "look" && b.steps(two) == "view"
+            // Ordinary Find begins afresh even with the same words.
+            b.find(id, "y", false)
+            assert b.steps(top) == "view" && b.steps(two) == "look"
+            // The keyboard is in a frame, and whoever types on stays there. Only the page where it began can say so, and only of a child of its own.
+            for (from, child) in [(one, 6u32), (top, 7)] { b.say(from, .FindIn(child)) }
+            assert b.steps(two) == ""
+            b.say(top, .FindIn(6))
+            b.say(top, .Found { count: 2, at: 0, y: 0.0 })
+            assert b.steps(two) == "view" && b.steps(top) == ""
+            b.news = []
+            b.say(two, .Found { count: 3, at: 2, y: 0.0 })
+            assert b.news.any({ x => x is .Found { at: 4, count: 5, .. } })
+            b.find(id, "yz", false)
+            assert b.steps(top) == "look" && b.steps(two) == "view"
+            b.say(two, .Found { count: 0, at: 0, y: 0.0 })
+            b.say(top, .Found { count: 2, at: 0, y: 0.0 })
+            assert b.steps(top) == "first"
+        }
+    } }
+}
+
+test "Save as PDF never gives the whole file to someone who chose one sheet" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (id, _) = b.pretend_tab("https://a.example/ticket.pdf")
+            let shown = b.preview(Print { from: id, title: "ticket.pdf", is_fixed: true, sheets: "2" }, b"%PDF-1 all")
+            b.print_down(shown)
+            assert b.active() == shown && b.downloads.is_empty() && b.next_save().is_none()
+            assert b.news.any({ n => n is .Notice(why) && why.contains("Clear the sheets") })
+            assert b.tabs[1].print is .Some(x) && x.sheets == "2"
+            if b.tabs[1].print is .Some(p) { b.tabs[1].print = .Some(Print { sheets: "", ..p.clone() }) }
+            b.print_down(shown)
+            assert b.active() == id && b.downloads.len() == 1 && (std.sys.Fs.read_text(b.downloads[0].path) ?? "") == "%PDF-1 all"
         }
     } }
 }
@@ -363,16 +451,34 @@ test "what is printed shows first, and leaves nothing behind" {
             // A script that prints made it already.
             b.send(number, .Paste(page.Clip { text: "" }))
             b.say(number, .Save { name: "bill.pdf", data: [37, 80], printed: true, url: "" })
-            assert b.tabs[1].print is .Some(x) && x.is_fixed && x.title == "bill" && b.downloads.len() == 1
+            assert b.tabs[1].print is .Some(x) && x.is_fixed && x.title == "bill" && b.downloads.len() == 1 && b.tabs[1].name() == "bill"
             let path = if b.tabs[1].print is .Some(x) { x.path.clone() } else { "" }
             b.close_tab(b.tabs[1].id)
             assert path != "" && !(std.sys.Fs.exists(path) ?? false) && b.closed.is_empty()
             // Somebody goes elsewhere in its tab.
-            let shown = b.preview(Print { from: id, title: "a b's" }, b"%PDF-1")
+            let shown = b.preview(Print { from: id, title: "a b's.PdF" }, b"%PDF-1")
+            assert strip(b) == "a *a b's.PdF"
             assert b.tabs[1].print is .Some(x) && b.tabs[1].going is .Some(g) && x.is_at(g.url)
             let path = if b.tabs[1].print is .Some(x) { x.path.clone() } else { "" }
-            let _ = b.arrived(shown, "https://b.example/", page.Head { id: 0, url: "https://b.example/", redirected: false, status: 200, status_text: "", headers: [], visibility: .Basic })
+            for address in ["${file_address(path)}#toolbar=0&fields=0", "https://b.example/"] {
+                let _ = b.arrived(shown, address, page.Head { id: 0, url: address.clone(), redirected: false, status: 200, status_text: "", headers: [], visibility: .Basic })
+            }
             assert b.tabs[1].print.is_none() && !(std.sys.Fs.exists(path) ?? false)
+            assert [v.url.clone() for v in b.tabs[1].visits] == ["https://b.example/"]
+            // What prints itself behind another tab stays there.
+            let (other, _) = b.pretend_tab("https://c.example/")
+            b.say(number, .Save { name: "bill.pdf", data: [37, 80], printed: true, url: "" })
+            assert b.active() == other && b.tabs.count({ t => t.print is .Some(x) && x.from == id }) == 1
+            // Whoever wants to say where files go is asked here, too.
+            b.profile.ask_save = true
+            let paper = b.tabs[b.tabs.find_index({ t => t.print.is_some() }) ?? 0].id
+            b.print_down(paper)
+            assert b.next_save() is .Some((_, _, _, name)) && name == "bill.pdf"
+            // What has no title goes by that of the tab.
+            b.tabs[b.tab(id) ?? 0].title = "Tea shop"
+            b.pages[b.page(number) ?? 0].prints = 0
+            b.say(number, .Save { name: "page.pdf", data: [37, 80], printed: true, url: "" })
+            assert b.tabs.any({ t => t.print is .Some(x) && x.from == id && x.title == "Tea shop" })
         }
     } }
 }
@@ -442,6 +548,21 @@ test "what websites want is asked one after the other, and goes with who asked" 
             for x in [number, frame] { b.say(x, .Locate { on: true, stays: true }) }
             b.answer(id, .None)
             assert b.tabs[t].question() == "" && b.captures.later.len() == 1 && b.captures.later[0].1 == 1
+        }
+    } }
+}
+
+test "a page under a test suite reads what the suite copied, unless that says no" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            b.is_driven = true
+            let (_, number) = b.pretend_tab("https://a.example/a")
+            b.agents[0].copied = page.Clip { text: "words" }
+            b.say(number, .Wants("clipboard-read"))
+            assert b.allowed(number) == ["clipboard-read granted words"] && b.costume(0, b.page(number) ?? 0).grants == [("clipboard-read", "granted")]
+            b.grants.push((0, "https://a.example", "clipboard-read", "denied"))
+            b.say(number, .Wants("clipboard-read"))
+            assert b.allowed(number) == ["clipboard-read denied "] && b.costume(0, b.page(number) ?? 0).grants == [("clipboard-read", "denied")]
         }
     } }
 }
@@ -534,8 +655,19 @@ test "the settings are one tab of each window, which nobody else gets to and not
             assert !b.tabs[t].is_settings()
             // What opens a file or a pinned tab takes the place of an empty tab, but not of these.
             b.close_tab(empty)
+            b.show_side(true)
             b.open_pin("https://c.example/", PINNED, one)
             assert b.tabs.any({ t => t.id == id }) && b.active() != id
+            // Nor of an empty one that goes somewhere already, though it is empty until that page shows.
+            let three = b.add_front(.None)
+            let (going, _) = b.pretend_tab("about:blank", 0, three)
+            b.visit(going, "https://d.example/")
+            b.open_pin("https://c.example/", PINNED, three)
+            assert b.tab(going).is_some() && b.active_in(three) != going
+            b.select(going)
+            b.show_settings(three)
+            let t = b.tab(going) ?? 0
+            assert b.active_in(three) != going && b.tabs[t].going is .Some(g) && g.url == "https://d.example/"
         }
     } }
 }
@@ -576,6 +708,70 @@ test "a new tab lists where somebody often goes, unless they don't want that, an
     } }
 }
 
+test "a pinned tab is found by the name that somebody gave it, and by that of its page" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let ids = [b.pretend_tab("https://$name.example/").0 for name in ["a", "b"]]
+            for (k, title) in [(0u64, "Kalender über alles"), (1, "Track")] { b.tabs[k].title = title.clone() }
+            b.show_side(true)
+            b.pin(ids[0], "", PINNED, "")
+            b.rename_pin("https://a.example/", PINNED, "Diary")
+            for typed in ["diary", "kalender", "UBER", "a.ex", "diary alles"] { assert [(x.tab, x.title.clone()) for x in b.open_tabs(typed)] == [(ids[0], "Diary")] }
+            // It went elsewhere, and says both, as its row does.
+            let t = b.tab(ids[0]) ?? 0
+            for (url, title) in [("https://a.example/", "Kalender über alles"), ("https://a.example/route", "Route")] {
+                b.tabs[t].url = url.clone()
+                b.tabs[t].title = title.clone()
+                b.tabs[t].arrive(.Push, url, .None, 0)
+            }
+            assert b.tabs[t].is_gone() && [x.title.clone() for x in b.open_tabs("route")] == ["Diary / Route"] && b.open_tabs("diary").len() == 1
+            // With the tabs above the page nobody sees that name.
+            b.show_side(false)
+            assert b.open_tabs("diary").is_empty() && b.open_tabs("route")[0].title == "Route"
+        }
+    } }
+}
+
+test "every open tab is found by its title or address, also when the history has more places than fit" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            for i in 0..9 { for _ in 0..3 { b.profile.visited("https://trips.example/$i", "Field trip $i") } }
+            let ids = [b.pretend_tab("https://$name.example/").0 for name in ["a", "b", "c"]]
+            for (k, title, left) in [(0u64, "Field trip to the sea", 5u64), (1, "Tides", 9), (2, "Mussels", 7)] {
+                b.tabs[k].title = title.clone()
+                b.pages[b.page(b.tabs[k].live) ?? 0].left_at = left
+            }
+            b.select(ids[2])
+            assert [x.tab for x in b.open_tabs("")] == [ids[1], ids[0], ids[2]]
+            assert [x.tab for x in b.open_tabs("SEA field")] == [ids[0]] && [x.tab for x in b.open_tabs("b.ex")] == [ids[1]] && b.open_tabs("field b.ex").is_empty()
+            // Whoever types a whole title means that one, and not one with a longer name that they left later.
+            b.tabs[1].title = "Field trip to the sea and back"
+            assert [x.tab for x in b.open_tabs("field trip to the sea")] == [ids[0], ids[1]] && [x.tab for x in b.open_tabs("trip")] == [ids[1], ids[0]] && b.open_tabs("trip")[0].folder == ""
+            b.tabs[1].title = "Ålesund"
+            assert [x.tab for x in b.open_tabs("alesund")] == [ids[1]] && b.open_tabs("å").len() == 1
+            b.tabs[1].title = "Tides"
+            b.profile.spaces.push(Space { id: 7, name: "Work" })
+            b.tabs[0].space = 7
+            assert b.open_tabs("trip")[0].folder == "Work" && b.suggest("trip", 7)[0].folder == ""
+            let found = b.suggest("field trip", 7)
+            assert found.len() == 8 && found[0].tab == ids[0] && found[1..].all({ x => x.tab == 0 })
+        }
+    } }
+}
+
+test "the last tabs open by themselves for whoever asked for that" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            assert !b.profile.reopens
+            for on in [true, false] {
+                b.reopen_at_start(on)
+                b.let_keep()
+                assert Profile.open("test", "").reopens == on
+            }
+        }
+    } }
+}
+
 test "a tab that was only for a download closes again" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
         with_lab(true) { mut b =>
@@ -583,8 +779,12 @@ test "a tab that was only for a download closes again" {
             b.follow(number, "b", false)
             assert strip(b) == "a *b"
             let head = page.Head { id: 0, url: "https://a.example/b", redirected: false, status: 200, status_text: "", headers: [("content-disposition", "attachment; filename=b.zip")], visibility: .Basic }
-            let _ = b.arrived(b.tabs[1].id, "", head)
+            let _ = b.arrived(b.tabs[1].id, "", head.clone())
             assert strip(b) == "*a" && b.downloads.len() == 1 && b.downloads[0].is_running() && b.closed.is_empty()
+            // What comes in the place of a file that isn't there is none, and the tab says so.
+            b.follow(number, "c", false)
+            let _ = b.arrived(b.tabs[1].id, "", page.Head { status: 404, ..head })
+            assert b.tabs.len() == 2 && b.downloads.len() == 1 && b.tabs[1].trouble.contains("404")
         }
     } }
 }
@@ -666,13 +866,53 @@ test "the picture of a tab behind others is packed after a minute, or before tha
             assert b.is_whole(on_one) && b.is_whole(on_two) && b.next_packing() > now
             // The next one alone is as large as all that may stay whole.
             let (_, large) = b.pretend_tab("https://c.example/")
-            b.pages[b.page(large) ?? 0].sheet.lies = Lies { across: 1024, high: (MOST_WHOLE / 1024).to_u32() }
+            b.pages[b.page(large) ?? 0].sheet.lies = Lies { across: 1024, high: (MOST_WHOLE / 1024).to_u32() - TWICE }
             b.select(one)
             // The older one goes before its time, but not while somebody goes from tab to tab.
             b.pack_next(now + SECOND)
             assert b.is_whole(on_two)
             b.pack_next(now + PACKED_AFTER / 2)
             assert !b.is_whole(on_two) && b.is_whole(on_one) && b.next_packing() > now + PACKED_AFTER / 2
+        }
+    } }
+}
+
+test "a packed picture has its first rows behind the last ones again, as whoever shows it hears, and that of a page which still has rows beyond the view is packed later, once it has heard that nobody takes its last one any more" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let ((one, _), (two, number)) = (b.pretend_tab("https://a.example/"), b.pretend_tab("https://b.example/"))
+            let (i, c, now) = (b.page(number) ?? 0, paint.Canvas.new(64, 60), std.sys.Clock.now())
+            for k in 0..3840u64 { c.bitmap.pixels[k] = 0xFF00_0000 | k.to_u32() }
+            b.pages[i].sheet = Sheet.new()
+            // It scrolled by five rows, so the first ones in its memory are the last ones that show.
+            assert b.pages[i].sheet.grow(20_000) && b.pages[i].sheet.put(c.bitmap, 0, 0, (64, 60), 0, 0, 64, 60) && b.pages[i].sheet.slide(0, -5, [])
+            let l = b.pages[i].sheet.lies
+            b.obey(number, Letter { message: .Frame { x: 0, y: 0, width: 64, height: 60 }, pixels: [], lies: .Some(l) })
+            b.say(number, .Painted)
+            for turn in 0..3u32 {
+                b.select(two)
+                let x = b.sheet_picture(number) ?? return assert false
+                assert (turn, x.lies) == (turn, l) && b.pages[i].sheet.words(l.from + 3840, 3840) == c.bitmap.pixels
+                assert x.new.any({ s => s == (0, 60, 64, 120) }) && b.sheet_picture(number) is .Some(y) && y.new.is_empty()
+                b.select(one)
+                b.pack_next(now + 2 * PACKED_AFTER)
+                assert !b.is_whole(number) && b.pages[i].sheet.word(l.from + 6000) == 0
+            }
+            b.select(two)
+            b.pages[i].sheet.make_spare(10, 2)
+            b.obey(number, Letter { message: .Shift { x: 0, y: 0, but: [], pane: .None }, pixels: [], lies: .Some(b.pages[i].sheet.lies) })
+            b.say(number, .Painted)
+            b.select(one)
+            let _ = b.sent(number)
+            b.pack_next(now + 2 * PACKED_AFTER)
+            assert b.is_whole(number) && b.next_packing() == now + 3 * PACKED_AFTER
+            // It showed another one just before somebody left it, and no window ever draws that.
+            b.beat(b.window_of(number), 0)
+            assert b.sent(number).any({ m => m is .Taken(_) })
+            b.pages[i].role = .Resting(two)
+            b.pack_next(now + 4 * PACKED_AFTER)
+            assert !b.is_whole(number)
         }
     } }
 }

@@ -98,12 +98,13 @@ pub fn to_whole(x: f32) -> f32 { (x + 0.5 + 1.0 / 130.0).floor() }
 
 pub fn Area.is_empty(a: Area) -> bool { a.x0 >= a.x1 || a.y0 >= a.y1 }
 
-pub fn Area.width(a: Area) -> u64 { std.num.max(a.x1 - a.x0, 0).to_u64() }
+/// One with nothing in it can begin at the largest number and end at the smallest.
+pub fn Area.width(a: Area) -> u64 { std.num.max(a.x1.to_i64() - a.x0.to_i64(), 0).to_u64() }
 
-pub fn Area.height(a: Area) -> u64 { std.num.max(a.y1 - a.y0, 0).to_u64() }
+pub fn Area.height(a: Area) -> u64 { std.num.max(a.y1.to_i64() - a.y0.to_i64(), 0).to_u64() }
 
 pub fn Area.rect(a: Area) -> Rect {
-    Rect { x: a.x0.to_f32(), y: a.y0.to_f32(), w: (a.x1 - a.x0).to_f32(), h: (a.y1 - a.y0).to_f32() }
+    Rect { x: a.x0.to_f32(), y: a.y0.to_f32(), w: (a.x1.to_i64() - a.x0.to_i64()).to_f32(), h: (a.y1.to_i64() - a.y0.to_i64()).to_f32() }
 }
 
 pub fn Area.meet(a: Area, b: Area) -> Area {
@@ -125,12 +126,12 @@ pub fn Area.without(a: Area, b: Area) -> Vec<Area> {
     [x for x in around if !x.is_empty()]
 }
 
-pub fn Area.moved(a: Area, right: i32, down: i32) -> Area { Area { x0: a.x0 + right, y0: a.y0 + down, x1: a.x1 + right, y1: a.y1 + down } }
+pub fn Area.moved(a: Area, right: i32, down: i32) -> Area { Area { x0: a.x0.saturating_add(right), y0: a.y0.saturating_add(down), x1: a.x1.saturating_add(right), y1: a.y1.saturating_add(down) } }
 
 /// Moves every side outwards, by 16384 at most: further away than that, nothing looks for anything.
 pub fn Area.grown(a: Area, left: f32, top: f32, right: f32, bottom: f32) -> Area {
     if a.is_empty() { return a }
-    Area { x0: a.x0 - steps(left), y0: a.y0 - steps(top), x1: a.x1 + steps(right), y1: a.y1 + steps(bottom) }
+    Area { x0: a.x0.saturating_sub(steps(left)), y0: a.y0.saturating_sub(steps(top)), x1: a.x1.saturating_add(steps(right)), y1: a.y1.saturating_add(steps(bottom)) }
 }
 
 priv fn steps(x: f32) -> i32 { x.max(0.0).min(16384.0).ceil().to_i32() }
@@ -352,7 +353,29 @@ pub fn Path.holds(p: Path, x: f32, y: f32, rule: FillRule) -> bool {
     r.add(p, Matrix { a: k, b: 0.0, c: 0.0, d: k, e: 0.5 - x * k, f: 0.5 - y * k })
     // At the corner of a rectangle it is a quarter.
     while r.next_row(rule) { for s in r.spans { if s.cover >= 60 { return true } } }
+    // That of others is less, but as in Chrome each end of a line or a curve counts: .work/exp/site/js/infill.html
+    p.legs().any({ l => l.end == (x, y) })
+}
+
+/// Whether any of it is in `area`, once `m` has put it there.
+fn Path.meets(p: Path, m: Matrix, area: Rect, rule: FillRule) -> bool {
+    let .Some((close, width, height)) = close_up(m.bounds(p.bounds()), area) else { return false }
+    let r = Raster.new()
+    r.begin(0, 0, width, height)
+    r.add(p, close.after(m))
+    while r.next_row(rule) { if r.spans.any({ x => x.cover != 0 }) { return true } }
     false
+}
+
+/// What two rectangles share or where they touch, so large that no line in there gets lost: how to get there, and so many pixels across and down.
+priv fn close_up(a: Rect, b: Rect) -> Option<(Matrix, u32, u32)> {
+    let (x, y) = (a.x.max(b.x), a.y.max(b.y))
+    let (w, h) = ((a.x + a.w).min(b.x + b.w) - x, (a.y + a.h).min(b.y + b.h) - y)
+    if !(w >= 0.0 && h >= 0.0) { return .None }
+    let k = 256.0 / w.max(h).max(1.0 / 64.0)
+    // Where they only touch, the pixel lies on both.
+    let (across, down) = (if w == 0.0 { 0.5f32 } else { 0.0 }, if h == 0.0 { 0.5f32 } else { 0.0 })
+    .Some((Matrix { a: k, d: k, e: across - x * k, f: down - y * k, ..IDENTITY }, (w * k).ceil().max(1.0).to_u32(), (h * k).ceil().max(1.0).to_u32()))
 }
 
 /// The smallest upright rectangle around all points, control points included.
@@ -412,11 +435,13 @@ priv fn Path.legs(p: Path) -> Vec<Leg> {
     out
 }
 
-/// The smallest upright rectangle around the lines and curves themselves.
+/// The smallest upright rectangle around the lines and curves themselves. Where the pen goes at last without a line doesn't count.
 pub fn Path.extent(p: Path) -> Rect {
     if p.points.is_empty() { return Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
     let (x0, y0, x1, y1) = (std.f32.INFINITY, std.f32.INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY)
-    for leg in p.legs() {
+    let legs = p.legs()
+    if legs.len() > 1 && legs[legs.len() - 1].does == .Move { let _ = legs.try_pop() }
+    for leg in legs {
         stretch(leg.x, leg.end.0, mut x0, mut x1)
         stretch(leg.y, leg.end.1, mut y0, mut y1)
     }
@@ -484,47 +509,47 @@ pub fn Path.at(p: Path, far: f32) -> Spot {
     let out = Spot { x: 0.0, y: 0.0, dx: 1.0, dy: 0.0, far: 0.0 }
     // Sums of many small numbers.
     let gone = 0.0f64
-    let pen = (0.0f32, 0.0f32)
     for leg in p.legs() {
-        // Short lines stand for a curve: with this many, a quarter of a circle is a 40000th too short.
         let steps: u32 = match leg.does { .Move => 0, .Quad | .Cubic => 64, _ => 1 }
-        for i in 1..=steps {
-            let t = i.to_f32() / steps.to_f32()
-            let to = if i == steps { leg.end } else { (value(leg.x, t), value(leg.y, t)) }
-            let (dx, dy) = (to.0 - pen.0, to.1 - pen.1)
-            let long = hypot(dx, dy)
-            if long > 0.0 {
-                out.dx = dx / long
-                out.dy = dy / long
-                let left = (far.to_f64() - gone).to_f32()
-                if left <= long {
-                    let k = left.max(0.0)
-                    let (x, y) = (pen.0 + out.dx * k, pen.1 + out.dy * k)
-                    // The curve itself goes a little otherwise than the short line.
-                    if steps > 1 {
-                        let t = ((i - 1).to_f32() + k / long) / steps.to_f32()
-                        let (across, down) = (slope(leg.x, t), slope(leg.y, t))
-                        let fast = hypot(across, down)
-                        if fast > 1.0e-6 {
-                            out.dx = across / fast
-                            out.dy = down / fast
-                        }
-                    }
-                    return Spot { x, y, far: (gone + k.to_f64()).to_f32(), ..out }
+        let share = 1.0 / steps.to_f32()
+        let first = leg.speed(0.0)
+        for i in 0..steps {
+            let from = i.to_f32() * share
+            // Simpson's rule: the speeds at the start, in the middle and at the end say how long a piece is.
+            let (mid, last) = if steps == 1 { (first, first) } else { (leg.speed(from + share / 2.0), leg.speed(from + share)) }
+            let long = if steps == 1 { first } else { (first + 4.0 * mid + last) * share / 6.0 }
+            let left = (far.to_f64() - gone).to_f32()
+            if long > 0.0 && left <= long {
+                let k = left.max(0.0)
+                // How much of the piece that is: Newton's method, with a parabola through the three speeds.
+                let (b, c) = (4.0 * mid - 3.0 * first - last, 2.0 * (first - 2.0 * mid + last))
+                let u = k / long
+                for _ in 0..3u32 {
+                    let fast = first + u * (b + u * c)
+                    if fast > 0.0 { u = std.num.clamp(u - (u * (first + u * (b / 2.0 + u * c / 3.0)) * share - k) / (fast * share), 0.0, 1.0) }
                 }
-                gone += long.to_f64()
+                let t = from + u * share
+                let (x, y) = if t < 1.0 { (value(leg.x, t), value(leg.y, t)) } else { leg.end }
+                let fast = leg.speed(t)
+                let way = if fast > 1.0e-6 { (slope(leg.x, t) / fast, slope(leg.y, t) / fast) } else { leg.way(t > 0.5) }
+                return Spot { x, y, dx: way.0, dy: way.1, far: (gone + k.to_f64()).to_f32() }
             }
-            pen = to
+            gone += long.to_f64()
+            first = last
         }
-        pen = leg.end
+        out.x = leg.end.0
+        out.y = leg.end.1
         let end = leg.way(true)
         if leg.does != .Move && end != (0.0, 0.0) {
             out.dx = end.0
             out.dy = end.1
         }
     }
-    Spot { x: pen.0, y: pen.1, far: gone.to_f32(), ..out }
+    Spot { far: gone.to_f32(), ..out }
 }
+
+/// How fast a leg goes at a time.
+priv fn Leg.speed(l: Leg, t: f32) -> f32 { hypot(slope(l.x, t), slope(l.y, t)) }
 
 /// Which way a leg goes at its start or its end: a vector that is 1 long, or 0 when it goes nowhere.
 priv fn Leg.way(l: Leg, at_end: bool) -> (f32, f32) {

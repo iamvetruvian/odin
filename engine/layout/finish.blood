@@ -56,12 +56,15 @@ fn Work.relative_offset(w: Work, b: BoxId) -> (f32, f32) {
     let inset = if w.turns { w.style(b).inset } else { w.c.styles[w.t.boxes[b.i].style].inset }
     // Pieces around blocks and parts of tables have no room of their own.
     let (width, height) = if w.info[b.i].last is .Some(space) && w.info[b.i].role != .TableCell { (space.width, space.height) } else { (w.t.boxes[b.i].width, w.settled_height(w.t.boxes[b.i].parent)) }
-    if height is .None && w.info[b.i].role != .TableCell { height = w.cell_inside(w.t.boxes[b.i].parent) }
+    if height is .None { height = w.cell_inside(w.t.boxes[b.i].parent) }
     // Of a box with lines that cross those around it, that is the room as it looks from inside.
     if w.is_crossed(b) {
         height = if w.info[b.i].loose { .None } else { .Some(width) }
         width = w.info[b.i].basis
     }
+    // As in Chrome a cell moves by a part of its row, and no part of a table by a part of the height.
+    if w.info[b.i].role == .TableCell { width = w.t.boxes[w.t.boxes[b.i].parent.i].width }
+    if w.info[b.i].role is .TableCell | .TableRow || is_group(w.info[b.i].role) { height = .None }
     let (left, right) = (w.inset(inset.left, .Some(width)), w.inset(inset.right, .Some(width)))
     if right.is_some() && w.is_rtl(w.block_from(w.t.boxes[b.i].parent)) { left = .None }
     let x = left ?? -(right ?? 0.0)
@@ -270,6 +273,8 @@ priv fn Work.finish_line(mut w: Work, b: BoxId, p: Passage, line: Broken, at: Li
     let piece_x = pen
     // The text that a sign takes the place of: the item, its glyphs, where that ends and its run.
     let rest: Vec<(u64, u32, u32, u32, Run)> = []
+    // The soft hyphen that the line ends with, which stands in the element that has it.
+    let dash = if line.hyphen { p.hyphen_at(line) } else { Option<u64>.None }
     // The glyphs of this line.
     let (lo, hi): (u32, u32) = if p.rubies.is_empty() { (0, 0) } else { (p.glyph_from(line.from), std.num.min(p.glyph_from(line.to), line.trim)) }
     for i in line.from.item.to_u64()..line.to.end() {
@@ -289,15 +294,22 @@ priv fn Work.finish_line(mut w: Work, b: BoxId, p: Passage, line: Broken, at: Li
                 if gap != 0.0 { open_gap = w.widen_spaces(p.text, item, from, to, stretched, gap, open_gap) }
                 if i == line.from.item.to_u64() || !p.is_same_piece(i.to_u32()) { piece_x = pen }
                 let (x, y, wide) = (pen - at.x + around.moved_x, baseline + around.moved_y, w.advance(from, to))
-                if p.ends_piece(i.to_u32(), line.to.end()) { wide = piece_x + piece_width(pen + wide - piece_x) - pen }
+                if p.ends_piece(i.to_u32(), line.to.end()) { wide = piece_x + w.piece_width(pen + wide - piece_x) - pen }
+                // As in Chrome, a sign whose empty half has no room at the end of the line does without that.
+                let empty = p.empty_end(line, i.to_u32()) * w.fit
+                if empty > 0.0 && pen + wide > at.x + (if gap != 0.0 { line.room } else { at.width }) + w.slack() {
+                    w.t.glyphs[to - 1].advance -= empty
+                    wide -= empty
+                }
                 pen += wide
                 // How much of it shows.
                 let (end, ends) = (if cut { from } else { to }, !cut && pen > limit + SLACK)
                 if ends {
                     cut = true
-                    end = w.cut(from, to, limit - (pen - wide), begins).0
+                    // To the last digit here, as in Chrome.
+                    end = w.cut(from, to, limit - (pen - wide) - w.slack(), begins).0
                 }
-                let shown = if end == to { wide } else { piece_width(w.advance(from, end)) }
+                let shown = if end == to { wide } else { w.piece_width(w.advance(from, end)) }
                 if end < to { rest.push((i, end, to, last, new_run(item, around.box, x + shown, y, wide - shown, false))) }
                 if cut && !ends { continue }
                 begins = false
@@ -363,7 +375,8 @@ priv fn Work.finish_line(mut w: Work, b: BoxId, p: Passage, line: Broken, at: Li
                 w.t.boxes[item.box.i].x += around.moved_x
                 w.t.boxes[item.box.i].y += around.moved_y
             }
-            .Wrap | .Hyphen => {}
+            .Hyphen => if dash == .Some(i) && !cut { pen += w.add_sign(p, w.hyphen(item.style), item.style, item, around, pen - at.x + around.moved_x, baseline + around.moved_y, false) }
+            .Wrap => {}
         }
     }
     for x in texts { w.own_glyphs(x.0, x.1, x.2, false) }
@@ -380,8 +393,8 @@ priv fn Work.finish_line(mut w: Work, b: BoxId, p: Passage, line: Broken, at: Li
         while k > line.from.item.to_u64() && p.items[k].kind != .Text { k -= 1 }
         let x = pen - at.x + around.moved_x
         if line.clamped { w.add_dots(p, line, at, p.items[k], around, x, false) }
-        if line.hyphen {
-            let style = p.hyphen_style(line, k)
+        if line.hyphen && dash.is_none() {
+            let style = p.items[k].style
             pen += w.add_sign(p, w.hyphen(style), style, p.items[k], around, x, y, false)
         }
     }
@@ -426,14 +439,19 @@ fn Work.open_line(mut w: Work, p: Passage, from: Spot) {
 fn Work.close_line(mut w: Work, p: Passage, to: Spot) {
     // Elements may end behind the last space.
     let (i, inside) = (to.end(), to.word > 0 || to.glyph > 0)
-    while !inside && i > 0 && p.items[i - 1].kind == .Close { i -= 1 }
+    // Or they end behind a soft hyphen, and then the letters beside that may have come closer.
+    let over = false
+    while !inside && i > 0 && (p.items[i - 1].kind == .Close || p.items[i - 1].is_mark()) {
+        i -= 1
+        over = over || p.items[i].is_mark()
+    }
     if i == 0 || p.items[i - 1].kind != .Text || p.items[i - 1].words.len == 0 { return }
     let item = p.items[i - 1]
     let (begin, end, parts) = (item.glyphs, to.glyph, true)
     if end == 0 {
         let k = item.words.from + (if inside { to.word } else { item.words.len }) - 1
         let word = p.words[k]
-        if if word.gap > 0.0 { !item.exact } else { !inside } { return }
+        if if word.gap > 0.0 { !item.exact } else { !inside && !over } { return }
         end = word.space
         parts = word.gap == 0.0
         // One without any glyph can be all there is on the line, and what comes before it has gone into the last one.
@@ -441,6 +459,18 @@ fn Work.close_line(mut w: Work, p: Passage, to: Spot) {
     }
     if end > begin { w.free_glyph(p, item, end - 1, false) }
     if parts && end < p.words[item.words.from + item.words.len - 1].end { w.free_glyph(p, item, end, true) }
+    if !over || to.item >= p.items.len() { return }
+    let next = p.items[to.item]
+    // All of its letters may be joiners, which have no glyph.
+    if next.kind == .Text && next.words.len > 0 && next.glyphs < p.words[next.words.from + next.words.len - 1].end { w.free_glyph(p, next, next.glyphs, true) }
+}
+
+/// How much of the last sign of text item `i` on a line is empty and may hang there.
+priv fn Passage.empty_end(p: Passage, line: Broken, i: u32) -> f32 {
+    let count = if i == line.to.item { line.to.word } else { p.items[i].words.len }
+    if line.trim != LOOSE || count == 0 { return 0.0 }
+    let word = p.words[p.items[i].words.from + count - 1]
+    if word.trim == LOOSE { word.gap } else { 0.0 }
 }
 
 /// The glyphs of text item `i` on a line, and where those of the whole item end.
@@ -587,7 +617,9 @@ pub fn Work.add_sign(mut w: Work, p: Passage, sign: str, style: u32, item: Item,
     let to = glyphs.len().to_u32()
     w.t.glyphs = move glyphs
     let s = w.strut(style, goes_by_middle(w.c.styles[p.style]))
-    let after = if w.t.runs.len() > around.run { w.t.runs[w.t.runs.len() - 1].to } else { item.at }
+    // Behind what is there of the same text, or of the soft hyphen alone. The run before it can be of another text, and go further than all of this.
+    let n = w.t.runs.len()
+    let after = if n > around.run && w.t.runs[n - 1].node == item.node { w.t.runs[n - 1].to } else { item.until }
     let width = w.advance(from, to)
     w.t.runs.push(Run {
         node: item.node, parent: around.box, style, text: sign.clone(), from: after, to: after, x, y: y + s.drop, width,
@@ -607,8 +639,11 @@ pub fn Work.text_limit(mut w: Work, b: BoxId, line: Broken, at: Line, back: bool
     let writes = n.is_some() && (n == w.d.focus && w.d.is_text_field(n) || w.d.caret.is_some() && w.d.is_around(n, w.d.caret))
     let over = s.text_overflow != .Clip && along != .Visible && (if back { line.free.0 } else { line.free.1 }) < -w.slack() && at.width + line.free.0 + line.free.1 > 0.0 && !writes
     if !over && !line.clamped { return FAR_AWAY }
-    let wide = w.cut_width(style, line)
-    if back { at.x - line.free.0 + wide } else { at.x + at.width + line.free.1 - wide }
+    let sign = w.cut_width(style, line)
+    let wide = w.up_to_64ths(sign)
+    // As in Chrome, the last line of `line-clamp` is cut as if it began at the edge, wherever `text-align` puts it: the dots can reach over the other one.
+    let (left, right) = if line.clamped { (line.free.0 + line.free.1, line.free.0 + line.free.1) } else { line.free }
+    if back { at.x - left + wide } else { at.x + at.width + right - wide }
 }
 
 /// What stands at the end of a line that is cut off: a text of the page's own, or an ellipsis. Three periods look better than an
@@ -624,9 +659,14 @@ pub fn Work.cut_sign(mut w: Work, style: u32, line: Broken) -> str {
 }
 
 /// The style of the hyphen at the end of a line, whose last text is item `k`: that of the element the soft hyphen is in.
-fn Passage.hyphen_style(p: Passage, line: Broken, k: u64) -> u32 {
-    for i in k + 1..line.to.end() { if p.items[i].kind == .Hyphen { return p.items[i].style } }
-    p.items[k].style
+fn Passage.hyphen_style(p: Passage, line: Broken, k: u64) -> u32 { p.items[p.hyphen_at(line) ?? k].style }
+
+/// The soft hyphen behind the last text of a line.
+priv fn Passage.hyphen_at(p: Passage, line: Broken) -> Option<u64> {
+    let k = line.to.end()
+    while k > line.from.item.to_u64() && p.items[k - 1].kind != .Text { k -= 1 }
+    for i in k..line.to.end() { if p.items[i].kind == .Hyphen { return .Some(i) } }
+    .None
 }
 
 /// What shows where a word is cut: the hyphen of the font, or the one of a keyboard.

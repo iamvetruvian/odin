@@ -25,10 +25,12 @@ test "a declaration that can't be filled in counts as unset" {
     let p = paper("html\n div#a\n  p#b\n   i#c")
     let _ = p.sheet("""
         #a { color: red; width: 5px } #b { color: blue; color: var(--no); width: 9px; width: var(--no) }
-        #c { --x: red; width: 8px; width: var(--x); font-size: 5px; font-size: var(--w, inherit) }
+        #c { --x: red; width: 8px; width: var(--x); font-size: 5px; font-size: var(--w, inherit); --y: ; display: var(--y); clip-path: var(--no,) }
         """)
     p.update()
     assert p.style("b").color == RED && p.style("b").width == .Auto && p.style("c").width == .Auto && p.style("c").font_size == p.style("b").font_size
+    // So does one that is filled in with nothing at all.
+    assert p.style("c").display == .Inline && p.style("c").clip_path == 0
 }
 
 test "values that come out as a keyword count as that" {
@@ -136,7 +138,7 @@ test "elements with the same rules only share what nothing else has a say in" {
 }
 
 test "registered properties" {
-    let p = paper("html\n div#a\n  p#b")
+    let p = paper("html\n div#a\n  p#b\n  i#c\n  i#d\n  i#e")
     let _ = p.sheet("""
         @property --x { syntax: "*"; inherits: false; initial-value: 5px }
         @property --y { syntax: "<length>"; inherits: true; initial-value: 6px }
@@ -145,10 +147,13 @@ test "registered properties" {
         @property --z { syntax: "*"; inherits: false }
         div { --x: 9px; --y: 8px; --z: 1px; width: var(--x) }
         p { width: var(--x); font-size: var(--y); color: var(--z, red) }
+        #c { --y: var(--none) 2px } #d { --y: var(--w); --w: var(--y) } #e { --y: initial }
         """)
     p.update()
     assert p.style("a").width == wide(9.0) && p.style("b").width == wide(5.0) && p.style("b").font_size == 8.0 && p.style("b").color == RED
     assert p.variable("b", "--x") == "5px" && p.c.variable(p.c.style(p.d.html()).vars, "--y") == "6px"
+    // What has no value is as good as none.
+    assert p.variable("c", "--y") == "8px" && p.variable("d", "--y") == "8px" && p.variable("e", "--y") == "6px"
 }
 
 test "typed properties are worked out where they are set" {

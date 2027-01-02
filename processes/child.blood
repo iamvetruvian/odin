@@ -53,13 +53,15 @@ priv fn page_behind(door: std.sync.Channel<Vec<u8>>, pace: std.sync.Channel<Pace
             return 1
         }
         // With nothing behind it: `Poll` waits for sockets only there, and a page has none.
-        let (poll, status) = (std.sys.test_poller(), 0u8)
+        let (poll, status, timer) = (std.sys.test_poller(), 0u8, exact_timer())
+        let ringer = Ringer.begin(timer, door)
         scope {
-            let task: std.tasks.Task<(), std.tasks.NoError> = fork { keep_pace(pace) }
-            status = begin(mut poll, .None, door, pace, (std.num.parse_i64(sheet) ?? -1).to_i32(), (std.num.parse_i64(trays) ?? -1).to_i32(), false)
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { keep_pace(pace, door) }
+            status = begin(mut poll, .None, door, pace, if ringer.is_some() { timer } else { 0 }, (std.num.parse_i64(sheet) ?? -1).to_i32(), (std.num.parse_i64(trays) ?? -1).to_i32(), false)
             pace.close()
             std.tasks.Task.join_ok(move task)
         }
+        end_ringer(move ringer, timer, door)
         return status
     }
     // Whatever is opened next could be called that, too.
@@ -70,12 +72,12 @@ priv fn page_behind(door: std.sync.Channel<Vec<u8>>, pace: std.sync.Channel<Pace
     let made = try poll.waker(HANDS)
     match move made {
         .Err(_) => 1
-        .Ok(bell) => begin(mut poll, .Some(move bell), door, pace, SHEET, TRAYS, has_trays)
+        .Ok(bell) => begin(mut poll, .Some(move bell), door, pace, 0, SHEET, TRAYS, has_trays)
     }
 }
 
 /// Makes the page, and locks the process in before that reads anything which somebody else can influence. Answers the exit status.
-priv fn begin(mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, door: std.sync.Channel<Vec<u8>>, pace: std.sync.Channel<Pace>, sheet: i32, trays: i32, has_trays: bool) -> u8 needs { Jail, Seatbelt, Win32, Com, Paper, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.sys.Threads, std.tasks.Tasks } {
+priv fn begin(mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, door: std.sync.Channel<Vec<u8>>, pace: std.sync.Channel<Pace>, timer: u64, sheet: i32, trays: i32, has_trays: bool) -> u8 needs { Jail, Seatbelt, Win32, Com, Paper, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.sys.Threads, std.tasks.Tasks } {
     let heap = begin_heap()
     let p = page.Page.new()
     go_on_heap(heap, p.vm.exec)
@@ -94,14 +96,14 @@ priv fn begin(mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, door: 
     // The clock on the wall can jump. The page's starts there and only goes forward.
     let ahead = std.sys.Clock.wall().ns - std.sys.Clock.now().to_i64()
     let pen: std.sync.Shared<std.sync.Mutex<u32>> = std.sync.Shared.new_mutex(0u32)
-    provide { Hiring.First } { live(mut p, mut poll, move bell, door, pen, ahead, sheet, trays, heap, 0, pace, processors) }
+    provide { Hiring.First } { live(mut p, mut poll, move bell, door, pen, ahead, sheet, trays, heap, 0, pace, timer, processors) }
     pen.release_mutex()
     0
 }
 
 /// Does all that there is for a page, until the browser is gone. Without a `bell` everything that wakes it comes to the `door`. Who has the `pen` may write to the browser. `number`:
-/// what that calls a Worker beside the pages, which runs in a thread of its own and leaves what is for the process as a whole to the first one, for which it is 0. `pace`: see `keep_pace`.
-priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, door: std.sync.Channel<Vec<u8>>, pen: std.sync.Shared<std.sync.Mutex<u32>>, ahead: i64, sheet: i32, trays: i32, heap: u64, number: u32, pace: std.sync.Channel<Pace>, processors: u64) needs { Jail, Hiring, Win32, Paper, std.os.Libc, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+/// what that calls a Worker beside the pages, which runs in a thread of its own and leaves what is for the process as a whole to the first one, for which it is 0. `pace`: see `keep_pace`, and `timer`: `Ringer`.
+priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, door: std.sync.Channel<Vec<u8>>, pen: std.sync.Shared<std.sync.Mutex<u32>>, ahead: i64, sheet: i32, trays: i32, heap: u64, number: u32, pace: std.sync.Channel<Pace>, timer: u64, processors: u64) needs { Jail, Hiring, Win32, Paper, std.os.Libc, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
     p.near.has_hands = true
     p.near.hands = std.num.min(processors, MANY_PAINTERS).to_u32()
     p.near.processors = processors
@@ -126,6 +128,7 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
     // Rows of WebGL that wait for somebody to paint them, those that are done, and a word from whoever did that at the end.
     let (waiting, painted): (std.sync.Channel<gl.Share>, std.sync.Channel<gl.Share>) = (std.sync.Channel.new(0), std.sync.Channel.new(0))
     let idle: std.sync.Channel<()> = std.sync.Channel.new(0)
+    let way = CardWay { jobs: std.sync.Channel.new(MOST_JOBS), answers: std.sync.Channel.new(0), is_gone: std.sync.Channel.new(0) }
     let is_first = number == 0
     let has_reader = !is_first || std.os.target() is .Windows
     // Pictures that the page wants out of trays, and what is in them.
@@ -143,7 +146,7 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
     // Recordings have one, too: what pages tell them, and what they hand out.
     let (tape, handed): (std.sync.Channel<(u32, page.Taped)>, std.sync.Channel<page.Handed>) = (std.sync.Channel.new(0), std.sync.Channel.new(0))
     let events: Vec<std.sys.PollEvent> = []
-    let (ticks, goes_first, has_places): (Ticks, Option<(bool, bool)>, bool) = (Ticks {}, .None, !is_first)
+    let (ticks, goes_first, has_places): (Ticks, Option<(bool, bool)>, bool) = (Ticks { timer }, .None, !is_first)
     scope {
         let (hands, painters, others, wakers, readers): (Vec<Hand>, Vec<Hand>, Vec<Hand>, Vec<Hand>, Vec<Hand>) = (Vec.new_linear(), Vec.new_linear(), Vec.new_linear(), Vec.new_linear(), Vec.new_linear())
         let (has_calls, has_tapes, is_read) = (false, false, !is_first)
@@ -241,7 +244,7 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
                     // A thread may have rung meanwhile.
                     status = .Busy
                 }
-                is_heard = is_heard && tell_browser(mut p, mut sheet, number, ahead, pen)
+                if !(status is .Busy) || !p.goes_on() { is_heard = is_heard && tell_browser(mut p, mut sheet, number, ahead, pen) }
                 if p.near.take_tidied() {
                     give_back(p.vm)
                     if is_first {
@@ -288,9 +291,7 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
             }
             if (p.near.captures || !p.near.deeds.is_empty()) && !has_calls {
                 has_calls = true
-                let task: std.tasks.Task<(), std.tasks.NoError> = fork { unpack_glimpses(glimpses, deeds, ahead) }
-                others.push_linear(Hand { task: move task })
-                let task: std.tasks.Task<(), std.tasks.NoError> = fork { keep_calls(deeds, said, sights, pen, bell, door, ahead, pace) }
+                let task: std.tasks.Task<(), std.tasks.NoError> = fork { keep_calls(deeds, said, glimpses, sights, pen, bell, door, ahead, pace) }
                 others.push_linear(Hand { task: move task })
             }
             // Sound of a call and what is for a Worker don't wait for the page. On Windows nothing does.
@@ -326,8 +327,14 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
                 let task: std.tasks.Task<(), std.tasks.NoError> = fork { paint_scenes(waiting, painted, idle, bell, door, processors) }
                 painters.push_linear(Hand { task: move task })
             }
+            if mind_card(mut p, way) {
+                let memory = trays.fd
+                let task: std.tasks.Task<(), std.tasks.NoError> = fork { carry_scenes(way, memory, bell, door) }
+                others.push_linear(Hand { task: move task })
+            }
         }
         waiting.close()
+        way.jobs.close()
         asks.close()
         asleep.close()
         unread.close()
@@ -360,6 +367,8 @@ priv fn live(mut p: page.Page, mut poll: std.sys.Poller, move bell: Option<std.s
     seats.release()
     idle.release()
     if p.near.easel != 0 { gl.drop_easel(p.near.easel) }
+    if p.near.card != 0 { let _ = gl.drop_door(p.near.card) }
+    way.release()
     if p.near.reader != 0 { page.drop_reader(p.near.reader) }
     asks.release()
     planes.release()
@@ -388,8 +397,9 @@ priv enum Pace {
     Fast(bool)
 }
 
-/// Asks for that, in a thread of its own, since `std.Unsafe` can't go to those of Workers.
-priv fn keep_pace(pace: std.sync.Channel<Pace>) needs { Win32, Com, std.Unsafe } {
+/// Asks for that, in a thread of its own, since `std.Unsafe` can't go to those of Workers. It rings when the clock ticks so often: Windows 11 has a wait that began before go on by the slow clock,
+/// so that it ends up to 16 ms late, and the next one doesn't.
+priv fn keep_pace(pace: std.sync.Channel<Pace>, door: std.sync.Channel<Vec<u8>>) needs { Win32, Com, std.Unsafe } {
     let (this_process, as_usual, before_others) = (std.u64.MAX, 0x20u64, 0x8000u64)
     while (try pace.recv()) is .Ok(what) {
         let _ = match what {
@@ -397,19 +407,75 @@ priv fn keep_pace(pace: std.sync.Channel<Pace>) needs { Win32, Com, std.Unsafe }
             .First(on) => call_in("kernel32.dll", c"SetPriorityClass", [this_process, if on { before_others } else { as_usual }])
             .Fast(on) => if keep_fast(this_process, on) { 1i32 } else { 0 }
         }
+        if what is .Ticks(true) { let _ = door.try_send([]) }
     }
 }
 
-/// Whether a thread has it so. Each tick wakes the processor, also when nobody waits for one. `for_others`: there are Workers beside this page.
+/// Whether a thread has it so, and until when it stays that way. Each tick wakes the processor, also when nobody waits for one. With a `timer` it needs none of that. `for_others`: there are Workers
+/// beside this page.
 // shortcut: it ticks like that for as long as there are any, count those that wait for so little once a page in the background takes too much power with that
-priv struct Ticks { are_fine: bool = false, for_others: bool = false }
+priv struct Ticks { timer: u64 = 0, are_fine: bool = false, until: u64 = 0, for_others: bool = false }
 
-/// Before a wait, and without one at the end of a thread.
-priv fn Ticks.suit(mut t: Ticks, timeout: Option<u64>, pace: std.sync.Channel<Pace>) {
-    let is_short = t.for_others || timeout is .Some(ns) && ns < SHORT_WAIT
-    if !(std.os.target() is .Windows) || is_short == t.are_fine || timeout == .Some(0) { return }
-    t.are_fine = is_short
-    let _ = pace.try_send(.Ticks(is_short))
+/// Before a wait. Answers how long that may last. A page that moves waits for a moment and for the screen in turns, up to 280 times a second, so the clock only goes back a second after the last
+/// short wait.
+priv fn Ticks.suit(mut t: Ticks, timeout: Option<u64>, pace: std.sync.Channel<Pace>) -> Option<u64> needs { Win32, std.sys.Clock } {
+    if !(std.os.target() is .Windows) || timeout == .Some(0) { return timeout }
+    let (now, is_short) = (std.sys.Clock.now(), t.for_others || t.timer == 0 && timeout is .Some(ns) && ns < SHORT_WAIT)
+    if is_short { t.until = now + SECOND }
+    if (now < t.until) != t.are_fine {
+        t.are_fine = !t.are_fine
+        let _ = pace.try_send(.Ticks(t.are_fine))
+    }
+    let most: Option<u64> = if is_short || !t.are_fine { timeout } else { .Some(std.num.min(timeout ?? std.u64.MAX, t.until - now)) }
+    if most is .Some(ns) && t.timer != 0 && goes_off_in(t.timer, ns) { .None } else { most }
+}
+
+/// A timer of Windows that goes by no tick, exact to half a millisecond, or 0: Windows 10 has them since 2018.
+priv fn exact_timer() -> u64 needs { Win32 } {
+    let (exact, for_all) = (2u32, 0x1F_0003u32)
+    Win32.CreateWaitableTimerExW(.None, .None, exact, for_all)
+}
+
+priv fn goes_off_in(timer: u64, ns: u64) -> bool needs { Win32 } {
+    if !(std.os.target() is .Windows) { return false }
+    // Steps of 100 nanoseconds. Below 0 they count from now.
+    let due: Vec<i64> = [-(ns / 100 + 1).to_i64()]
+    Win32.SetWaitableTimer(timer, due, 0, .None, .None, 0) != 0
+}
+
+/// Rings each time that such a timer goes off, in a thread of its own: Blood's own don't know that this one waits, and would take it for one that is at work.
+priv linear struct Ringer { timer: u64, door: std.sync.Sink<Vec<u8>> }
+
+priv fn Ringer.begin(timer: u64, door: std.sync.Channel<Vec<u8>>) -> Option<std.sys.Thread<()>> needs { Win32, std.sys.Threads } {
+    if timer == 0 { return .None }
+    let made = std.sys.Thread.spawn(move Ringer { timer, door: door.sink() }, std.sys.Thread.Options { stack_bytes: .Some(1 << 18) }, { move r => r.work() })
+    match move made {
+        .Ok(thread) => .Some(move thread)
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let Ringer { door, .. } = move arg
+            door.release()
+            .None
+        }
+    }
+}
+
+priv fn Ringer.work(move r: Ringer) needs { Win32 } {
+    let Ringer { timer, door } = move r
+    let (went_off, for_ever) = (0u32, std.u32.MAX)
+    // With enough on its way to the page that wakes anyway.
+    while Win32.WaitForSingleObject(timer, for_ever) == went_off && !(door.try_send([]) is .Err(.Closed(_))) {}
+    door.release()
+}
+
+/// Once nobody listens at the `door` any more.
+priv fn end_ringer(move ringer: Option<std.sys.Thread<()>>, timer: u64, door: std.sync.Channel<Vec<u8>>) needs { Win32 } {
+    if move ringer is .Some(thread) {
+        door.close()
+        let _ = goes_off_in(timer, 0)
+        std.sys.Thread.join(move thread)
+    }
+    if timer != 0 { let _ = Win32.CloseHandle(timer) }
 }
 
 /// While the page plays a film, paints WebGL or has Workers in this process only its own thread goes before other programs, and the one that reads: the others can take all of the processor
@@ -435,10 +501,9 @@ priv fn wait_alone(fd: i32, timeout: Option<u64>) -> bool needs { std.os.Libc } 
 
 /// Waits for the browser, a thread or the time. Answers whether it was the browser. What it said is in `inbox` then if a thread reads it, and otherwise
 /// still to be read.
-priv fn wait(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, mut ticks: Ticks, bell: Option<std.sys.Waker>, door: std.sync.Channel<Vec<u8>>, mut inbox: std.bytes.Bytes, timeout: Option<u64>, has_reader: bool, pace: std.sync.Channel<Pace>) -> bool needs { std.sys.Poll } {
+priv fn wait(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, mut ticks: Ticks, bell: Option<std.sys.Waker>, door: std.sync.Channel<Vec<u8>>, mut inbox: std.bytes.Bytes, timeout: Option<u64>, has_reader: bool, pace: std.sync.Channel<Pace>) -> bool needs { Win32, std.sys.Clock, std.sys.Poll } {
     if bell.is_none() {
-        ticks.suit(timeout, pace)
-        return match receive(door, timeout) {
+        return match receive(door, ticks.suit(timeout, pace)) {
             .Ok(some) => {
                 inbox.push_bytes(some)
                 !some.is_empty()
@@ -573,16 +638,15 @@ priv fn help_calls(jobs: std.sync.Channel<(u32, rtc.Work)>, deeds: std.sync.Chan
     }
 }
 
-/// Keeps the connections of all pages here with other browsers going, until the process ends.
-priv fn keep_calls(deeds: std.sync.Channel<page.CallIn>, said: std.sync.Channel<(u32, rtc.News)>, sights: std.sync.Mutex<Vec<page.FeedPicture>>, pen: std.sync.Shared<std.sync.Mutex<u32>>, bell: Option<std.sys.Waker>, door: std.sync.Channel<Vec<u8>>, ahead: i64, pace: std.sync.Channel<Pace>) needs { std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+/// Keeps the connections of all pages here with other browsers going, and their cameras, until the process ends.
+priv fn keep_calls(deeds: std.sync.Channel<page.CallIn>, said: std.sync.Channel<(u32, rtc.News)>, glimpses: std.sync.Channel<web.Glimpse>, sights: std.sync.Mutex<Vec<page.FeedPicture>>, pen: std.sync.Shared<std.sync.Mutex<u32>>, bell: Option<std.sys.Waker>, door: std.sync.Channel<Vec<u8>>, ahead: i64, pace: std.sync.Channel<Pace>) needs { Win32, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
     let (c, ticks) = (page.Calls.new(), Ticks {})
     let jobs: std.sync.Channel<(u32, rtc.Work)> = std.sync.Channel.new(0)
     scope {
+        let eyes: std.tasks.Task<(), std.tasks.NoError> = fork { unpack_glimpses(glimpses, deeds, ahead) }
         let hands: Vec<Hand> = Vec.new_linear()
         loop {
-            let timeout = due_in(c.next() - page_time(ahead))
-            ticks.suit(timeout, pace)
-            let got = receive(deeds, timeout)
+            let got = receive(deeds, ticks.suit(due_in(c.next() - page_time(ahead)), pace))
             match move got {
                 .Ok(x) => c.take(move x, page_time(ahead))
                 .Err(e) => if !(e is .Timeout) { break }
@@ -614,6 +678,7 @@ priv fn keep_calls(deeds: std.sync.Channel<page.CallIn>, said: std.sync.Channel<
         }
         jobs.close()
         for h in move hands { h.join() }
+        std.tasks.Task.join_ok(move eyes)
     }
     jobs.release()
 }
@@ -743,6 +808,79 @@ priv fn Trays.fill(mut t: Trays, x: page.Unpacked, k: u64, to: page.Tray, hands:
     let _ = Paper.put(t.at + k * page.TRAY_WORDS * 4, to.words(), page.TRAY_WORDS * 4)
 }
 
+/// With so many on their way a page waits before it hands on more.
+priv const MOST_JOBS: u64 = 4
+
+/// What a graphics card shall paint of WebGL, what came of it, and a word when it is gone.
+priv struct CardWay { jobs: std.sync.Channel<gl.CardJob>, answers: std.sync.Channel<(u64, gl.CardSaid)>, is_gone: std.sync.Channel<()> }
+
+priv fn CardWay.release(move w: CardWay) {
+    let CardWay { jobs, answers, is_gone } = move w
+    jobs.release()
+    answers.release()
+    is_gone.release()
+}
+
+/// Begins and ends the way to a graphics card. Answers whether `carry_scenes` has to begin, which stays then.
+priv fn mind_card(mut p: page.Page, way: CardWay) -> bool {
+    let is_gone = way.is_gone.try_recv().is_ok()
+    if is_gone || std.mem.replace(mut p.near.leaves_card, false) {
+        // The browser may know it already. Nobody gets another one then.
+        if is_gone { p.out.push(.Easel(false)) } else { p.near.asked_card = false }
+        if p.near.card != 0 { p.near.last_job = gl.drop_door(std.mem.replace(mut p.near.card, 0)) }
+    }
+    if !std.mem.replace(mut p.near.has_easel, false) || p.near.card != 0 || !p.near.asked_card { return false }
+    let is_first = p.near.last_job == 0
+    let _ = way.jobs.send(gl.CardJob { number: NEW_CARD, passes: [], wish: .Nothing, ends: 0 })
+    p.near.card = gl.new_door(way.jobs, way.answers, std.num.max(p.near.last_job, 1))
+    is_first
+}
+
+/// Says to `carry_scenes` that somebody new is at the other end.
+priv const NEW_CARD: u64 = 0
+
+/// Brings what WebGL wants painted to the process with the graphics card, and what comes of it back. When that is gone it says so once, and everybody hears that there is nothing.
+priv fn carry_scenes(way: CardWay, trays: i32, bell: Option<std.sys.Waker>, door: std.sync.Channel<Vec<u8>>) needs { Paper, std.sys.Clock } {
+    let ways: Option<(Flume, Flume)> = .None
+    while (try way.jobs.recv()) is .Ok(job) {
+        if job.number == NEW_CARD {
+            if ways is .Some((to, _)) { drop_flumes(to.at) }
+            ways = flumes(trays)
+            continue
+        }
+        let (number, wish) = (job.number, job.wish)
+        let said: Option<gl.CardSaid> = .None
+        if move std.mem.replace(mut ways, .None) is .Some((to, back)) {
+            let all = to.at
+            said = carry_job(move job, mut to, mut back)
+            if said.is_some() { ways = .Some((move to, move back)) } else {
+                drop_flumes(all)
+                let _ = way.is_gone.try_send(())
+            }
+        }
+        if wish is .Nothing && said.is_some() { continue }
+        if !(wish is .Nothing) { let _ = way.answers.try_send((number, (move said) ?? gl.CardSaid.Lost)) }
+        ring(bell, door)
+    }
+}
+
+/// One of them. Nothing if nobody is there any more.
+priv fn carry_job(move job: gl.CardJob, mut to: Flume, mut back: Flume) -> Option<gl.CardSaid> needs { Paper, std.sys.Clock } {
+    let all = pack(job)
+    if all.len() > MOST_OF_CARD || !to.begin(job.number, all.len()) || !to.give(all.len(), { at, from, n => { let _ = Paper.put_bytes(at, all[from..from + n], n) } }) { return .None }
+    if job.wish is .Nothing { return .Some(.Lost) }
+    let (number, bytes) = back.next()?
+    if number != job.number || bytes > MOST_OF_CARD { return .None }
+    if job.wish is .Picture(_) {
+        let out = Vec.filled<u32>(bytes / 4, 0)
+        if bytes % 4 != 0 || !back.take(bytes, { from, at, n => { let _ = Paper.get(mut out[at / 4..(at + n) / 4], from, n) } }) { return .None }
+        return .Some(.Picture(move out))
+    }
+    let out = Vec.zeroed_u8(bytes)
+    if !back.take(bytes, { from, at, n => { let _ = Paper.load(mut out[at..at + n], from, n) } }) { return .None }
+    .Some(.Bytes(move out))
+}
+
 /// Reads pictures out of trays for the page, as long as that asks for some.
 priv fn read_trays(asks: std.sync.Channel<page.Tray>, planes: std.sync.Channel<Option<media.Picture>>, aim: Vec<std.sync.Atomic<u64>>) needs { Paper } {
     let trays = Trays { at: aim[7].load(.Acquire), room: TRAYS_ROOM }
@@ -759,12 +897,15 @@ priv fn Trays.picture(s: Trays, t: page.Tray) -> Option<media.Picture> needs { P
             if x.planes && x.round == t.round && x.time >= t.time && !(next is .Some(y) && y.1.time <= x.time) { next = .Some((k, x)) }
         }
         let (k, x) = next?
-        if x.width > MAX_SIDE || x.height > MAX_SIDE || x.from > s.room || x.size() > s.room - x.from { return .None }
+        if x.width < 1 || x.height < 1 || x.width > MAX_SIDE || x.height > MAX_SIDE || x.from < page.TRAYS_AT || x.from > s.room || x.size() > s.room - x.from { return .None }
         let size = x.width.to_u64() * x.height.to_u64() * 3 / 2
         let planes = Vec.zeroed_u8(size)
         let _ = Paper.load(mut planes, s.at + x.from * 4, size)
         // Whoever puts another one there clears the table first.
-        if page.Tray.read(memory.words(k * page.TRAY_WORDS, page.TRAY_WORDS)) == .Some(x) { return media.webcam_picture(media.NV12_HD, x.width, x.height, planes, x.time) }
+        if page.Tray.read(memory.words(k * page.TRAY_WORDS, page.TRAY_WORDS)) != .Some(x) { continue }
+        if std.os.macos() { return media.webcam_picture(media.NV12_HD, x.width, x.height, planes, x.time) }
+        let light = size / 3 * 2
+        return .Some(media.Picture { width: x.width, height: x.height, time: x.time, y: planes[..light].to_vec(), u: planes[light..light * 5 / 4].to_vec(), v: planes[light * 5 / 4..].to_vec(), is_full: false, matrix: 1 })
     }
     .None
 }
@@ -781,7 +922,7 @@ priv fn give_trays(t: Trays) needs { Paper } {
 }
 
 /// Unpacks films in other threads, as long as something comes for that. It rings for each picture, and at the end for `None`.
-priv fn unpack_films(packed: std.sync.Channel<page.FilmWord>, unpacked: std.sync.Channel<Option<page.Unpacked>>, desk: std.sync.Channel<page.Unpacker>, bell: Option<std.sys.Waker>, door: std.sync.Channel<Vec<u8>>, ahead: i64, aim: Vec<std.sync.Atomic<u64>>, pace: std.sync.Channel<Pace>) needs { Paper, std.sys.Clock, std.tasks.Tasks } {
+priv fn unpack_films(packed: std.sync.Channel<page.FilmWord>, unpacked: std.sync.Channel<Option<page.Unpacked>>, desk: std.sync.Channel<page.Unpacker>, bell: Option<std.sys.Waker>, door: std.sync.Channel<Vec<u8>>, ahead: i64, aim: Vec<std.sync.Atomic<u64>>, pace: std.sync.Channel<Pace>) needs { Win32, Paper, std.sys.Clock, std.tasks.Tasks } {
     let page.Unpacker { reads, makes } = desk.recv() ?? return
     let trays = Trays { at: aim[7].load(.Acquire), room: aim[8].load(.Acquire) }
     makes.trays.room = trays.room
@@ -794,8 +935,7 @@ priv fn unpack_films(packed: std.sync.Channel<page.FilmWord>, unpacked: std.sync
         // So many milliseconds until pictures that have no place yet are tried again.
         let (after, ticks) = (std.f64.INFINITY, Ticks {})
         loop {
-            ticks.suit(due_in(after), pace)
-            let heard = receive(read, due_in(after))
+            let heard = receive(read, ticks.suit(due_in(after), pace))
             match move heard {
                 .Ok(x) => makes.take(move x)
                 .Err(e) => if e is .Closed { break }
@@ -815,7 +955,7 @@ priv fn unpack_films(packed: std.sync.Channel<page.FilmWord>, unpacked: std.sync
                 let _ = land(mut makes, move x, mut trays, hurries, packed, unpacked, bell, door, ahead, aim)
             }
         }
-        ticks.suit(.None, pace)
+        if ticks.are_fine { let _ = pace.try_send(.Ticks(false)) }
         std.tasks.Task.join_ok(move reading)
     }
     // Until the next film nobody needs the memory.
@@ -1110,7 +1250,7 @@ priv fn Beside.live(b: Beside, door: std.sync.Channel<Vec<u8>>) needs { Jail, Wi
     // The first thread keeps the pace for all.
     let pace: std.sync.Channel<Pace> = std.sync.Channel.new(0)
     pace.close()
-    provide { Hiring.Nobody } { live(mut p, mut poll, .None, door, b.pen, b.ahead, -1, -1, 0, b.number, pace, b.processors) }
+    provide { Hiring.Nobody } { live(mut p, mut poll, .None, door, b.pen, b.ahead, -1, -1, 0, b.number, pace, 0, b.processors) }
     pace.release()
     web.leave_commons(mut p)
 }
@@ -1174,7 +1314,7 @@ priv fn hear_browser(mut p: page.Page, mut crew: Crew, mut sheet: Sheet, mut tra
     inbox.consume(from)
     // After a large font it would stay large for good.
     if inbox.is_empty() && inbox.cap() > MAX_KEPT {
-        let was_huge = inbox.cap() > 8 * MAX_KEPT
+        let was_huge = inbox.cap() > 64 * MAX_KEPT
         inbox = std.bytes.Bytes.new()
         // The font lies behind it, so that only this gives the room back.
         if was_huge { let _ = std.mem.trim_heap() }
@@ -1188,9 +1328,9 @@ priv fn names_page(bytes: [u8]) -> bool {
     bytes.len >= kind && bytes[..kind] == one[..kind]
 }
 
-/// Whether the next picture of the first page is ready, and the browser may move the last one by itself, which lies in the same memory: `Coasting`.
+/// Whether the next picture of the first page is ready, and the browser may move the last one by itself, which lies in the same memory, or have a window read it: `Coasting`.
 priv fn needs_sheet(p: page.Page) -> bool {
-    if !p.near.coasts { return false }
+    if !p.near.coasts && !p.near.lay_below { return false }
     let by = 0u32
     for m in p.out { if m is .From(number) { by = number } else if m is .Painted && by == 0 { return true } }
     false
@@ -1257,7 +1397,7 @@ priv fn pack_out(mut p: page.Page, mut sheet: Sheet, ahead: i64) -> std.bytes.By
         if m is .Coast(_) && by == 0 { p.near.coasts = true }
         // The sheet is for the first page of the process. A shift that goes nowhere is for the sake of its room.
         if m is .Shift { x, y, but, .. } {
-            if by == 0 && x == 0 && y == 0 { sheet.make_spare(p.near.wants_spare) }
+            if by == 0 && x == 0 && y == 0 { sheet.make_spare(p.near.wants_spare, p.near.wants_under) }
             (if by == 0 && sheet.slide(x, y, but) { sheet.lies } else { Lies {} }).write(mut bytes)
         }
         if m is .Frame { x, y, width, height } {
@@ -1361,6 +1501,46 @@ test "a page waiting on the browser alone hears a message, a timer and the brows
     }
 }
 
+test "on Windows a short wait ends in time, by a timer of its own, and where there is none by a fine clock" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe, Win32, std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } { provide { Com } {
+        for (timer, most) in [(exact_timer(), 2_500_000u64), (0, 5_000_000)] {
+            let (pace, door): (std.sync.Channel<Pace>, std.sync.Channel<Vec<u8>>) = (std.sync.Channel.new(0), std.sync.Channel.new(4))
+            let (t, late, ringer) = (Ticks { timer }, 0u32, Ringer.begin(timer, door))
+            assert (timer != 0) == (most < 5_000_000) && ringer.is_some() == (timer != 0)
+            scope {
+                let task: std.tasks.Task<(), std.tasks.NoError> = fork { keep_pace(pace, door) }
+                // A computer that has other things to do is late for a while. One good round of three says that it can.
+                for _ in 0..3u32 {
+                    late = 0
+                    for _ in 0..40u32 {
+                        let until = std.sys.Clock.now() + 3_300_000
+                        loop {
+                            let now = std.sys.Clock.now()
+                            if now >= until { break }
+                            let _ = receive(door, t.suit(.Some(until - now), pace))
+                        }
+                        if std.sys.Clock.now() - until > most { late += 1 }
+                        // While it waits for the next picture of the screen the clock stays as it is, and a second later it doesn't.
+                        let left = t.suit(.None, pace) ?? 0
+                        assert t.are_fine == (timer == 0) && (timer != 0 || left > SECOND / 2 && left <= SECOND)
+                        t.until = 1
+                        assert t.suit(.None, pace).is_none() && !t.are_fine
+                        std.sys.Clock.sleep(std.time.millis(2))
+                    }
+                    if late < 10 { break }
+                }
+                pace.close()
+                std.tasks.Task.join_ok(move task)
+            }
+            assert late < 10
+            end_ringer(move ringer, timer, door)
+            pace.release()
+            door.release()
+        }
+    } }
+}
+
 test "the browser hears when a sound is due by the clock that all processes have in common" {
     let m = by_our_clock(.Sound { id: 1, rate: 48_000, at: 1_700_000_005_000.0, haste: .Whole, volume: 1.0, samples: [1, 2, 3, 4] }, 1_700_000_000_000_000_000)
     assert m is .Sound { at, samples, .. } && at == 5000.0 && samples.len() == 4
@@ -1393,4 +1573,16 @@ test "a frame picture of the largest size fits a message from the browser" {
     page.In.ChildPicture { id: 1, x: 0, y: 0, width: 8192, height: 8192, pixels: Vec.filled<u32>(page.MAX_PIXELS, 0xFFFF_FFFF) }.pack(mut body)
     let got = try read_message(body.view_of())
     assert body.len() > MAX_MESSAGE && got is .Ok(.ChildPicture { .. })
+}
+
+test "a tray that says a picture has no width or height is no picture" {
+    provide { Paper, std.os.Libc } {
+        let s = Sheet.of_trays(true)
+        assert s.room == TRAYS_ROOM
+        let t = page.Tray { serial: 1, round: 1, time: 1.0, from: page.TRAYS_AT, width: 0, height: 2, planes: true }
+        let _ = Paper.put(s.address, t.words(), page.TRAY_WORDS * 4)
+        let got = Trays { at: s.address, room: s.room }.picture(page.Tray { round: 1, time: 0.0 })
+        assert got is .None
+        s.close()
+    }
 }

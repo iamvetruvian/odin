@@ -61,6 +61,16 @@ fn Browser.is_forbidden(b: Browser, number: u32, what: str) -> bool {
     b.pages[i].sandbox is .Some(s) && !std.text.lower(s).split_whitespace().contains(what)
 }
 
+/// A form can hand the keyboard from one field to the next in another frame of the very same origin.
+/// This isn't a click there. The page around them checks again that the first still has the keyboard.
+priv fn Browser.hands_focus(b: Browser, id: u32, p: u64, i: u64) -> u32 needs { std.sys.Clock } {
+    let k = b.page(b.pages[p].keys_in) ?? return 0
+    if k == i || b.active() != id || !b.pages[k].is_open || !b.is_touched(k) || b.pages[k].role != b.pages[i].role { return 0 }
+    if b.pages[k].kind != .Frame || b.pages[i].kind != .Frame || b.page(b.pages[k].keys_in).is_some() { return 0 }
+    if b.pages[i].origin is "" | "null" || b.pages[i].origin != b.pages[k].origin || b.is_opaque(b.pages[i].number) || b.is_opaque(b.pages[k].number) { return 0 }
+    b.pages[k].child
+}
+
 /// The document for this frame is waiting for the old one's last words.
 priv fn Browser.frame_leaves(b: Browser, parent: u32, child: u32) -> bool { b.pages.any({ p => p.waits_until != 0 && p.role == .Child(parent) && p.child == child }) }
 
@@ -110,27 +120,32 @@ fn Browser.obey_child(mut b: Browser, id: u32, number: u32, move x: Letter) need
         .Go(n) => b.go_from_frame(id, number, n)
         .GoTo(key) => b.go_to_key(id, number, key)
         .KeepState { id: entry, state } => b.keep_state(id, number, entry, move state)
-        .Scrolled { key, y } => {
-            if b.pages[i].mark.key == key { b.pages[i].scroll_y = y }
-            if b.tab(id) is .Some(t) { b.tabs[t].note_place(key, y) }
+        .Scrolled { key, at } => {
+            if b.pages[i].mark.key == key { b.pages[i].scroll = at }
+            if b.tab(id) is .Some(t) { b.tabs[t].note_place(key, at) }
         }
         .Reached(stage) => {
             b.pages[i].reached = .Some(stage)
+            if stage is .Parsed { b.invite_guests(i) }
             if b.pages[i].kind is .Frame { driver.note(mut b, number, "", .Reaches(stage)) }
             if stage is .Loaded {
                 b.pages[i].is_loaded = true
                 // In one process they tell each other: `Page.loads_around`.
-                if b.host_of(parent) != b.host_of(number) && b.page(parent) is .Some(p) { b.pages[p].send(.ChildLoaded(child)) }
+                // The empty page that a frame begins with was there at once, and its `load` event is over.
+                let begins = b.pages[i].url == "about:blank" && b.pages[i].source.is_some()
+                if b.host_of(parent) != b.host_of(number) && b.page(parent) is .Some(p) { b.pages[p].send(if begins { .ChildStays { id: child, saves: false, empty: false } } else { .ChildLoaded(child) }) }
                 b.refresh_service(number)
             }
         }
         // Only the user takes it from something on the page around the frame, whose turn it is then as well. Where Tab finds nothing in the frame, it goes on.
+        // Under a test suite nobody else types, and it gets what its scripts say, as in Firefox: exp/tools/js-pw/js-crosskeys.mjs.
         .Focus(to) => if b.page(parent) is .Some(p) {
-            let real = b.is_real(number) || b.is_led(number)
+            let real = b.is_touched(i) || b.is_led(number)
             let passes = to is .Next | .Back && std.mem.replace(mut b.pages[i].is_tabbed, false)
             if !real && !passes && to != .Here { return }
             if real { b.pages[p].touched = b.pages[i].touched }
-            b.pages[p].send(.ChildFocus { id: child, to: if real || passes { to } else { .Wish } })
+            let from = if !real && !b.is_driven && to == .Here { b.hands_focus(id, p, i) } else { 0 }
+            b.pages[p].send(.ChildFocus { id: child, to: if real || passes || from != 0 || b.is_driven { to } else { .Wish }, from })
         }
         .Wheeled(used) => b.hear_wheel(number, used)
         // Once for each time that the user pressed it.
@@ -139,7 +154,7 @@ fn Browser.obey_child(mut b: Browser, id: u32, number: u32, move x: Letter) need
             if b.page(parent) is .Some(p) { b.pages[p].send(.ChildKey { id: child, key, mods }) }
         }
         // Or an advertisement could hold the page around it at its place.
-        .Reveal(part) => if b.page(parent) is .Some(p) && (b.is_real(number) || b.is_led(number) || std.mem.replace(mut b.pages[i].is_tabbed, false)) {
+        .Reveal(part) => if b.page(parent) is .Some(p) && (b.is_touched(i) || b.is_led(number) || std.mem.replace(mut b.pages[i].is_tabbed, false)) {
             let a = part.area
             b.pages[p].touched = std.num.max(b.pages[p].touched, b.pages[i].touched)
             b.pages[p].send(.ChildReveal { id: child, part: page.Reveal { area: page.ItemArea { x: tame(a.x), y: tame(a.y), width: tame(a.width), height: tame(a.height) }, ..part } })
@@ -165,6 +180,7 @@ fn Browser.obey_child(mut b: Browser, id: u32, number: u32, move x: Letter) need
             if b.page(parent) is .Some(p) { b.pages[p].send(.ChildThrew { id: child, message: page.Message { text: cut(m.text, 100_000), url: cut(m.url, MAX_TITLE), ..m } }) }
         }
         .Found { count, at, y } => b.hear_found(id, number, count, at, y)
+        .FindIn(child) => b.find_in(id, number, child)
         .Shift { x, y, but, pane } => {
             if lies is .Some(l) { b.pages[i].sheet.believe(l) }
             if b.page(parent) is .Some(p) { b.pages[p].send(.ChildShift { id: child, x, y, but: move but, pane }) }
@@ -225,7 +241,7 @@ fn Browser.put_child(mut b: Browser, number: u32, move c: page.Child) needs { Ma
     b.give_up_child(number, c.id)
     let before = b.child(number, c.id)
     // Another address for a frame that is still loading takes the place of the first one.
-    let how: Arrival = if before is .Some(o) && (!b.pages[o].is_loaded || b.pages[o].url == c.url) { .Replace } else { .Push }
+    let how: Arrival = if before is .Some(o) && (c.replace || !b.pages[o].is_loaded || b.pages[o].url == c.url) { .Replace } else { .Push }
     let is_first = before.is_none() && c.source.is_none() && c.url.starts_with("about:")
     let new = b.add_page(.Child(number), clean_view(c.view))
     let i = b.page(new) ?? return
@@ -239,6 +255,7 @@ fn Browser.put_child(mut b: Browser, number: u32, move c: page.Child) needs { Ma
     b.pages[i].module = c.module
     b.pages[i].credentials = c.credentials
     b.pages[i].sandbox = b.sandbox_in(number, c.sandbox)
+    b.pages[i].element_sandbox = c.sandbox.clone()
     b.pages[i].may_fill = c.may_fill
     b.pages[i].allow = b.allow_in(number, c)
     b.pages[i].rules = c.rules.clone()
@@ -260,8 +277,9 @@ fn Browser.put_child(mut b: Browser, number: u32, move c: page.Child) needs { Ma
     if !(c.kind is .Worker) { driver.note(mut b, new, c.url, .Starts) }
     if shared { b.note_shared(new, number, c) }
     // Only the page around it has the document, so nobody needs to be asked.
-    if c.source is .Some(m) { return b.fill_child(new, number, c.url, m) }
+    if c.source is .Some(m) { return b.fill_child(new, number, c.url, m, true) }
     b.prepare_child(new, c.url)
+    if c.url.starts_with("blob:") { return b.show_blob(new, number, c.url) }
     if c.kind is .Worker { return b.set_off(new, .Script { by: number, url: c.url.clone(), credentials: if c.module { c.credentials } else { .SameOrigin }, shared }) }
     b.set_off(new, .Document { from: .Some(number), frame: .Some(number), to: page.Navigation { by_user: false, referrer: b.address_of(number), policy: c.policy.clone(), rules: c.rules.clone(), ..typed(c.url) }, kept })
 }
@@ -277,8 +295,9 @@ priv fn Browser.refuse_child(mut b: Browser, number: u32, c: page.Child, why: st
 }
 
 /// Gives a new child its document, which has the rights of page `by`.
-priv fn Browser.fill_child(mut b: Browser, new: u32, by: u32, address: str, m: page.Made) needs { Machine } {
+fn Browser.fill_child(mut b: Browser, new: u32, by: u32, address: str, m: page.Made, is_part: bool) needs { Machine } {
     if !b.net.adopt(new, by, address, b.who_at(new).reload_all) { return b.drop_page(new) }
+    if b.page(new) is .Some(i) { b.pages[i].is_part = is_part && address.starts_with("about:") }
     b.hand_policies(by, new)
     b.hear_made(new, address, m)
 }
@@ -295,6 +314,13 @@ fn Browser.hand_policies(mut b: Browser, from: u32, to: u32) { if b.page(from) i
 
 /// What a page in page `number` is allowed, when its element says `sandbox`.
 fn Browser.sandbox_in(b: Browser, number: u32, sandbox: Option<str>) -> Option<str> { page.both_allow(sandbox, if b.page(number) is .Some(p) { b.pages[p].sandbox.clone() } else { .None }) }
+
+/// The element of a frame says something else by now. What is in there, or on its way, keeps what it has.
+fn Browser.hear_sandbox(mut b: Browser, number: u32, child: u32, sandbox: Option<str>) {
+    // One that is cut allows less.
+    let said: Option<str> = if sandbox is .Some(words) { .Some(cut(words, 1000)) } else { .None }
+    for p in mut b.pages { if p.role == .Child(number) && p.child == child { p.element_sandbox = said.clone() } }
+}
 
 /// Starts a process for a document of another origin while that is on its way.
 priv fn Browser.prepare_child(mut b: Browser, number: u32, address: str) needs { Machine } {
@@ -315,7 +341,8 @@ priv fn Browser.next_in_frame(mut b: Browser, i: u64) -> u64 needs { std.sys.Clo
     b.pages[k].child = b.pages[i].child
     b.pages[k].window = b.pages[i].window
     b.pages[k].kind = .Frame
-    b.pages[k].sandbox = b.pages[i].sandbox.clone()
+    b.pages[k].element_sandbox = b.pages[i].element_sandbox.clone()
+    b.pages[k].sandbox = if b.pages[i].role is .Child(parent) { b.sandbox_in(parent, b.pages[i].element_sandbox) } else { b.pages[i].sandbox.clone() }
     b.pages[k].may_fill = b.pages[i].may_fill
     b.pages[k].allow = b.pages[i].allow.clone()
     b.pages[k].rules = b.pages[i].rules.clone()
@@ -361,6 +388,10 @@ fn Browser.arrive_child(mut b: Browser, number: u32, move m: page.In) needs { Ma
                 b.stay_in_frame(i, false)
                 return b.drop_page(number)
             }
+            if !is_worker && h.status >= 400 && is_download(h) {
+                b.net.abort(number, 0)
+                return b.arrive_child(number, .Failed { id: 0, message: "The server answered ${h.status} and sent no page" })
+            }
             if !is_worker && is_download(h) {
                 let (_, tab) = b.top_of(number) ?? return
                 let .Child(parent) = b.pages[i].role else { return }
@@ -383,6 +414,8 @@ fn Browser.arrive_child(mut b: Browser, number: u32, move m: page.In) needs { Ma
             if is_worker && own == .Anything && around != .Anything && !b.shared.any({ w => w.page == number }) { return b.end_child(number, "Its server doesn't say Cross-Origin-Embedder-Policy, as that of the page does") }
             b.pages[i].embedder = own
             b.net.set_embedder(number, own)
+            // Another website has other cookies in there than in a tab of its own, where people sign out.
+            b.pages[i].is_secret = forbids_keeping(h) && b.net.partition(number) == ""
             b.commit_child(number, h.url)
             b.begin_page(number, move h)
         }
@@ -439,6 +472,8 @@ fn Browser.commit_child(mut b: Browser, number: u32, address: str) needs { Machi
     let t = b.tab(tab) ?? return
     if !b.settle_page(number, b.host_for(number, origin)) { return b.end_child(number, "The process could not start") }
     let i = b.page(number) ?? return
+    // A script there may still have the empty document that the frame began with.
+    if b.pages[i].kind is .Frame && b.host_of(number) != b.host_of(parent) && b.page(parent) is .Some(p) { b.pages[p].send(.ChildAway(child)) }
     let partition = b.net.partition(number)
     // Which service worker a Worker has goes by the address that was asked for.
     let scoped = if b.pages[i].kind is .Worker { b.pages[i].url.clone() } else { address.clone() }
@@ -460,15 +495,19 @@ fn Browser.commit_child(mut b: Browser, number: u32, address: str) needs { Machi
     let (entries, entry) = b.entries(t, number)
     if b.pages[i].kind is .Worker || b.pages[i].is_first { entries = [] }
     let (kind, module, sandbox, name) = (b.pages[i].kind, b.pages[i].module, b.pages[i].sandbox.clone(), b.pages[i].name.clone())
+    // It can be megabytes, and the page around it has it there already: `open_storages`.
+    let is_known = storage != "" && b.host_of(parent) == b.host_of(number) && b.page(parent) is .Some(p) && b.pages[p].storage == storage
+    // In a tab whose page the process has made by itself what is only for that has another name.
+    let has_session = is_known && b.top_of(number) is .Some((top, _)) && b.page(top) is .Some(p) && b.pages[p].alias < OWN_NAMES
     b.pages[i].send(.Open(page.Opening {
         entries, entry, before: if before_it is .Some((mark, was)) && origin != "null" && mark.origin_at(was) == origin { .Some(mark.entry(was)) } else { .None }, replaces: b.pages[i].how is .Replace, came: b.pages[i].came,
         url: address.clone(), origin, referrer: b.pages[i].referrer.clone() ?? referrer_of(b.pages[i].made_at, address), base: b.pages[i].base.clone(), cookies: b.net.page_cookies(number),
-        local: b.profile.storage(storage), session: entries_of(b.tabs[t].session, storage), local_shelf: storage.clone(), session_shelf: "$tab $storage", history_length: b.tabs[t].visits.len().to_u32(),
-        state: b.pages[i].state.clone(), scroll_y: b.pages[i].scroll_y,
+        local: if is_known { [] } else { b.profile.storage(storage) }, session: if has_session { [] } else { entries_of(b.tabs[t].session, storage) }, local_shelf: storage.clone(), session_shelf: "$tab $storage", history_length: b.tabs[t].visits.len().to_u32(),
+        state: b.pages[i].state.clone(), scroll: b.pages[i].scroll,
         user_agent: costume.user_agent.clone(), languages: costume.languages.clone(), zone_offset: zone_minutes(), zone_name: costume.zone_name.clone(), costume,
-        scripts: if kind is .Worker { [] } else { b.scripts_for(address) }, trusted: false, kind, module, credentials: b.pages[i].credentials, sandbox, name,
+        scripts: if kind is .Worker { [] } else { b.scripts_for(address) }, sheets: b.sheets_for(i), trusted: false, kind, module, credentials: b.pages[i].credentials, sandbox, name,
         shared, controller: b.controller_state(b.pages[i].controller), policies: b.pages[i].policies.clone(),
-        waited: b.pages[i].waited(), may_sound: b.pages[i].may_sound, is_behind: !b.tabs[t].was_shown && b.has_window(t), place: b.place_for(i), top_is_near: b.top_is_near(i), may_fill: b.may_fill(number), driven: driver.words_for(b, number),
+        waited: b.pages[i].waited(), may_sound: b.pages[i].may_sound, is_behind: !b.tabs[t].was_shown && b.has_window(t), place: b.place_for(i), near_top: b.near_top(i), may_fill: b.may_fill(number), driven: driver.words_for(b, number),
         is_deep: b.page(parent) is .Some(p) && b.pages[p].role is .Child(_), ancestors: b.origins_around(number), is_foreign: b.net.is_among_others(number), may_open: b.lets_pages_open(), has_keys: b.has_keys(), shows_screens: b.shows_screens && b.has_window(t), has_little: b.has_window(t),
         window: far_number(b.pages[i].window), top: if b.top_of(number) is .Some((top, _)) { top } else { 0 }, isolated: b.pages[i].is_isolated,
     }))
@@ -533,13 +572,16 @@ fn Browser.move_frame(mut b: Browser, tab: u32, number: u32, by: u32, move n: pa
         b.pages[k].how = .To(0)
         b.pages[k].mark = x.mark.clone()
         b.pages[k].state = x.state.clone()
-        b.pages[k].scroll_y = x.scroll_y
+        b.pages[k].scroll = x.scroll
         b.pages[k].source = x.source.clone()
     // Only the page that made it knows what is behind a `blob:` address, and the frame is another one.
     } else { b.pages[k].source = if n.reload && n.source.is_none() { move source } else { n.source.clone() } }
     if way == 0 { driver.note(mut b, new, n.url, .Starts) } else { b.pages[k].way = way }
     // An empty page belongs to whoever wants it there.
-    if scheme == "about" || b.pages[k].source.is_some() { return b.fill_child(new, by, n.url, b.pages[k].source.clone() ?? page.Made.html("")) }
+    if scheme == "about" || b.pages[k].source.is_some() {
+        let is_part = if back is .Some(x) { x.is_part } else { by == parent || b.page(by) is .Some(o) && b.maker_of(o) is .Some(m) && b.pages[m].number == parent }
+        return b.fill_child(new, by, n.url, b.pages[k].source.clone() ?? page.Made.html(""), is_part)
+    }
     if !scheme.starts_with("http") { b.hand_policies(by, new) }
     b.prepare_child(new, n.url)
     rules.append_move(n.rules.clone())
@@ -550,7 +592,7 @@ fn Browser.move_frame(mut b: Browser, tab: u32, number: u32, by: u32, move n: pa
 
 /// What a frame shows now.
 fn Browser.showing(b: Browser, i: u64) -> Showing {
-    Showing { document: b.pages[i].number, url: b.pages[i].url.clone(), state: b.pages[i].state.clone(), scroll_y: b.pages[i].scroll_y, source: b.pages[i].source.clone(), referrer: b.pages[i].referrer.clone() ?? "", initiator: b.pages[i].initiator.clone(), mark: b.pages[i].mark.clone() }
+    Showing { document: b.pages[i].number, url: b.pages[i].url.clone(), state: b.pages[i].state.clone(), scroll: b.pages[i].scroll, source: b.pages[i].source.clone(), is_part: b.pages[i].is_part, referrer: b.pages[i].referrer.clone() ?? "", initiator: b.pages[i].initiator.clone(), mark: b.pages[i].mark.clone() }
 }
 
 /// Writes down that a frame shows something else than `from`. `now`: for `turn_forth`.
@@ -587,19 +629,23 @@ fn Browser.tell_length(mut b: Browser, id: u32) {
     for number in all { if b.page(number) is .Some(i) && b.pages[i].is_open { b.pages[i].send(.HistoryLength(n)) } }
 }
 
-/// The entry of the history that is `n` steps away. What frames did that are gone meanwhile doesn't count.
+/// The entry of the history that is `n` steps away. What frames did that are gone meanwhile doesn't count, and the last such entry stands for all: the user was
+/// there, and how they left it says whether Back and Forward pass over the page. Else nothing led to a page again whose frames went on by themselves.
 fn Browser.entry_from(b: Browser, t: u64, n: i32) -> Option<u64> {
-    let (at, left) = (b.tabs[t].at.to_i64(), n)
+    let (at, left, end) = (b.tabs[t].at.to_i64(), n, b.tabs[t].visits.len().to_i64())
     while left != 0 {
         // The way back undoes the step of the entry at hand, and the way forward takes that of the next one.
         let step = if left < 0 { at } else { at + 1 }
         at += if left < 0 { -1 } else { 1 }
-        if at < 0 || step >= b.tabs[t].visits.len().to_i64() { return .None }
-        let is_gone = b.tabs[t].visits[step.to_u64()].step is .Some(s) && b.child(s.parent, s.child).is_none()
-        if !is_gone { left += if left < 0 { 1 } else { -1 } }
+        if at < 0 || step >= end { return .None }
+        if !b.is_gone(t, step) { left += if left < 0 { 1 } else { -1 } }
     }
+    while at + 1 < end && b.is_gone(t, at + 1) { at += 1 }
     .Some(at.to_u64())
 }
+
+/// Whether that entry is what a frame did that isn't there any more.
+priv fn Browser.is_gone(b: Browser, t: u64, at: i64) -> bool { b.tabs[t].visits[at.to_u64()].step is .Some(s) && b.child(s.parent, s.child).is_none() }
 
 /// The frames that take steps on the way to an entry, each with the page around it, and whether the page of the tab does.
 fn Browser.steps_to(b: Browser, t: u64, to: u64) -> (Vec<(u32, u32)>, bool) {
@@ -634,7 +680,7 @@ fn Browser.go_in_frames(mut b: Browser, id: u32, frames: Vec<(u32, u32)>) needs 
         b.pages[i].url = want.url.clone()
         b.pages[i].state = want.state.clone()
         b.pages[i].mark = want.mark.clone()
-        b.pages[i].send(.Traverse { url: want.url.clone(), state: want.state.clone(), scroll_y: want.scroll_y, key: want.mark.key.clone() })
+        b.pages[i].send(.Traverse { url: want.url.clone(), state: want.state.clone(), scroll: want.scroll, key: want.mark.key.clone() })
         driver.note(mut b, b.pages[i].number, want.url, .Moves)
     }
 }
@@ -670,7 +716,10 @@ fn Browser.tell_ended(mut b: Browser, parent: u32, child: u32, why: str) { if b.
 /// What a page says about its frames and Workers, by its number for them.
 fn Browser.drop_child(mut b: Browser, number: u32, child: u32) needs { Machine } {
     let gone = [p.number for p in b.pages if p.role == .Child(number) && p.child == child]
-    for n in gone { b.let_leave(n) }
+    for n in gone {
+        if b.page(n) is .Some(i) && b.pages[i].kind is .Frame { driver.note_close(mut b, 0, n) }
+        b.let_leave(n)
+    }
 }
 
 fn Browser.fit_child(mut b: Browser, number: u32, child: u32, view: page.View) {
@@ -705,6 +754,8 @@ fn Browser.pass_input(mut b: Browser, number: u32, child: u32, move m: page.In) 
         if b.pages[k].wheels.len() == MOST_WHEELS { let _ = b.pages[k].wheels.try_remove(0) }
         b.pages[k].wheels.push((dx, dy, mods))
     }
+    if m is .Focused(true) | .TabEdge(_) | .CaretEdge(_) { b.pages[i].keys_in = b.pages[k].number }
+    if m is .Focused(false) | .FocusGone && b.pages[i].keys_in == b.pages[k].number { b.pages[i].keys_in = 0 }
     if m is .Key(e) && e.down { b.pages[k].key = .Some((cut(e.key, 20), e.mods)) }
     if m is .Mouse(e) && (e.finger != 0 || b.pages[k].view.touch) {
         let (x, y) = (e.x + e.far_x, e.y + e.far_y)
@@ -857,6 +908,7 @@ priv fn News.at(move n: News, a: page.ItemArea) -> News {
         .Choose { page: from, top, choose } => .Choose { page: from, top, choose: page.Choose { x: a.x, y: a.y, width: a.width, height: a.height, ..choose } }
         .Logins { page: from, top, host, keys, names, made, cards, .. } => .Logins { page: from, top, host, place: paint.Rect { x: a.x, y: a.y, w: a.width, h: a.height }, keys, names, made, cards }
         .Menu { page: from, by, menu } => .Menu { page: from, by, menu: page.Menu { x: a.x, y: a.y, ..menu } }
+        .WantsRoom { page: from, top, area, .. } => .WantsRoom { page: from, top, area, place: a }
         other => other
     }
 }

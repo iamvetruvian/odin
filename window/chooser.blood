@@ -71,6 +71,7 @@ priv const REQUEST: str = "org.freedesktop.portal.Request"
 pub fn choose_alone() -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Poll, odin.Jail, std.Unsafe } {
     if (try odin.lock_helper()) is .Err(_) { return 1 }
     let b = Bus.open(std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "unix:path=${told("XDG_RUNTIME_DIR")}/bus")
+    b.listen(PORTAL, REQUEST, "")
     let name = told("ODIN_SAVE")
     let choice = if b.fd < 0 { Choice.NoList } else { ask_portal(mut b, question(told("ODIN_PARENT"), told("ODIN_MANY") != "", told("ODIN_ACCEPT"), told("ODIN_FOLDER") != "", told("ODIN_WITHIN"), name), name != "") }
     // As `Process.take` reads it: after its length.

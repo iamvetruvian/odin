@@ -13,7 +13,7 @@ OK_RE = re.compile(
 TEST_DECL_RE = re.compile(r'^test\s+"', re.MULTILINE)
 PAGE_REF_RE = re.compile(r"\b(page\.Page|Page\.new|eval_text)\b")
 
-NON_ENGINE_DIRS = ("access", "adblock", "agent", "browser", "desk", "devtools", "driver", "fido", "net", "plugin", "processes", "profile", "sound", "system", "ui", "user32", "window")
+NON_ENGINE_DIRS = ("access", "adblock", "agent", "browser", "desk", "devtools", "driver", "fido", "net", "plugin", "processes", "profile", "sound", "system", "ui", "user32", "vulkan", "window")
 
 # Subsystems whose Blood tests reach `page.Page.new()` / `odin` (~10-12 GiB in Blood 0.0.25 `dispatch`).
 HEAVY_DIRS = {"engine/web", "engine/page", "ui", "desk", "sound", "user32"}

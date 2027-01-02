@@ -37,7 +37,12 @@ ruby { display: ruby } rt { display: ruby-text; font-size: 50% } .hi { line-heig
 .tg { text-combine-upright: all } .sr { display: grid; grid-row: span 2; grid-template-rows: subgrid } .sk { display: grid; grid-column: span 2; grid-template-columns: subgrid }
 .fi::first-line { color: red } .qc::after { content: 'x'; display: contents; font-size: 30px }
 .fs { position: fixed } .wf { width: 100% } .hf { height: 100% } .xf { max-width: 100% } .xh { max-height: 100% } .ha { height: auto }
+.va { --w: 90px } .vb { --w: 40px; color: green } .vw { width: var(--w, 30px) } .vh { height: var(--w, 20px) } .vp { padding: 0 var(--w, 5px) }
+.sl { display: flex } .sg { display: inline-flex } .sl > *, .sb > *, .sg > * { width: var(--w) }
 """
+
+/// Some have a shadow tree, whose slots show what is in them: `slots_of`. Others have variables, and sizes by these.
+const SLOT_CLASSES: str = "sl sl sb sg va vb vw vh vp"
 
 const CLASSES: str = "m n mb p pp b fl fr c cl ma f fw fc g bl gr ga ib if il bk t tc rel abs ab fix st o oa w h hp mw fit tr rtl ctr j vm cnt res q dot cf none red cs bc ar ti nw pre el lc big ac in ci tf mid lt lf tx te sc co cw ba bb sp kl kp ks ki cv ch an an as pa pf pc js hi un ul sh ts ol op oq fi tt to ro bg bm bd hv av aw ax ay pe pe tz tz kd bh vr vr vl up hz tu tg"
 
@@ -56,11 +61,17 @@ priv struct Trial {
     count: u32
     /// Without lines that run down and anchors, but with subgrids.
     plain: bool = false
+    /// With shadow trees: `SLOT_CLASSES`.
+    slots: bool = false
     /// A picture is there now, or is another one.
     came: bool = false
     /// What changed when somebody only asked for a style.
     asked: css.Effect = .None
+    /// How many pixels of the screen make up one of the page.
+    scale: f32 = 1.0
 }
+
+priv fn Trial.view(t: Trial) -> css.Viewport { css.Viewport { scale: t.scale, ..PAGE_VIEW } }
 
 /// A number below `n`.
 @overflow(wrap)
@@ -72,6 +83,7 @@ priv fn Trial.any(mut t: Trial, n: u64) -> u64 {
 priv fn Trial.classes(mut t: Trial) -> str {
     let all = CLASSES.split(" ")
     if t.plain { for x in ["sr", "sk", "fs"] { all.push(x.clone()) } }
+    if t.slots { for _ in 0..4 { all.append_move(SLOT_CLASSES.split(" ")) } }
     let out = ""
     for _ in 0..t.any(3) {
         let one = all[t.any(all.len())].clone()
@@ -132,9 +144,10 @@ priv fn Trial.blank(seed: u64, quirks: bool) -> Trial {
     t
 }
 
-priv fn Trial.new(seed: u64, quirks: bool, plain: bool = false) -> Trial {
+priv fn Trial.new(seed: u64, quirks: bool, plain: bool = false, slots: bool = false) -> Trial {
     let t = Trial.blank(seed, quirks)
     t.plain = plain
+    t.slots = slots
     let page = t.markup(4)
     let _ = t.add(t.d.body(), page, dom.NONE)
     t
@@ -149,6 +162,16 @@ fn random_page(seed: u64, plain: bool = false) -> str {
     "<!doctype html><style>$TRIAL_SHEET</style>${htm.serialize(t.d, t.d.body(), false)}"
 }
 
+/// The shadow tree of an element with these classes.
+priv fn slots_of(classes: str) -> Option<str> {
+    for x in classes.split(" ") {
+        if x == "sl" { return .Some("<slot></slot>") }
+        if x == "sb" { return .Some("<i>in</i><div style='display: flex'><slot></slot></div>") }
+        if x == "sg" { return .Some("<p style='display: grid; padding: 1px'><slot></slot></p>and") }
+    }
+    .None
+}
+
 /// Adds markup, and answers it with a number for every element: its attribute `k`, by which a change can be done again.
 priv fn Trial.add(mut t: Trial, parent: dom.NodeId, text: str, next: dom.NodeId) -> str {
     let content = htm.parse_fragment(mut t.d, t.d.body(), text)
@@ -157,6 +180,12 @@ priv fn Trial.add(mut t: Trial, parent: dom.NodeId, text: str, next: dom.NodeId)
         if t.d.is_element(at) && !t.d.has_attr(at, "k") {
             t.count += 1
             t.d.set_attr(at, "k", "${t.count}")
+        }
+        if t.d.is_element(at) && t.d.nodes[at.i].tag is .Div | .Section | .Span | .P && t.d.nodes[at.i].shadow.is_none() {
+            if slots_of(t.d.attr_or_empty(at, "class")) is .Some(tree) {
+                let root = t.d.attach_shadow(at, 0)
+                t.d.insert(root, htm.parse_fragment(mut t.d, t.d.body(), tree), dom.NONE)
+            }
         }
         at = t.d.following(at, content)
     }
@@ -192,6 +221,7 @@ priv fn Trial.turn(mut t: Trial) -> Turn {
     }
     if all.is_empty() || all.len() < 4 && t.any(2) == 0 { return Turn { what: "append", on: "", name: "", text: t.markup(3) } }
     let on = all[t.any(all.len())].clone()
+    if t.slots && t.any(3) == 0 { return Turn { what: "set", on, name: "style", text: "--w: ${t.any(200)}px" } }
     match t.any(15) {
         0 | 1 => Turn { what: "append", on, name: "", text: t.markup(2) }
         2 => Turn { what: "before", on, name: "", text: t.markup(2) }
@@ -222,8 +252,9 @@ priv fn Trial.turn(mut t: Trial) -> Turn {
 priv fn Trial.apply(mut t: Trial, x: Turn) -> Turn {
     let out = x.clone()
     if x.what == "font" {
-        // The file for `name` comes, if any text wants it.
-        for w in t.fonts.wanted.clone() { if w.what is .Url(urls) && urls[0] == x.name { t.fonts.loaded(w.id, even_font((std.num.parse_u64(x.text) ?? 0).to_u16(), 900)) } }
+        // The file for `name` comes, if any text wants it: how wide its letters are, and how high, as 500x900.
+        let sizes = [(std.num.parse_u64(k) ?? 0).to_u16() for k in x.text.split("x")]
+        for w in t.fonts.wanted.clone() { if w.what is .Url(urls) && urls[0] == x.name { t.fonts.loaded(w.id, even_font(sizes[0], if sizes.len() > 1 { sizes[1] } else { 900 })) } }
         return out
     }
     let n = t.with(x.on)
@@ -269,19 +300,19 @@ priv fn Trial.apply(mut t: Trial, x: Turn) -> Turn {
 /// Brings only the styles up to date, as for a script that asks for one.
 priv fn Trial.ask(mut t: Trial) {
     t.c.now += 7.0
-    t.asked = std.num.max(t.asked, t.c.update(mut t.d, mut t.fonts, PAGE_VIEW))
+    t.asked = std.num.max(t.asked, t.c.update(mut t.d, mut t.fonts, t.view()))
 }
 
 /// Brings styles and layout up to date, and answers how that is different from a layout from scratch.
 priv fn Trial.look(mut t: Trial) -> str {
     t.ask()
     let effect = std.mem.replace(mut t.asked, .None)
-    if effect == .Layout || std.mem.replace(mut t.came, false) || t.m.fonts != t.fonts.version { t.t.update(mut t.m, mut t.d, t.c, mut t.fonts, t.images, PAGE_VIEW) } else if effect == .Paint { let _ = t.t.restyle(mut t.m, t.d, t.c, true) }
+    if effect == .Layout || std.mem.replace(mut t.came, false) || t.m.fonts != t.fonts.version { t.t.update(mut t.m, mut t.d, t.c, mut t.fonts, t.images, t.view()) } else if effect == .Paint { let _ = t.t.restyle(mut t.m, t.d, t.c, true) }
     // A page does that when an anchor is somewhere else. How large the page is may count as well, and transforms change that.
-    if !t.t.anchored.is_empty() { t.t.update(mut t.m, mut t.d, t.c, mut t.fonts, t.images, PAGE_VIEW) }
+    if !t.t.anchored.is_empty() { t.t.update(mut t.m, mut t.d, t.c, mut t.fonts, t.images, t.view()) }
     t.c.catch_up()
     let (fresh, known) = (Tree.new(), Memory.new())
-    let _ = fresh.update(mut known, mut t.d, t.c, mut t.fonts, t.images, PAGE_VIEW)
+    let _ = fresh.update(mut known, mut t.d, t.c, mut t.fonts, t.images, t.view())
     let (now, memory) = packed(t.t, t.m)
     let found = difference(now, fresh)
     if found == "" { found = strays(now) }
@@ -292,7 +323,9 @@ priv fn Trial.look(mut t: Trial) -> str {
     let g = t.t.take_stage(t.d, t.c)
     let out = g.difference(Stack.arranged(t.t, t.d, t.c))
     t.t.stage = .Some(move g)
-    out
+    if out != "" { return out }
+    for b in t.t.of_node { if b.is_some() && !same_rect(t.t.place_of(t.d, t.c, b), t.t.rect_of(t.d, t.c, b)) { return "Box ${b.i} has another place" } }
+    ""
 }
 
 /// A copy without the numbers that nobody has: see `splice.blood`.
@@ -361,8 +394,9 @@ priv fn lifted_by(marks: Vec<Mark>, b: BoxId) -> Vec<u32> {
 priv fn same_area(a: Area, b: Area) -> bool { near(a.left, b.left) && near(a.top, b.top) && near(a.right, b.right) && near(a.bottom, b.bottom) || a.right < a.left && b.right < b.left }
 
 /// What is different after some rounds of changes, and how it came to that.
-priv fn trial(seed: u64, rounds: u32, quirks: bool, plain: bool) -> str {
-    let t = Trial.new(seed, quirks, plain)
+priv fn trial(seed: u64, rounds: u32, quirks: bool, plain: bool, slots: bool) -> str {
+    let t = Trial.new(seed, quirks, plain, slots)
+    t.scale = [1.0f32, 1.25, 1.5][seed % 3]
     let page = htm.serialize(t.d, t.d.body(), false)
     let turns: Vec<Turn> = []
     for round in 0..rounds + 1 {
@@ -550,9 +584,9 @@ priv fn same_run(a: Tree, b: Tree, i: u64) -> bool {
 }
 
 /// What is wrong with the first of these pages that comes out another way.
-priv fn trials(from: u64, to: u64, plain: bool = false) -> str {
+priv fn trials(from: u64, to: u64, plain: bool = false, slots: bool = false) -> str {
     for seed in from..to {
-        let wrong = trial(seed, 6, seed % 7 == 0, plain)
+        let wrong = trial(seed, 6, seed % 7 == 0, plain, slots)
         if wrong != "" { return wrong }
     }
     ""
@@ -564,6 +598,22 @@ test "a changed page comes out as if it were laid out from scratch" { assert tri
 test "more changed pages come out as if they were laid out from scratch" { assert trials(400, 600) == "" }
 
 test "changed pages whose last layout takes in the next one do so as well" { assert trials(1, 200, true) == "" }
+
+test "changed pages with shadow trees and slots come out so as well" { assert trials(1, 300, false, true) == "" }
+
+test "what stands in a slot of a flex box has its new width when a variable of the host changes" {
+    let t = shown_page("<div id=h style='display: flex; --w: 50px'><b id=b style='width: var(--w)'>x</b></div>")
+    t.d.append(t.d.attach_shadow(t.d.by_id("h", dom.DOCUMENT), 0), t.d.new_element("slot"))
+    assert t.look() == "" && t.t.boxes[t.box("b").i].width == 50.0
+    t.d.set_attr(t.d.by_id("h", dom.DOCUMENT), "style", "display: flex; --w: 90px")
+    assert t.look() == "" && t.t.boxes[t.box("b").i].width == 90.0
+}
+
+test "the triangle of a summary keeps its style when a color changes and the first line has a look of its own" {
+    let t = shown_page("<details id=d class=fi><summary>a</summary></details>")
+    t.d.set_attr(t.d.by_id("d", dom.DOCUMENT), "style", "color: green")
+    assert t.look() == ""
+}
 
 test "few numbers stay free, also where what is new and what stays take turns" {
     let t = Trial.blank(0, false)
@@ -622,6 +672,13 @@ test "text with readings comes out the same, whatever is in it and around it" {
     // In columns no text is cut, whoever asks for its width.
     let wide = Turn { what: "set", on: "1", name: "style", text: "width: 202px" }
     assert after("<section class=pa><div class=cw k=1><table><tr><td><ruby>a a abcd a abc abcdefgh <rt></rt></ruby></table>abcdefgh abcde abcdefg abcdef abc</div></section>", [look, wide], false) == ""
+}
+
+test "nothing says that something in it mixes with its background once the last that did has gone" {
+    let look = Turn { what: "look", on: "", name: "", text: "" }
+    assert after("<li>ab <rt class=bm k=1></rt></li>", [look.clone(), Turn { what: "free", on: "1", name: "", text: "" }], false) == ""
+    // The other one still does.
+    assert after("<section><button class=bm k=1></button></section><p k=2>ab</p><div class=bm>ab</div>", [look, Turn { what: "set", on: "1", name: "class", text: "" }, Turn { what: "append", on: "2", name: "", text: "abcd" }], false) == ""
 }
 
 test "what is anchored in columns has its place before the lines around it are finished" {
@@ -695,6 +752,34 @@ test "a layout keeps the boxes of what didn't change" {
     let round = t.m.round
     t.d.replace_children_with_text(t.d.by_id("b", dom.DOCUMENT), "five abc abcd abc abcdef abc abcd abc abcdefgh abc abcd")
     assert t.look() == "" && t.m.round == round
+}
+
+test "the flow of a block stays without taking that room in every box" {
+    let t = shown_page("<p id=a>one</p><section><div class=fl>two</div><p>three four</p></section>")
+    let packed = false
+    for k in 0..36 {
+        let before = t.m.flows.len()
+        let text = ["two", "one two three four ".repeat(12), "one"][k % 3]
+        t.d.replace_children_with_text(t.d.by_id("a", dom.DOCUMENT), text.clone())
+        assert t.look() == ""
+        if t.m.flows.len() < before { packed = true }
+    }
+    assert packed && !t.m.flows.is_empty()
+    assert std.mem.size_of<Info>() + std.mem.size_of<Flowed>() <= 568
+}
+
+test "the borders of a cell stay on its box without two more copies on every box" {
+    for mode in ["", "vr"] {
+        let t = shown_page("<table id=t class='bc $mode'><tr><td class='hz pp' id=a><span id=s>one</span><td id=b>two</table>")
+        let before = t.t.boxes[t.box("a").i].border
+        t.d.set_attr(t.d.by_id("b", dom.DOCUMENT), "style", "border: 9px solid")
+        assert t.look() == "" && t.t.boxes[t.box("a").i].border != before
+        t.d.replace_children_with_text(t.d.by_id("s", dom.DOCUMENT), "new")
+        assert t.look() == ""
+        t.d.set_attr(t.d.by_id("t", dom.DOCUMENT), "class", mode.clone())
+        assert t.look() == ""
+    }
+    assert std.mem.size_of<Info>() + 2 * std.mem.size_of<css.Edges<f32>>() <= 464
 }
 
 test "what moves is where its style says, also when scripts asked for styles and nothing was laid out in between" {
@@ -1066,6 +1151,32 @@ test "what shows only as long as its anchor does comes and goes with that" {
     assert boxes.contains(t.t.of_node[t.d.by_id("i", dom.DOCUMENT).i]) && t.t.stage is .None && t.look() == ""
 }
 
+test "beside a box that goes by an anchor and in it small changes stay small, and scrolling leaves everything in place" {
+    let t = shown_page("<div id=p style='height: 40px'>1</div><div style='position: relative; height: 60px'><b id=a style='anchor-name: --a'>x</b><i style='position: absolute; position-anchor: --a; position-area: bottom; width: anchor-size(width)'><u id=s style='display: block; height: 20px; overflow: hidden'>y</u></i></div>")
+    assert t.look() == ""
+    let round = t.m.round
+    for id in ["p", "s"] {
+        t.d.replace_children_with_text(t.d.by_id(id, dom.DOCUMENT), "2")
+        assert t.look() == "" && t.m.round == round
+        let _ = t.add(t.d.by_id(id, dom.DOCUMENT), "<b>3</b> <b>4</b>", dom.NONE)
+        assert t.look() == "" && t.m.round == round
+    }
+    assert t.t.stage is .Some(g) && g.still.is_some()
+    t.d.replace_children_with_text(t.d.by_id("a", dom.DOCUMENT), "wider")
+    assert t.look() == "" && t.m.round != round
+}
+
+test "another number in a cell leaves the rest of its table alone" {
+    let t = shown_page("<table><tr><td id=a>12<td>x<tr><td>13<td>y</table>")
+    let (n, round) = (t.d.by_id("a", dom.DOCUMENT), t.m.round)
+    t.d.set_text(t.d.nodes[n.i].first, "34")
+    assert t.look() == "" && t.m.round == round
+    t.d.replace_children_with_text(n, "56")
+    assert t.look() == "" && t.m.round == round
+    t.d.replace_children_with_text(n, "wider")
+    assert t.look() == "" && t.m.round != round
+}
+
 test "one light on a long page leaves the other styles in place" {
     let t = Trial.blank(0, false)
     let _ = t.add(t.d.body(), "<p id=head style='white-space:pre'>one</p><p><b id=dot>here</b></p>${"<p>text</p>".repeat(1200)}", dom.NONE)
@@ -1086,6 +1197,16 @@ test "one light on a long page leaves the other styles in place" {
     assert t.look() == "" && t.t.boxes[t.box("head").i].lines.len == 2 && t.m.gaps[1] > 0
     assert t.t.flicker.nodes.is_empty() && t.look() == "" && t.look() == ""
     assert t.t.flicker.runs.len() == 2 && t.t.flicker.runs[0] > first
+}
+
+test "what a script gives another look time after time doesn't cost more on a long page" {
+    let t = Trial.blank(0, false)
+    let _ = t.add(t.d.body(), "<p id=a>x</p>${"<p>text</p>".repeat(1200)}", dom.NONE)
+    assert t.look() == ""
+    for color in ["red", "blue"] {
+        t.d.set_attr(t.d.by_id("a", dom.DOCUMENT), "style", "color: $color")
+        assert t.look() == "" && t.t.flicker.runs.len() == 1 && t.t.flicker.boxes.len() == 1
+    }
 }
 
 test "a shadow that grows, a filter and what moves in a drawing leave everything else where it is" {
@@ -1138,6 +1259,20 @@ test "other text in a paragraph below others changes nothing else" {
     for on in ["1", "4", "5"] {
         let _ = t.apply(Turn { what: "text", on: on.clone(), name: "", text: "seven" })
         assert t.look() == "" && t.m.round == rounds
+    }
+}
+
+test "so it is on a screen at 125 or 150 %, and on a zoomed page" {
+    for scale in [1.25f32, 1.5, 1.1] {
+        let t = Trial.blank(0, false)
+        t.scale = scale
+        let _ = t.add(t.d.body(), "<h1>one</h1><ul><li>two</li></ul>${"<p>three <b>four</b></p><p style='margin: 7px; padding: 1.3px'>five</p>".repeat(40)}", dom.NONE)
+        assert t.look() == ""
+        let rounds = t.m.round
+        for on in ["1", "3", "4", "6", "50", "51", "120"] {
+            let _ = t.apply(Turn { what: "text", on: on.clone(), name: "", text: "seven" })
+            assert "$scale $on: ${t.look()} ${t.m.round}" == "$scale $on:  $rounds"
+        }
     }
 }
 
@@ -1342,7 +1477,7 @@ priv fn font_trial(seed: u64) -> str {
     let turns: Vec<Turn> = []
     if mixed { for name in ["One", "Two", "Six"] { for _ in 0..3 { turns.push(t.apply(Turn { name: "style", text: "font-family: $name", what: "set", ..t.small_turn() })) } } }
     for name in ["One", "Two", "Six"] {
-        let news: Vec<Turn> = [Turn { what: "font", on: "", name: name.clone(), text: "${300 + 100 * t.any(6)}" }]
+        let news: Vec<Turn> = [Turn { what: "font", on: "", name: name.clone(), text: "${300 + 100 * t.any(6)}x${600 + 100 * t.any(5)}" }]
         if mixed { news.push(t.small_turn()) }
         for x in news {
             let found = t.look()
@@ -1497,6 +1632,45 @@ priv fn after_adding(page: str, ons: [str]) -> str {
     after(page, turns, false)
 }
 
+test "a box that only gets higher with what is beside it comes out as if it was made anew" {
+    // What goes by the height that it is in, or not, in a box that another one beside it makes higher and lower.
+    let inside = [
+        "abc", "<p>abc</p>", "<p style='height: 50%'>abc</p>", "<p style='min-height: 50%'>abc</p>", "<p style='max-height: 50%'>a<br>b<br>c</p>", "<p style='height: calc(50% - 2px)'>abc</p>", "<p style='height: stretch'>abc</p>",
+        "<p style='height: -webkit-fill-available'>a</p>", "<p style='position: relative; top: 50%'>abc</p>", "a<b style='position: relative; bottom: 50%'>b</b>c", "<p style='position: relative; top: 2px'>abc</p>",
+        "<i style='position: absolute; bottom: 0'>a</i>b", "<p style='position: relative'><i style='position: absolute; bottom: 0'>a</i>b</p>", "<i style='float: left; height: 50%; width: 9px'>a</i>b", "<i style='display: inline-block; height: 50%'>a</i>b",
+        "<img style='height: 50%'>b", "<div style='display: flex; height: 50%'><b>a</b></div>", "<div style='display: grid'><b>a</b><b>b</b></div>", "<div><p style='height: 50%'>abc</p></div>", "<b>a<p style='height: 50%'>abc</p></b>",
+        "<table style='height: 50%'><tr><td>a</table>", "<div style='column-count: 2'><p>a</p><p>b</p></div>", "",
+    ]
+    let own = ["", "align-content: center", "align-content: end", "column-count: 2", "overflow: auto", "overflow: hidden", "position: relative", "display: flex", "display: grid", "display: flex; flex-direction: column; justify-content: end", "display: table", "padding: 5%", "align-self: baseline", "align-self: last baseline; overflow: hidden", "aspect-ratio: 2", "border: 1px solid"]
+    for around in ["display: flex", "display: grid; grid-template-columns: 1fr 1fr", "display: flex; flex-direction: column; height: 90px", "display: inline-flex; align-items: last baseline"] {
+        for x in inside { for s in own {
+            let page = "<div style='$around'><div style='$s'>$x</div><div k=1>a</div></div><p>after</p>"
+            let found = after_styles(page, [("1", "height: 70px"), ("1", "height: 90px"), ("1", "height: 90px; margin: 3px"), ("1", "flex: 1"), ("1", "height: 20px"), ("1", "")])
+            assert "$around | $s | $x $found" == "$around | $s | $x "
+        } }
+    }
+    // A button, a list and a group of fields have a say in where that is.
+    for x in ["<button>abc</button>", "<ul><li>a<li>b</ul>", "<fieldset><legend>a</legend>b</fieldset>", "<select size=3><option>a</select>", "<textarea>a</textarea>", "<input>", "<details open><summary>a</summary>b</details>"] {
+        for around in ["display: flex", "display: grid; grid-template-columns: 1fr 1fr"] { assert after_styles("<div style='$around'>$x<div k=1>a</div></div>", [("1", "height: 70px"), ("1", "height: 90px"), ("1", "")]) == "" }
+    }
+    // And what is in it isn't made again: otherwise a long list of such rows is laid out as a whole for each that gets higher.
+    let t = shown_page("<div style='display: flex'><div><p id=a>abc</p></div><div id=b>a</div></div>")
+    let made = t.m.info[t.box("a").i].round
+    for high in [90u32, 95] {
+        t.d.set_attr(t.d.by_id("b", dom.DOCUMENT), "style", "height: ${high}px")
+        assert t.look() == "" && t.m.info[t.box("a").i].round == made && t.m.round != made
+    }
+}
+
+test "a box whose lines cross those around it is as wide as its content says, whatever the room was before" {
+    for around in ["display: flex", "display: inline-flex", "display: flex; position: absolute", "display: grid; grid-template-columns: auto 1fr", "display: inline-grid"] {
+        for s in ["padding: 5%", "margin: 5%", "padding: 5%; border: 1px solid", "padding: 5%; width: 50%"] {
+            let found = after_styles("<div k=1><div style='$around'><p style='writing-mode: vertical-rl; $s'>a</p><div k=2>a</div></div></div>", [("2", "font-size: 30px"), ("1", "width: 300px"), ("2", ""), ("1", "width: 150px"), ("1", "")])
+            assert "$around | $s $found" == "$around | $s "
+        }
+    }
+}
+
 test "a box that gets its first line leaves those around it their own, in whatever order they stand" {
     // Floats stand before the text around them, and a line that runs to the left begins with what comes last.
     let (box, float) = ("<b style='display: inline-block; width: 40px; height: 40px'", "<i style='float: left; width: 40px; height: 40px'")
@@ -1525,6 +1699,13 @@ priv fn Trial.lift(mut t: Trial, id: str) -> dom.NodeId {
     t.d.touch(n, .Own)
     assert t.look() == ""
     n
+}
+
+test "lines that cross those around them get as long again when something beside them changes" {
+    let (look, less) = (Turn { what: "look", on: "", name: "", text: "" }, Turn { what: "text", on: "1", name: "", text: "a" })
+    let down = "<div style='writing-mode: vertical-rl'>abcdefghi abcdefghi abcdefghi abcdefghi</div>ab"
+    assert after("<div style='display: inline-flex'><p k=1>abcd</p><section>$down</section></div>", [look.clone(), less.clone()], false) == ""
+    assert after("<table><tr><td style='height: 20px'><div><p k=1>abcd</p>$down</div></table>", [look, less], true) == ""
 }
 
 test "what is on top of everything changes by itself, and not with the element around it" {

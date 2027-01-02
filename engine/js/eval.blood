@@ -21,6 +21,8 @@ priv struct Unit {
     awaiting: bool = false
     terms: u32 = 0
     helpers: Map<u32, u32> = Map.new()
+    /// What `made_ahead` has made of it.
+    made: str = ""
 }
 
 /// Parses and compiles a source, or takes over what another thread has made of it. Answers the number of its first `Code`.
@@ -35,7 +37,9 @@ priv fn compile_unit(mut p: page.Page, move source: str, move unit: Unit, move m
     // The same text of another realm, or with tagged templates: each place in the source with one of those has an array of its own.
     let twin: Option<u64> = .None
     let (hash, like) = (0u64, 0u32)
-    if again != .Never {
+    // And where it was before, if nobody can run that any more: its frame is gone.
+    let gone: Option<(u64, Extent, Extent)> = .None
+    if again != .Never || unit.top == .Module {
         let text: [u8] = source
         // 0 means none.
         hash = std.hash.wyhash(text, 0) | 1
@@ -45,6 +49,8 @@ priv fn compile_unit(mut p: page.Page, move source: str, move unit: Unit, move m
             let i = next.to_u64() - 1
             let (s, (from, to)): (view Source, (Extent, Extent)) = (p.vm.exec.sources[i], p.vm.exec.part(i))
             next = s.like
+            if s.is_gone { gone = .Some((i, from, to)) }
+            if again == .Never { continue }
             let is_here = s.realm == p.vm.realm && s.terms == terms && from.templates == to.templates
             if s.again != again || s.line != unit.line || s.url != unit.url || s.base != unit.base || !is_here && twin.is_some() || !s.says(source) { continue }
             if is_here { return from.codes.to_u32() }
@@ -54,6 +60,7 @@ priv fn compile_unit(mut p: page.Page, move source: str, move unit: Unit, move m
     let before = p.vm.exec.extent()
     let size = p.vm.exec.code_size()
     let packed: Vec<u8> = []
+    let is_made = unit.made != "" && p.vm.take_made(unit.made, source, unit.helpers)
     if twin is .Some(i) {
         p.vm.copy_script(i)
         // One text for all, and once is enough to pack it.
@@ -64,16 +71,27 @@ priv fn compile_unit(mut p: page.Page, move source: str, move unit: Unit, move m
         p.vm.take_over(mut whole, false)
     } else if p.vm.take_known(source, unit) is .Some(text) {
         packed = text.clone()
-    } else if (try translate(mut p.vm, source, mut unit)) is .Err(e) {
+    } else if !is_made && (try translate(mut p.vm, source, mut unit)) is .Err(e) {
         fail syntax_error_at(mut p, e, source, unit)
     }
-    if hash != 0 { p.vm.exec.texts.insert(hash, p.vm.exec.sources.len().to_u32() + 1) }
     p.vm.debt += source.len() + p.vm.exec.code_size() - size
     let url = if twin.is_some() { unit.url.clone() } else { source_url(source, p.vm.exec.unit.source_url) ?? unit.url.clone() }
-    p.vm.exec.sources.push(Source {
+    let own = Source {
         text: if packed.is_empty() { source } else { "" }, was_packed: !packed.is_empty(), packed: move packed, url: move url, line: unit.line, base: unit.base.clone(), terms, module: unit.module
         evaluated: unit.evaluated, before, builtin: unit.top == .Builtin, again, hash, like, realm: p.vm.realm, lines: [],
-    })
+    }
+    if gone is .Some(place) {
+        let (i, from, to) = place
+        if to.since(from) == p.vm.exec.extent().since(before) {
+            p.vm.move_in(before, from, to, i)
+            own.before = from
+            own.like = p.vm.exec.sources[i].like
+            p.vm.exec.sources[i] = move own
+            return from.codes.to_u32()
+        }
+    }
+    if hash != 0 { p.vm.exec.texts.insert(hash, p.vm.exec.sources.len().to_u32() + 1) }
+    p.vm.exec.sources.push(move own)
     before.codes.to_u32()
 }
 
@@ -226,8 +244,8 @@ priv fn Exec.builtin_code(x: Exec, url: str, source: str) -> Option<u32> {
     .None
 }
 
-/// Runs a script that is part of the engine. In it, `$.name(...)` calls the builtin that `helpers`
-/// or `core_helpers` has under that name, directly and out of reach for pages; `$.call(f, this,
+/// Runs a script that is part of the engine. In it, `$.name(...)` calls the builtin that `helpers`,
+/// `core_helpers` or `Vm.learn_helpers` has under that name, directly and out of reach for pages; `$.call(f, this,
 /// ...args)` calls any function. Its functions look like native code to pages.
 pub fn run_builtin(mut p: page.Page, name: str, source: str, helpers: [(str, Native)]) {
     // A mistake in the engine, not in a page.
@@ -236,24 +254,39 @@ pub fn run_builtin(mut p: page.Page, name: str, source: str, helpers: [(str, Nat
 
 /// The same, but it answers what went wrong.
 pub fn try_builtin(mut p: page.Page, name: str, source: str, helpers: [(str, Native)]) -> str {
-    let url = "builtin:$name"
     // Most are loaded when a page first asks for what is in them, and that can be at the end of a recursion.
     let extra = std.mem.replace(mut p.vm.exec.extra, EXTRA)
+    // Whoever knew the window of a page that left has that of the next one, `globalThis` there too. These need their own.
+    let (global, key) = (p.vm.global, p.vm.key("globalThis"))
+    let known: Option<Desc> = if page.is_held(p, p.vm.realm) { .None } else { p.vm.own_slot(global, key) }
+    if known.is_some() { p.vm.define(global, key, global.value(), HIDDEN) }
     let r = try {
-        let code = if p.vm.exec.builtin_code(url, source) is .Some(old) { old } else {
-            let found: Map<u32, u32> = Map.new()
-            for (word, f) in core_helpers() { p.vm.add_helper(mut found, word, f) }
-            for (word, f) in helpers { p.vm.add_helper(mut found, word, f) }
-            compile_unit(mut p, source.clone(), Unit {
-                top: .Builtin, url: move url, base: "", module: NOWHERE, line: 1, around: NO_OBJECT, flags: EVAL_STRICT, evaluated: false,
-                dynamic: false, helpers: move found,
-            })?
-        }
-        let f = p.vm.new_function(code, NO_OBJECT, NO_OBJECT)
+        let f = p.vm.new_function(compile_builtin(mut p, name, source, helpers, ready(name))?, NO_OBJECT, NO_OBJECT)
         let _ = call(mut p, f.value(), UNDEFINED, [])?
     }
+    if known is .Some(x) { p.vm.define(global, key, x.value, x.flags) }
     p.vm.exec.extra = extra
     if r is .Err(e) { "$name: ${value_text(mut p, e.value)}" } else { "" }
+}
+
+/// `made`: what `made_ahead` said about it.
+priv fn compile_builtin(mut p: page.Page, name: str, source: str, helpers: [(str, Native)], made: str) -> u32 fails { Throw } {
+    let url = "builtin:$name"
+    if p.vm.exec.builtin_code(url, source) is .Some(old) { return old }
+    if p.vm.exec.helpers.is_empty() { p.vm.learn_helpers(core_helpers()) }
+    let found: Map<u32, u32> = Map.new()
+    for (word, f) in helpers { p.vm.add_helper(mut found, word, f) }
+    compile_unit(mut p, source.clone(), Unit {
+        top: .Builtin, url: move url, base: "", module: NOWHERE, line: 1, around: NO_OBJECT, flags: EVAL_STRICT, evaluated: false,
+        dynamic: false, helpers: move found, made: made.clone(),
+    })?
+}
+
+/// Helpers for all built-in scripts, and not only for one: a page has some 40 of those, and what they call has 800 names.
+pub fn Vm.learn_helpers(mut vm: Vm, helpers: [(str, Native)]) {
+    let all = std.mem.take(mut vm.exec.helpers)
+    for (word, f) in helpers { vm.add_helper(mut all, word, f) }
+    vm.exec.helpers = move all
 }
 
 priv fn Vm.add_helper(mut vm: Vm, mut found: Map<u32, u32>, word: str, f: Native) {
@@ -287,10 +320,13 @@ pub fn compile_body(mut p: page.Page, body: str) -> Value fails { Throw } {
 
 /// Policies of the page may not let its scripts make code out of text. `sink` is empty when somebody vouched for it.
 priv fn check_eval(mut p: page.Page, code: str, sink: str) fails { Throw } {
-    let _ = stay(mut p)
-    if p.web.api.is_driven || p.web.api.boxes.contains(p.vm.realm) { return }
-    if sink != "" && web.refuses_code(mut p, code, sink) is .Some(why) { fail new_error(mut p, .EvalError, why) }
-    if p.refuses_eval(code) is .Some(why) { fail new_error(mut p, .EvalError, why) }
+    let roams = stay(mut p)
+    let is_free = p.web.api.is_driven || p.web.api.boxes.contains(p.vm.realm)
+    let why: Option<str> = if is_free || sink == "" { .None } else { web.refuses_code(mut p, code, sink) }
+    if !is_free && why.is_none() { why = p.refuses_eval(code) }
+    // Scripts that look for robots do this first and then call builtins of a frame 15,000 times.
+    p.vm.exec.roams = roams
+    if why is .Some(text) { fail new_error(mut p, .EvalError, text) }
 }
 
 /// Scripts that came and went may have left a lot of code, which can go only as long as nothing newer is in use: when the next text

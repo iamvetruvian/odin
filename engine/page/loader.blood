@@ -57,10 +57,12 @@ pub struct Loader {
     pub shares_size: bool = false
     pub tells_size: bool = false
     first_room: (f32, f32)
+    /// How large it heard that the drawing is that this document is.
+    pub drawn: Option<layout.Natural> = .None
     /// Scripts that run after parsing, in order; those that scripts put in and want in order; and those
     /// that run as soon as they can.
     late: Vec<dom.NodeId>
-    in_order: Vec<dom.NodeId>
+    in_order: Vec<AsyncScript>
     /// Those that a builtin has put into the document and leaves to whoever called it, and whether it does.
     inserted: Vec<Inserted> = []
     leaves: bool = false
@@ -104,8 +106,9 @@ pub struct Loader {
     turning: Vec<dom.NodeId> = []
     /// Each `<link rel=expect blocking=render>` and the name of what has to be there before anything shows.
     expects: Vec<(dom.NodeId, str)> = []
-    /// Pictures, films and frames with `loading=lazy` that nobody has come near yet, and the base address of the document when they came.
-    lazy: Vec<(dom.NodeId, str)>
+    /// Pictures, films and frames with `loading=lazy` that nobody has come near yet, the base address of the document when they came, and the address that
+    /// a picture has.
+    lazy: Vec<(dom.NodeId, str, str)>
     /// That of the one which looks for its address just now: `web.base_address`.
     lazy_base: str = ""
     /// The whole page is wanted now, not only what is near the view.
@@ -117,6 +120,10 @@ pub struct Loader {
     traced: u64 = 0
     /// A script wants to print once the page has loaded, or waits for its letters after `beforeprint`.
     prints: bool = false
+    /// It closes once that is done: `w.print(); w.close()`.
+    pub closes: bool = false
+    /// What to show before printing. The user can choose before the PDF has arrived.
+    preview: Option<str> = .None
     /// Where to go by itself, and when: `Page.plan_refresh`. Until all is there that is how long after that.
     pub refresh: Option<(f64, str)>
     /// The page still has to go to what its address names.
@@ -124,9 +131,9 @@ pub struct Loader {
     /// Where it was before that, once the listeners of `DOMContentLoaded` were through.
     stood: Option<f64> = .None
     /// Where the page was scrolled to when the user left it.
-    pub scroll: Option<f32>
+    pub scroll: Option<(f32, f32)>
     /// Where the page came to with that so far.
-    came_to: Option<f64>
+    came_to: Option<(f64, f64)>
     /// Until when it goes on towards that place, once it is loaded and still too short, or 0.
     returns: f64
     /// What the browser knows of the title and the icon.
@@ -143,6 +150,10 @@ pub struct Loader {
     stage: Phase
     /// How many tasks may still go before the `load` event of the window.
     patience: u32
+    /// The last thing that ran or came was a script. In Chrome `load` waits for what it left: site/js/last.html.
+    by_script: bool = false
+    /// A script has sent a form or gone to a `javascript:` address. In Chrome `load` waits for that, too: site/js/beforeload.html.
+    departs: bool = false
     /// When the document came.
     began: f64
     /// Another page is on its way: nothing here matters any more.
@@ -261,7 +272,7 @@ pub fn Loader.holds(l: Loader) -> Vec<dom.NodeId> {
     let out = l.parser.holds()
     out.push(l.waiting)
     out.append_copy(l.late)
-    out.append_copy(l.in_order)
+    for x in l.in_order { out.push(x.node) }
     for x in l.any_order { out.push(x.node) }
     for x in l.inserted {
         out.push(x.node)
@@ -332,7 +343,7 @@ fn Page.holds_picture(p: Page) -> Option<f64> {
     if l.parsing == .Idle { return .Some(std.f64.INFINITY) }
     if l.stage == .Loaded { return .None }
     let waits = l.stage == .Parsing && p.dom.body().is_none() || l.blocking.any({ n => n != l.waiting }) || l.late.any({ n => p.is_awaited(n) }) || l.any_order.any({ x => p.is_awaited(x.node) })
-        || l.in_order.any({ n => p.is_awaited(n) }) || l.loads.any({ x => x.what is .Sheet(n) && (p.is_awaited(n) || x.others.any({ m => p.is_awaited(m) })) }) || l.stage == .Parsing && l.expects.any({ x => p.is_missing(x.1) })
+        || l.in_order.any({ x => p.is_awaited(x.node) }) || l.loads.any({ x => x.what is .Sheet(n) && (p.is_awaited(n) || x.others.any({ m => p.is_awaited(m) })) }) || l.stage == .Parsing && l.expects.any({ x => p.is_missing(x.1) })
     let until = l.began + (if waits { PICTURE_WAIT } else if l.stage == .Parsing && p.web.crossing.came.is_some() { REST_WAIT } else { return .None })
     if p.now < until { .Some(until) } else { .None }
 }
@@ -375,7 +386,7 @@ fn Page.open(mut p: Page, move o: Opening) {
     p.css.told = o.costume.features.clone()
     p.set_languages(o.languages)
     p.fonts.set_language(p.vm.locale)
-    p.loader.scroll = if o.scroll_y > 0.0 { .Some(o.scroll_y) } else { .None }
+    p.loader.scroll = if o.scroll != (0.0, 0.0) && o.scroll.1 >= 0.0 { .Some(o.scroll) } else { .None }
     p.started = p.now - o.waited.max(0.0).min(600000.0)
     let aim = web.cut_aim(mut o.url)
     for e in mut o.entries { web.cut_aim(mut e.url) }
@@ -384,6 +395,7 @@ fn Page.open(mut p: Page, move o: Opening) {
     })
     p.opening = move o
     p.css.paints = web.is_secure(p)
+    for x in p.opening.sheets.clone() { p.css.add_user_sheet(mut p.dom, x) }
     p.loader.is_known = false
     if p.opening.seen is .Some(all) { for mark in all { let _ = p.dom.seen.insert(mark) } }
     p.note_request(0, p.opening.url, "navigation")
@@ -422,6 +434,7 @@ fn Page.start_over(mut p: Page) {
     for x in mut inserted {
         x.news = []
         x.again = []
+        x.writes = false
     }
     p.loader = Loader { terms: move terms, inserted: move inserted, ..Loader.new() }
     p.ready = .Loading
@@ -611,10 +624,11 @@ fn Page.load(mut p: Page, wanted: str, purpose: Purpose, move what: What, how: M
         if load.what is .Picture(_) && !is_known && !p.is_embedded(how.by) { p.arrive(move load) } else { p.loader.arrived.push_back(move load) }
         return
     }
-    // Scripts of the page don't hear of maps.
-    if !(load.what is .Map(_)) { p.note_request(id, address, p.asker_of(purpose, load.what, how)) }
+    let by_sheet: Option<(str, u8, bool)> = if how.by_style || purpose is .Font || load.what is .Import(_) { p.css.asker(wanted) } else { .None }
+    // Scripts of the page don't hear of maps, nor of what a sheet names that they must not look into.
+    if !(load.what is .Map(_) || by_sheet is .Some((_, _, true))) { p.note_request(id, address, p.asker_of(purpose, load.what, how)) }
     let (referrer, policy) = (if load.what is .Module(_, by, _) && by.starts_with("http") { by.clone() } else { web.own_referrer(p) }, how.policy)
-    if (how.by_style || purpose is .Font || load.what is .Import(_)) && p.css.asker(wanted) is .Some((from, own)) {
+    if by_sheet is .Some((from, own, _)) {
         referrer = from.clone()
         if policy == 0 { policy = own }
     }
@@ -646,7 +660,7 @@ priv fn Page.waits_for_head(p: Page) -> bool {
     let l: view Loader = p.loader
     if l.stage == .Loaded || l.stage == .Parsed && p.timings.content { return false }
     l.blocking.any({ n => p.dom.is_tag(p.dom.nodes[n.i].parent, .Head) }) || p.head_script(l.waiting) ||
-        l.late.any({ n => p.head_script(n) }) || l.any_order.any({ x => p.head_script(x.node) }) || l.in_order.any({ n => p.head_script(n) })
+        l.late.any({ n => p.head_script(n) }) || l.any_order.any({ x => p.head_script(x.node) }) || l.in_order.any({ x => p.head_script(x.node) })
 }
 
 priv fn Page.head_script(p: Page, n: dom.NodeId) -> bool {
@@ -764,16 +778,17 @@ priv fn Page.ask_ahead(mut p: Page, found: Vec<htm.Find>, blocked: bool) {
         let urgency: Urgency = if purpose == .Image && (f.attr("fetchpriority") ?? "").eq_ignore_ascii_case("high") { .First } else if purpose == .Script && !how.is_module && (f.attr("async").is_some() || f.attr("defer").is_some()) { .Later } else { .Usual }
         let before = p.out.len()
         p.load(u, purpose, move what, Manner { holds: false, important: urgency == .First, urgency, policy: referrer_policy_in(f.attr("referrerpolicy") ?? ""), ..how }, integrity)
-        if p.out.len() > before { p.put_first() }
+        if p.out.len() > before { p.put_first(p.dom.body().is_none()) }
     }
 }
 
-/// What the page just asked for goes in front of the ordinary pictures right before it, if it is a sheet or an important picture. Never past a different message, such as a
-/// change of policy.
-priv fn Page.put_first(mut p: Page) {
+/// Sheets and important pictures go before ordinary pictures. In the head, sheets for this screen also go before what can wait (`tools/slownet/order`).
+/// Never past a different message, such as a change of policy.
+priv fn Page.put_first(mut p: Page, in_head: bool) {
     let at = p.out.len() - 1
     if !(p.out[at] is .Fetch(r) && (r.purpose == .Style || r.purpose == .Image && r.urgency == .First)) { return }
-    while at > 0 && p.out[at - 1] is .Fetch(other) && other.purpose == .Image && other.urgency != .First {
+    let sheet = in_head && p.out[at] is .Fetch(r) && r.purpose == .Style && r.urgency != .Later
+    while at > 0 && p.out[at - 1] is .Fetch(other) && (other.purpose == .Image && other.urgency != .First || sheet && other.urgency == .Later) {
         p.out.swap(at - 1, at)
         at -= 1
     }
@@ -782,12 +797,21 @@ priv fn Page.put_first(mut p: Page) {
 fn Page.load_head(mut p: Page, i: u64, move h: Head) {
     if p.loader.loads[i].what is .Document { p.begin_document(h) }
     if h.status >= 400 && !(p.loader.loads[i].what is .Document) {
-        let why = "the server answered ${h.status}"
+        // Of another website the page only knows that it is an error. The list of requests has the number.
+        let why = if h.visibility is .Opaque { "the server answered with an error" } else { "the server answered ${h.status}" }
         // There may be a picture all the same.
         if p.loader.loads[i].what is .Picture(_) { p.say(.Error, "Failed to load ${shortest(h.url)}: $why") } else { p.loader.loads[i].problem = .Some(why) }
     }
     // A film loads what it needs by itself, and all of it can be more than there is memory. Cameras never stop.
-    let is_enough = p.loader.loads[i].what is .Document && (p.loader.shape == .Film || p.loader.kind == MIXED) && !h.url.starts_with("blob:")
+    let is_enough = false
+    if p.loader.loads[i].what is .Document && !h.url.starts_with("blob:") {
+        is_enough = p.loader.shape == .Film || p.loader.kind == MIXED
+        // A link may work only once. The picture in its own tab takes the bytes of the document.
+        if !is_enough && p.loader.shape == .Picture && p.opening.kind == .Page {
+            p.loader.pictures.insert(h.url.clone(), .Loading)
+            p.loader.loads[i].what = .Picture(h.url.clone())
+        }
+    }
     p.loader.loads[i].url = h.url.clone()
     p.loader.loads[i].head = .Some(move h)
     if is_enough {
@@ -811,7 +835,12 @@ fn Page.load_ended(mut p: Page, i: u64) {
     if !p.read_elsewhere(i) { p.load_over(i) }
 }
 
-fn Page.load_over(mut p: Page, i: u64) { if move p.loader.loads.try_remove(i) is .Some(l) { p.loader.arrived.push_back(Load { came: p.now, ..l }) } }
+fn Page.load_over(mut p: Page, i: u64) {
+    let l = p.loader.loads.try_remove(i) ?? return
+    l.came = p.now
+    // The parser gets a turn before `arrived`. Let it find the scout's sheet without asking again.
+    if l.what is .Ahead { purpose: .Style, .. } && l.links.is_empty() { p.arrive(move l) } else { p.loader.arrived.push_back(move l) }
+}
 
 /// A file with a long script, which another thread reads while the page does something else.
 pub struct Unread {
@@ -867,7 +896,8 @@ fn Page.foreseen_body(mut p: Page, id: u32, data: Vec<u8>, done: bool) {
 priv fn Page.was_foreseen(mut p: Page, i: u64, is_module: bool, otherwise: str) -> bool {
     let (url, charset) = (p.loader.loads[i].url.clone(), charset_in(p.loader.loads[i].type()))
     // Without a word from the server it was read as UTF-8.
-    if !is_module && charset.is_none() && otherwise != "UTF-8" { return false }
+    let is_utf8 = otherwise == "UTF-8" || otherwise.starts_with("?") && std.bytes.is_valid_utf8(p.loader.loads[i].data)
+    if !is_module && charset.is_none() && !is_utf8 { return false }
     let k = p.loader.foreseen.find_index({ x => x.url == url && x.is_module == is_module && (is_module || charset_in(x.type) == charset) }) ?? return false
     if !p.loader.foreseen[k].is_read {
         // That load is no later itself, or another one waits for this already.
@@ -901,7 +931,9 @@ priv fn Page.read_elsewhere(mut p: Page, i: u64) -> bool {
     // The browser keeps the files of a service worker as they are. And a Worker beside its page has nothing else to do, but maybe others that want the same: `js.Known`.
     if !p.near.has_hands || l.problem.is_some() || l.data.len() < js.WORTH_A_THREAD || p.opening.worker != 0 || p.vm.thread != 0 { return false }
     let is_module = l.has_module() ?? return false
-    let (load, charset, otherwise) = (l.id, charset_in(l.type()), if l.what is .Script(n, _) { p.encoding_for(n) } else { p.encoding() })
+    // Another frame has it: a copy of that takes less than waiting for a thread.
+    if !is_module && p.vm.has_script(l.url, l.data.len()) { return false }
+    let (load, charset, otherwise) = (l.id, charset_in(l.type()), p.encoding_for(if l.what is .Script(n, _) { n } else { dom.NONE }))
     if p.was_foreseen(i, is_module, otherwise) { return true }
     p.near.unread.push(Unread { realm: p.realm, load, data: std.mem.take(mut p.loader.loads[i].data), charset, otherwise, is_module })
     true
@@ -932,6 +964,11 @@ priv fn Loader.has_module(l: Loader) -> bool { l.arrived.front() is .Some(x) && 
 
 /// Deals with one thing that is there, or runs one script whose turn it is. `false` when there is nothing.
 fn Page.load_step(mut p: Page) -> bool {
+    // Many write a bill into a window and print it without a `document.close()`.
+    if p.loader.prints && p.loader.is_open && p.loader.parsing == .Hungry {
+        p.close_written()
+        return true
+    }
     if !p.loader.paced.is_empty() && !p.waits_for_head() {
         for (_, _, held) in move std.mem.take(mut p.loader.paced) { if move held is .Some(r) { p.out.push(.Fetch(move r)) } }
     }
@@ -994,7 +1031,10 @@ priv fn Page.arrive(mut p: Page, move l: Load) {
             for m in l.others { p.sheet_came(m, l) }
         }
         .Import(id) => p.import_came(id, l)
-        .Picture(address) => p.picture_came(address, l)
+        .Picture(address) => {
+            p.picture_came(address, l)
+            if l.id == 0 && p.loader.shape == .Picture { p.end_document(l.head) }
+        }
         .Font { id, others } => p.font_came(id, others, if l.problem.is_none() { l.data.clone() } else { [] }, l.came)
         .Track(n) => web.track_came(mut p, n, l.id, if l.problem.is_none() { .Some(l.text()) } else { .None })
         .Hint(n) => p.tell(n, if l.problem.is_none() { "load" } else { "error" })
@@ -1007,6 +1047,7 @@ priv fn Page.arrive(mut p: Page, move l: Load) {
 /// Fires a plain event at an element soon.
 fn Page.tell(mut p: Page, n: dom.NodeId, type: str) {
     if p.dom.kind(n) == .Free { return }
+    p.loader.by_script = false
     let target = web.wrap(mut p, n)
     web.fire_later(mut p, target, type, js.UNDEFINED)
 }
@@ -1026,10 +1067,10 @@ pub fn Page.encoding(p: Page) -> str { p.loader.decoder.name() }
 /// The part of an address behind its `?` as the document sends it.
 pub fn Page.encoded_query(p: Page, text: str) -> str { p.loader.decoder.query(text) }
 
-/// The encoding that the files of an element are in if nobody else says it.
+/// The encoding that the files of an element are in if nobody else says it: for `htm.decode_file`.
 fn Page.encoding_for(p: Page, n: dom.NodeId) -> str {
     let own = p.dom.attr_or_empty(n, "charset")
-    if htm.encoding_name(own) is .Some(name) { name } else { p.encoding() }
+    if htm.encoding_name(own) is .Some(name) { name } else { p.loader.decoder.for_files() }
 }
 
 /// The media type of a file, with its parameters.
@@ -1056,7 +1097,7 @@ priv fn charset_in(type: str) -> Option<str> { web.charset_of(type) }
 /// What the page around this one is in, if both are of one website.
 priv fn Page.encoding_around(p: Page) -> Option<str> {
     let (home, _) = p.around ?? return .None
-    .Some(p.of_realm(home).loader.decoder.name())
+    p.of_realm(home).loader.decoder.known()
 }
 
 // --- The document -------------------------------------------------------------------------------
@@ -1070,7 +1111,7 @@ priv fn Page.begin_document(mut p: Page, h: Head) {
     let type = type_in(h.headers)
     let kind = essence(type)
     let is_xml = kind.ends_with("+xml") || kind == "text/xml" || kind == "application/xml"
-    p.loader.decoder = htm.Decoder.new(charset_in(type), if is_xml { .Some("UTF-8") } else { p.encoding_around() })
+    p.loader.decoder = htm.Decoder.new(charset_in(type), if is_xml || p.opening.kind == .Worker { .Some("UTF-8") } else { p.encoding_around() })
     p.loader.shape = if p.opening.kind == .Worker {
         .Script
     } else if kind == "" || kind == "text/html" {
@@ -1086,6 +1127,7 @@ priv fn Page.begin_document(mut p: Page, h: Head) {
     } else {
         .Text
     }
+    p.loader.decoder.is_text = p.loader.shape == .Text
     p.loader.parsing = .Ready
     if p.loader.shape is .Text | .Picture | .Film | .Sheets {
         // This document is ours, and only what it shows is theirs.
@@ -1125,10 +1167,11 @@ fn name_in(address: str) -> str {
 pub fn Page.is_player(p: Page) -> bool { p.loader.shape == .Film && p.opening.kind == .Page }
 
 /// Makes the document around a picture, a film or a sound. A tall picture keeps its height, to be read, as the row grows with it, but a film has its buttons at the lower edge.
+/// On paper such a picture, as of the screen of a phone, is on one sheet, as in Chrome.
 priv fn Page.begin_picture(mut p: Page, address: str) {
     let (tag, how, most) = if p.loader.shape == .Picture { ("img", "", "100%") } else if p.loader.kind.starts_with("audio/") { ("audio", " controls autoplay", "100%") } else { ("video", " controls autoplay", "100vh") }
     p.loader.parser.feed(
-        "<meta name=viewport content=\"width=device-width\"><title>${escaped(name_in(address))}</title><body style=\"margin: 0; height: 100vh; display: grid; place-items: center; background: #0e0e0e\"><$tag$how style=\"max-width: 100%; max-height: $most\" src=\"${escaped(address)}\">")
+        "<meta name=viewport content=\"width=device-width\"><title>${escaped(name_in(address))}</title><style>@media print { img { max-height: 100vh !important } }</style><body style=\"margin: 0; height: 100vh; display: grid; place-items: center; background: #0e0e0e\"><$tag$how style=\"max-width: 100%; max-height: $most\" src=\"${escaped(address)}\">")
 }
 
 /// Text as it stands in HTML.
@@ -1161,8 +1204,8 @@ priv fn Page.end_document(mut p: Page, h: Option<Head>) {
         let text = p.loader.decoder.push(p.loader.whole, true)
         p.loader.whole = []
         let ok = (is_text || p.encoding() != "UTF-8") && try { p.dom.parse_xml(dom.DOCUMENT, text)?; true } catch { dom.BadXml { .. } => false }
-        // The words of a feed alone would run into each other.
-        let is_bare = ok && p.opening.kind == .Page && !text.contains("<?xml-stylesheet") && p.is_bare()
+        // The words of a feed alone would run into each other. A suite looks for its elements.
+        let is_bare = ok && p.opening.kind == .Page && p.opening.driven.is_none() && !text.contains("<?xml-stylesheet") && p.is_bare()
         if !ok || is_bare {
             // What stands for it is ours.
             p.dom.replace(dom.DOCUMENT, dom.NONE, dom.NONE)
@@ -1292,6 +1335,35 @@ priv fn Page.fire(mut p: Page, n: dom.NodeId, type: str) {
     p.ended(web.fire(mut p, target, type, js.UNDEFINED))
 }
 
+/// Whether `load` waits for nothing that is still on its way. Nobody hears of it when the page goes elsewhere already.
+priv fn Page.is_all_here(p: Page) -> bool {
+    p.loader.stage == .Parsed && p.loader.leaving.is_none() && !p.loader.loads.any({ l => l.holds }) && !p.awaits_child() && !p.films.is_loading() && p.loader.in_order.is_empty()
+        && p.loader.any_order.is_empty() && p.loader.imports.is_empty() && !p.loader.roots.any({ r => r.who is .Script(_) })
+}
+
+/// Whether the document is through, and no style sheet is on its way.
+pub fn Page.has_sheets(p: Page) -> bool { p.loader.stage is .Parsed | .Loaded && !p.loader.loads.any({ l => l.what is .Sheet(_) }) }
+
+/// Whether the empty document that a window begins with isn't complete yet. That takes a moment and no more.
+fn Page.begins_empty(p: Page) -> bool {
+    p.opening.url == "about:blank" && p.loader.stage != .Loaded && !p.loader.is_open && p.loader.loads.all({ l => l.what is .Document }) && (p.loader.stage != .Parsed || p.is_all_here())
+}
+
+/// Whether all that waits goes before `load`, as in Chrome after a script, and with films.
+priv fn Page.takes_time(p: Page) -> bool { p.loader.by_script || !p.web.hooks[web.Hook.index(.Film)].is_undefined() }
+
+/// Whether a task goes before `load`, such as the event of a picture that the page waited for, or that nobody listened to a promise. Some pages always have another.
+priv fn Page.has_before_load(p: Page) -> bool {
+    if p.loader.patience == 0 { return false }
+    if p.takes_time() || p.loader.departs { return !p.tasks.is_empty() }
+    let (tells, rejected) = (p.web.hooks[web.Hook.index(.Dispatch)], p.web.hooks[web.Hook.index(.Rejected)])
+    for i in 0..p.tasks.len() { if p.tasks.get(i) is .Some(.Call { f, .. }) && (f == tells || f == rejected) { return true } }
+    false
+}
+
+/// Whether `load` comes now, or the first picture and then that, and no timer or message before it.
+fn Page.loads_next(p: Page) -> bool { p.is_all_here() && !p.takes_time() && !p.has_before_load() && !(p.screen.seen.dom == std.u64.MAX && p.awaits_fonts()) }
+
 /// Moves on from parsing to the late scripts, `DOMContentLoaded` and `load`, when it is time.
 priv fn Page.next_phase(mut p: Page) -> bool {
     match p.loader.stage {
@@ -1302,8 +1374,7 @@ priv fn Page.next_phase(mut p: Page) -> bool {
             for (n, type) in std.mem.take(mut p.loader.told) { p.tell(n, type) }
             web.note_moment(mut p, .LoadedStart)
             p.tell_title()
-            // shortcut: scripts in the drawing that change its size come too late, tell it again when a website does that
-            if p.view.fills && layout.svg_page_size(p.dom) is .Some(x) { p.out.push(.Drawn { width: x.width, height: x.height, ratio: x.ratio }) }
+            if p.view.fills { p.tell_drawing() }
             p.out.push(.Reached(.Parsed))
             p.loader.jumps = true
             p.fire(dom.DOCUMENT, "DOMContentLoaded")
@@ -1313,22 +1384,18 @@ priv fn Page.next_phase(mut p: Page) -> bool {
         .Parsed => {
             // The listeners of `DOMContentLoaded` are through.
             let _ = web.note_first(mut p, .LoadedEnd)
-            // Nobody hears that it is there when it goes elsewhere already.
-            if p.loader.leaving.is_some() { return false }
-            if p.loader.loads.any({ l => l.holds }) || p.children.is_loading() || p.films.is_loading() || !p.loader.in_order.is_empty() || !p.loader.any_order.is_empty()
-                || !p.loader.imports.is_empty() || p.loader.roots.any({ r => r.who is .Script(_) }) { return false }
+            if !p.is_all_here() { return false }
             // Within `document.close()` nothing else gets a turn.
             let has_time = p.vm.exec.is_idle()
-            // What the page draws first counts as part of it.
-            if p.screen.seen.dom == std.u64.MAX && !p.hidden && !p.is_unsized() && has_time {
+            // What the page draws first counts as part of it. In the empty one that a window begins with there is nothing to draw, and it is complete at once.
+            let is_empty = p.opening.url == "about:blank" && p.dom.first_element(p.dom.body()).is_none()
+            if p.screen.seen.dom == std.u64.MAX && !p.hidden && !p.is_unsized() && has_time && !is_empty {
                 if p.awaits_fonts() { return false }
                 // Advertisements bring many frames, and not each of them is worth a look at all the others.
                 if p.screen.step == .Rest { let _ = p.begin_frame(p.around.is_some()) }
                 return true
             }
-            if p.loader.loads.any({ l => l.holds }) { return false }
-            // The events of pictures and scripts come first. Some pages always have another task.
-            if !p.tasks.is_empty() && p.loader.patience > 0 && has_time {
+            if p.has_before_load() && has_time {
                 p.loader.patience -= 1
                 return false
             }
@@ -1351,7 +1418,7 @@ priv fn Page.next_phase(mut p: Page) -> bool {
             for type in ["pageshow", "load"] {
                 let name = web.text_value(mut p, type.clone())
                 let after = web.after_load(mut p)
-                p.tasks.push_front(.Call { f: p.web.hooks[web.Hook.index(.Dispatch)], this: js.UNDEFINED, args: [window, name, js.UNDEFINED, after] })
+                p.first.push_front(.Call { f: p.web.hooks[web.Hook.index(.Dispatch)], this: js.UNDEFINED, args: [window, name, js.UNDEFINED, after] })
             }
             if std.mem.replace(mut p.loader.prints, false) { web.print_later(mut p) }
             p.tell_title()
@@ -1406,15 +1473,16 @@ fn Page.look_around(mut p: Page) {
 /// Scrolls to where the user was, once the page is that long. Pictures above that place can still come, so it goes there again until everything is
 /// loaded, and for `RETURNS` after that if it is still too short, unless somebody scrolls meanwhile.
 fn Page.scroll_back(mut p: Page) {
-    let .Some(y) = p.loader.scroll else { return }
-    let is_elsewhere = p.loader.came_to is .Some(at) && at != web.page_scroll(p).1
+    let .Some((x, y)) = p.loader.scroll else { return }
+    let is_elsewhere = p.loader.came_to is .Some(at) && at != web.page_scroll(p)
     if !is_elsewhere && p.goes_back() {
         if p.tree.height - p.view.height < y && p.loader.stage < .Parsed { return }
         let top = web.page_scroller(p.dom)
-        web.scroll_to(mut p, top, 0.0, y, .Now)
-        p.loader.came_to = .Some(web.page_scroll(p).1)
+        web.scroll_to(mut p, top, x, y, .Now)
+        let at = web.page_scroll(p)
+        p.loader.came_to = .Some(at)
         if p.loader.stage != .Loaded { return }
-        if web.page_scroll(p).1 < y.to_f64() - 1.0 {
+        if at.1 < y.to_f64() - 1.0 || (at.0 - x.to_f64()).abs() > 1.0 {
             if p.loader.returns == 0.0 { p.loader.returns = p.now + RETURNS }
             return
         }
@@ -1443,9 +1511,9 @@ pub fn Page.tell_title(mut p: Page) {
 
 /// Scrolls the page to where it was, as far as it is long enough, and further once it is, unless somebody scrolled meanwhile. Below 0 scripts do that:
 /// `Out.Scrolled`.
-pub fn Page.restore_scroll(mut p: Page, y: f32) {
+pub fn Page.restore_scroll(mut p: Page, x: f32, y: f32) {
     if !(y >= 0.0) { return }
-    p.loader.scroll = .Some(y)
+    p.loader.scroll = .Some((x, y))
     p.loader.came_to = .None
     p.loader.returns = 0.0
     p.update_layout()
@@ -1494,8 +1562,20 @@ pub fn Page.leave(mut p: Page, move n: Navigation) {
     if p.locked.is_some() && n.method == "POST" { return p.unlock_sheets(n.body) }
     if p.sheets.is_some() && n.method == "POST" { return p.steer_sheets(n.body) }
     if !n.new_tab && n.download.is_none() && n.window == 0 && n.target == "" {
+        // Whoever clicks again because a page is slow gets there no sooner from the beginning. What a form sends goes out anew. As in Chrome: `site/js/clicks/twice.mjs`.
+        if n.method == "GET" && !n.adds && !n.reload && p.loader.leaving == .Some(n.url.clone()) { return }
         if !web.may_go(mut p, if n.reload { "reload" } else if n.replace || !n.adds && n.url == web.page_address(p) { "replace" } else { "push" }, n.url, false, .None, .None) { return }
         n.state = std.mem.take(mut p.web.api.keeps)
+        // What a click leads to goes before a step back to another page that the same script asked for: `site/js/moves`.
+        if n.by_user {
+            let here = p.opening.entry.to_i64()
+            let steps = [i.to_i64() - here for i in 0..p.opening.entries.len() if p.opening.entries[i].is_own]
+            let i: u64 = 0
+            while i < p.out.len() {
+                let is_over = p.out[i] is .Go(by) && !steps.contains(by.to_i64())
+                if is_over { let _ = p.out.try_remove(i) } else { i += 1 }
+            }
+        }
         // A script that is asked can't lead elsewhere.
         n.asks = !(web.may_leave(mut p) ?? return)
         p.loader.leaving = .Some(n.url.clone())
@@ -1511,6 +1591,12 @@ pub fn Page.leave(mut p: Page, move n: Navigation) {
     // A rule that came just now can be `@view-transition`, and the browser has to know of that before.
     if p.css.cascade.changed { p.update_styles() }
     let own = p.realm
+    p.tell_boxes()
+    if p.around is .Some((home, _)) && !p.of_realm(home).dom.reboxed.is_empty() {
+        js.turn(mut p, home)
+        p.tell_boxes()
+        js.turn(mut p, own)
+    }
     let there: Option<u8> = if n.new_tab || n.download.is_some() || n.target != "" { .None } else if n.window == 0 { .Some(own) } else { p.near_child(n.window) }
     if there is .Some(realm) {
         // A script in an address that still waits for its turn there is too late.
@@ -1524,7 +1610,8 @@ pub fn Page.leave(mut p: Page, move n: Navigation) {
     if by is .Some((home, id)) {
         js.turn(mut p, home)
         p.wake_frame(id)
-        p.out.push(.Navigate(Navigation { window: id, ..n }))
+        // A new tab isn't the one that waits. With the number of that the two would be taken for one.
+        p.out.push(.Navigate(Navigation { window: if n.new_tab { 0 } else { id }, ..n }))
         return js.turn(mut p, own)
     }
     // A script may lead the empty page of a lazy frame elsewhere, too.
@@ -1542,8 +1629,11 @@ pub fn Page.leave(mut p: Page, move n: Navigation) {
 priv fn Page.wake_frame(mut p: Page, id: u32) { if p.node_of_child(id) is .Some(n) { p.loader.drop_lazy(n) } }
 
 /// The user goes there from here, so links to it look visited.
-pub fn Page.note_went(mut p: Page, address: str) {
-    if p.opening.seen.is_none() || !p.dom.seen.insert(dom.mark_of(address)) { return }
+pub fn Page.note_went(mut p: Page, address: str) { if p.opening.seen.is_some() { p.note_seen(address) } }
+
+/// Links to this address look visited from now on.
+fn Page.note_seen(mut p: Page, address: str) {
+    if !p.dom.seen.insert(dom.mark_of(address)) { return }
     let n = p.dom.following(dom.DOCUMENT, dom.DOCUMENT)
     while n.is_some() {
         if p.dom.is_tag(n, .A) || p.dom.is_tag(n, .Area) { p.dom.touch(n, .Own) }
@@ -1551,8 +1641,8 @@ pub fn Page.note_went(mut p: Page, address: str) {
     }
 }
 
-/// `document.write(text)`: the parser reads it before the rest of its input.
-pub fn Page.write(mut p: Page, text: str) {
+/// `document.write(text)`: the parser reads it before the rest of its input. `leaves`: at a script it stops, and `next_inserted` goes on.
+pub fn Page.write(mut p: Page, text: str, leaves: bool = false) {
     if p.loader.is_halted { return }
     if !p.loader.is_open && !p.loader.parser.has_writer() {
         // Scripts from files that the parser doesn't wait for lose what they write. Whatever else writes starts a new document.
@@ -1560,13 +1650,25 @@ pub fn Page.write(mut p: Page, text: str) {
         p.reopen()
     }
     p.loader.parser.write(text)
+    p.read_written(leaves)
+}
+
+/// Goes on with what a script wrote.
+fn Page.read_written(mut p: Page, leaves: bool) {
     loop {
         let step = p.loader.parser.run_written(mut p.dom, true)
         p.took_news(true)
         if step == .Custom { p.loader.parser.make(web.custom_for_parser(mut p, p.loader.parser.wanted())) }
         if step is .Custom | .Placed | .Link(_) { continue }
         let .Script(n) = step else { break }
+        let (before, others) = (std.mem.replace(mut p.loader.leaves, leaves), p.loader.inserted.len())
         p.prepare(n, true)
+        p.loader.leaves = before
+        if p.loader.inserted.len() > others {
+            p.loader.inserted[others].writes = true
+            p.web.api.hands_on = true
+            break
+        }
         if p.loader.parsing == .Blocked { break }
     }
 }
@@ -1626,8 +1728,27 @@ pub fn Page.close_written(mut p: Page) {
     if p.script.is_some() { return }
     while p.loader.parsing == .Ready { p.parse() }
     while p.loader.parsing == .Over && p.next_phase() {}
-    // `load` and `pageshow`
-    if p.loader.stage == .Loaded { for _ in 0..2 { let _ = p.run_task() } }
+    if p.loader.stage != .Loaded { return }
+    let (others, known) = (if p.around is .Some((home, _)) { p.of_realm(home).first.len() } else { 0 }, p.near.loaded.len())
+    // `load` and `pageshow`. The jobs that wait run after the script that closes it, when these are over.
+    for _ in 0..2 {
+        if p.first.pop_front() is .Some(.Call { f, this, args }) { p.ended(js.run(mut p, f, this, args)) }
+        p.tell_around_now(others)
+    }
+    p.near.loaded.truncate(known)
+}
+
+/// The page around this one hears at once that its frame has loaded, too: whoever listens only after `document.close()` hears nothing, as in Chrome.
+/// `others`: what else waits there already.
+priv fn Page.tell_around_now(mut p: Page, others: u64) {
+    let (home, _) = p.around ?? return
+    let own = p.realm
+    js.turn(mut p, home)
+    while p.first.len() > others {
+        let .Some(.Call { f, this, args }) = p.first.pop_back() else { break }
+        p.ended(js.run(mut p, f, this, args))
+    }
+    js.turn(mut p, own)
 }
 
 /// Nothing more comes for this page: a script or the user wants that. What is there stays, and nobody hears `load` any more, as in Chrome.
@@ -1714,9 +1835,14 @@ pub fn Page.react(mut p: Page, styles: [dom.NodeId], leaves: bool) fails { js.Th
             }
             .Iframe | .Frame => p.took_frame(n, on)
             .Marquee => web.took_marquee(mut p, n, on)
+            .Progress => {
+                p.screen.bars_there.retain({ x => x != n })
+                if on { p.screen.bars_there.push(n) }
+            }
             .Embed | .Object => {
                 p.took_frame(n, on && p.dom.is_frame(n))
-                p.took_picture(n, false)
+                // Outside of the document it shows nothing.
+                if on { p.took_picture(n, false) } else if (p.loader.shown.get_cloned(n.i) ?? "") != "" { p.show_nothing(n) }
             }
             .Video | .Audio => {
                 if p.dom.is_tag(n, .Video) { p.took_picture(n, false) }
@@ -1733,7 +1859,7 @@ pub fn Page.react(mut p: Page, styles: [dom.NodeId], leaves: bool) fails { js.Th
             p.web.api.hands_on = true
             break
         }
-        if by_parser && p.out.len() > before { p.put_first() }
+        if by_parser && p.out.len() > before { p.put_first(p.dom.is_tag(p.dom.nodes[n.i].parent, .Head)) }
     }
     p.fetch_imports()
     for n in styles { p.sheet_done(n, true) }

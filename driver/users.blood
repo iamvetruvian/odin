@@ -28,12 +28,16 @@ fn Driver.browser_command(mut d: Driver, mut b: odin.Browser, mut t: Task) -> St
             .Done("{\"userContexts\":[${std.text.join(names, ",")}]}")
         }
         "browser.createUserContext" => {
-            if is_on(t.params, "acceptInsecureCerts") { b.net.trust_here() }
+            let proxies = d.wants.proxies.clone()
             if member(t.params, "proxy") is .Some(v) {
                 if !is_proxy(v) { fail bad("This is no proxy: ${v.encode()}") }
-                if text_at(v, "proxyType") is "manual" | "pac" { fail Failure { code: "unsupported operation", message: "This browser can't use a proxy" } }
+                if no_way(v) != "" { fail Failure { code: "unsupported operation", message: no_way(v) } }
+                proxies = way_in(v)
             }
             let user = b.take_number()
+            if proxies is .Some(p) { b.net.use_own_proxies(user, p) }
+            let trusts = if member(t.params, "acceptInsecureCerts") is .Some(v) { v.as_bool() == .Some(true) } else { d.wants.trusts_here }
+            if trusts { b.net.trust_here(user) }
             b.users.push((user, odin.Guise {}))
             if member(t.params, "unhandledPromptBehavior") is .Some(v) { d.talk.prompts.push((user, read_prompts(v)?)) }
             .Done("{\"userContext\":\"${user_name(user)}\"}")
@@ -63,6 +67,7 @@ fn Driver.browser_command(mut d: Driver, mut b: odin.Browser, mut t: Task) -> St
         "browser.setClientWindowState" => {
             if text_at(t.params, "clientWindow") != WINDOW_NAME { fail Failure { code: "no such client window", message: "There is no window ${text_at(t.params, "clientWindow")}" } }
             let pose: odin.Pose = match text_at(t.params, "state") { "fullscreen" => .Full, "maximized" => .Large, "minimized" => .Away, _ => .Normal }
+            d.note_window(b)
             if pose is .Normal { d.normal = wanted_rect(t.params, d.normal) }
             if d.place(mut b, pose) is .Settle { .Settle } else { .Done(d.window_text(b)) }
         }

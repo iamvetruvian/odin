@@ -21,16 +21,16 @@ const frameAfter=i=>spans.find(x=>x.at===i+1&&!x.from)
 const placeOf=(f,r)=>{const x=spans.find(x=>x.frame===f&&r>=x.from&&r<x.from+x.count);return x?x.at+r-x.from:-1}
 const indent=i=>16+((spanAt(i)?.depth??0)+(rowAt(i)?.depth??0))*12
 function spansOf(st,frame='',depth=0,out=[],at=0){
-  const doc=st.docs.get(frame)
-  if(!doc)return out.push({frame,from:0,count:0,at,depth}),[out,at]
-  let from=0
-  for(const [row,child,deep] of doc.frames||[]){
-    out.push({frame,doc,from,count:row+1-from,at,depth})
-    at=spansOf(st,io(frame,child),depth+deep+1,out,at+row+1-from)[1]
-    from=row+1
-  }
-  out.push({frame,doc,from,count:doc.count-from,at,depth})
-  return [out,at+doc.count-from]
+ const doc=st.docs.get(frame)
+ if(!doc)return out.push({frame,from:0,count:0,at,depth}),[out,at]
+ let from=0
+ for(const [row,child,deep] of doc.frames||[]){
+  out.push({frame,doc,from,count:row+1-from,at,depth})
+  at=spansOf(st,io(frame,child),depth+deep+1,out,at+row+1-from)[1]
+  from=row+1
+ }
+ out.push({frame,doc,from,count:doc.count-from,at,depth})
+ return [out,at+doc.count-from]
 }
 const pickedAt=st=>st.picked?placeOf(st.picked.frame,st.docs.get(st.picked.frame)?.picked??-1):-1
 const clearTip=()=>{adTip?.remove();adTip=null}
@@ -38,90 +38,90 @@ const hasCap=n=>(ctx.manifest.domains||[]).some(d=>d[0]===n)
 const isStruct=k=>/end|frame|part|top-layer|adopted/.test(k)
 const flipPin=(st,p,on)=>on?st.pins.add(p):st.pins.delete(p)
 function takeRows(st,frame,r){
-  if(!Array.isArray(r?.rows)){st.docs.set(frame,{count:0,frames:[],rows:new Map(),version:'',picked:-1});return}
-  const old=st.docs.get(frame),rows=old?.version===r.version&&old.rows.size<5000?old.rows:new Map()
-  r.rows.forEach((x,i)=>rows.set(r.from+i,x))
-  st.docs.set(frame,{count:r.count,frames:r.frames||[],rows,version:r.version,picked:r.picked,pickedGone:!!r.pickedGone,url:r.url})
+ if(!Array.isArray(r?.rows)){st.docs.set(frame,{count:0,frames:[],rows:new Map(),version:'',picked:-1});return}
+ const old=st.docs.get(frame),rows=old?.version===r.version&&old.rows.size<5000?old.rows:new Map()
+ r.rows.forEach((x,i)=>rows.set(r.from+i,x))
+ st.docs.set(frame,{count:r.count,frames:r.frames||[],rows,version:r.version,picked:r.picked,pickedGone:!!r.pickedGone,url:r.url})
 }
 async function readTree(tabId=ctx.activeTab){
-  if(!treeEl||tabId!==ctx.activeTab||ctx.isWorker)return
-  const st=stOf(tabId)
-  if(st.reads){st.readsAgain=true;return}
-  st.reads=true
-  const g=st.gen,t0=performance.now(),[all,tot]=spansOf(st),rt=Math.floor(treeEl.scrollTop/ROW),low=Math.max(0,(tot>0&&rt>=tot?Math.max(0,tot-AHEAD):rt)-AHEAD),high=low+Math.ceil(treeEl.clientHeight/ROW)+2*AHEAD,want=new Map()
-  for(const x of all){
-    const a=Math.max(low,x.at)-x.at+x.from,b=Math.min(high,x.at+x.count)-x.at+x.from
-    if(!x.doc||!x.doc.count)want.set(x.frame,[0,2*AHEAD])
-    else if(x.from+x.count===x.doc.count&&x.at<=high&&x.at+x.count>=low){
-      const end=Math.min(Math.max(b,high-x.at+x.from),a+2*AHEAD)
-      if(a<end)want.set(x.frame,[Math.min(a,want.get(x.frame)?.[0]??a),Math.max(end,want.get(x.frame)?.[1]??end)])
-    }else if(a<b)want.set(x.frame,[Math.min(a,want.get(x.frame)?.[0]??a),Math.max(b,want.get(x.frame)?.[1]??b)])
-    else if(!want.has(x.frame)&&x.at<=high&&x.at+x.count>=low)want.set(x.frame,[a,a+1])
-  }
-  if(!want.size)want.set('',[0,2*AHEAD])
-  const prevVer=st.picked?st.docs.get(st.picked.frame)?.version:''
-  const got=await Promise.all([...want].map(([f,[a,b]])=>ask('rows',f,{from:a,many:Math.min(500,Math.max(1,b-a))},tabId).then(r=>[f,r],()=>[f,null])))
-  if(st.gen!==g)return
-  for(const [f,r] of got)takeRows(st,f,r)
-  const valid=new Set(spansOf(st)[0].map(x=>x.frame))
-  for(const f of st.docs.keys())if(!valid.has(f))st.docs.delete(f)
-  if(st.picked){
-    const pd=st.docs.get(st.picked.frame)
-    if(!pd||pd.pickedGone){st.picked=null;st.crumbs=[];stylesMod?.clear?.()}
-    else if(pd.version!==prevVer){const pk=st.picked;ask('breadcrumbs',pk.frame,{node:pk.node},tabId).then(cr=>{if(st.gen===g&&st.picked===pk&&tabId===ctx.activeTab&&Array.isArray(cr?.breadcrumbs)){st.crumbs=cr.breadcrumbs;drawCrumbs()}},()=>{})}
-  }
-  if(tabId===ctx.activeTab){drawTree();drawCrumbs();stylesMod?.update?.(tabId,st.picked)}
-  const body=st.picked||st.wants?null:[...(st.docs.get('')?.rows.values()||[])].find(x=>x.name==='body')
-  if(body)pickNode('',body.node,false)
-  clearTimeout(st.timer)
-  st.timer=setTimeout(()=>{st.timer=0;if(st.gen!==g)return;st.reads=false;if(st.readsAgain){st.readsAgain=false;readTree(tabId)}},Math.max(60,(performance.now()-t0)*4))
-  if(spansOf(st)[0].some(x=>!x.doc))readTree(tabId)
+ if(!treeEl||tabId!==ctx.activeTab||ctx.isWorker)return
+ const st=stOf(tabId)
+ if(st.reads){st.readsAgain=true;return}
+ st.reads=true
+ const g=st.gen,t0=performance.now(),[all,tot]=spansOf(st),rt=Math.floor(treeEl.scrollTop/ROW),low=Math.max(0,(tot>0&&rt>=tot?Math.max(0,tot-AHEAD):rt)-AHEAD),high=low+Math.ceil(treeEl.clientHeight/ROW)+2*AHEAD,want=new Map()
+ for(const x of all){
+  const a=Math.max(low,x.at)-x.at+x.from,b=Math.min(high,x.at+x.count)-x.at+x.from
+  if(!x.doc||!x.doc.count)want.set(x.frame,[0,2*AHEAD])
+  else if(x.from+x.count===x.doc.count&&x.at<=high&&x.at+x.count>=low){
+   const end=Math.min(Math.max(b,high-x.at+x.from),a+2*AHEAD)
+   if(a<end)want.set(x.frame,[Math.min(a,want.get(x.frame)?.[0]??a),Math.max(end,want.get(x.frame)?.[1]??end)])
+  }else if(a<b)want.set(x.frame,[Math.min(a,want.get(x.frame)?.[0]??a),Math.max(b,want.get(x.frame)?.[1]??b)])
+  else if(!want.has(x.frame)&&x.at<=high&&x.at+x.count>=low)want.set(x.frame,[a,a+1])
+ }
+ if(!want.size)want.set('',[0,2*AHEAD])
+ const prevVer=st.picked?st.docs.get(st.picked.frame)?.version:''
+ const got=await Promise.all([...want].map(([f,[a,b]])=>ask('rows',f,{from:a,many:Math.min(500,Math.max(1,b-a))},tabId).then(r=>[f,r],()=>[f,null])))
+ if(st.gen!==g)return
+ for(const [f,r] of got)takeRows(st,f,r)
+ const valid=new Set(spansOf(st)[0].map(x=>x.frame))
+ for(const f of st.docs.keys())if(!valid.has(f))st.docs.delete(f)
+ if(st.picked){
+  const pd=st.docs.get(st.picked.frame)
+  if(!pd||pd.pickedGone){st.picked=null;st.crumbs=[];stylesMod?.clear?.()}
+  else if(pd.version!==prevVer){const pk=st.picked;ask('breadcrumbs',pk.frame,{node:pk.node},tabId).then(cr=>{if(st.gen===g&&st.picked===pk&&tabId===ctx.activeTab&&Array.isArray(cr?.breadcrumbs)){st.crumbs=cr.breadcrumbs;drawCrumbs()}},()=>{})}
+ }
+ if(tabId===ctx.activeTab){drawTree();drawCrumbs();stylesMod?.update?.(tabId,st.picked)}
+ const body=st.picked||st.wants||tabId!==ctx.activeTab?null:[...(st.docs.get('')?.rows.values()||[])].find(x=>x.name==='body')
+ if(body)pickNode('',body.node,false)
+ clearTimeout(st.timer)
+ st.timer=setTimeout(()=>{st.timer=0;if(st.gen!==g)return;st.reads=false;if(st.readsAgain){st.readsAgain=false;readTree(tabId)}},Math.max(60,(performance.now()-t0)*4))
+ if(spansOf(st)[0].some(x=>!x.doc))readTree(tabId)
 }
 const reloadNow=async(tabId=ctx.activeTab)=>{const st=stOf(tabId);clearTimeout(st.timer);st.timer=0;st.reads=false;st.readsAgain=false;await readTree(tabId)}
 function makeAdorner(st,sp,r,a){
-  const k=a.kind,pk=`${sp.frame}:${r.node}:${k}`,isPin=k==='grid'||k==='subgrid'||k==='flex'
-  const b=make('button',{type:'button',className:`el-chip${isPin||/^(slot|reveal|top-layer|popover|ad)$/.test(k)?' act':''}${isPin&&st.pins.has(pk)||k==='popover'&&a.open?' on':''}${k==='ad'?' ad':''}`,textContent:k})
-  if(isPin)b.setAttribute('aria-pressed',st.pins.has(pk))
-  b.onclick=async e=>{
-    e.stopPropagation();clearTip()
-    if(isPin){const on=!st.pins.has(pk);flipPin(st,pk,on);await ov('pin',{frame:sp.frame,node:r.node,kind:k,on});onLoaded('layout')?.refresh?.();drawTree()}
-    else if((k==='slot'||k==='reveal')&&a.ref)pickNode(sp.frame,a.ref,true)
-    else if(k==='top-layer'){await ask('open',sp.frame,{node:'top-layer',on:true,deep:false});readTree()}
-    else if(k==='popover'){await ask('force_popover',sp.frame,{node:r.node,on:!a.open});readTree()}
-    else if(k==='ad'){
-      const i=await ask('ad_provenance',sp.frame,{url:a.url||''}).catch(()=>({}))
-      const m=i.matched?`Blocked by ${i.rule||'filter'}: ${a.url||''}`:`Ad filter provenance: ${a.url||'unknown'}`
-      announce(m);const rc=b.getBoundingClientRect()
-      adTip=make('div',{className:'el-ad-tip',textContent:m,style:`left:${Math.min(rc.left,innerWidth-260)}px;top:${Math.min(rc.bottom+4,innerHeight-60)}px`})
-      document.body.append(adTip);setTimeout(()=>document.addEventListener('pointerdown',clearTip,{once:true}),0)
-    }
+ const k=a.kind,pk=`${sp.frame}:${r.node}:${k}`,isPin=k==='grid'||k==='subgrid'||k==='flex'
+ const b=make('button',{type:'button',className:`el-chip${isPin||/^(slot|reveal|top-layer|popover|ad)$/.test(k)?' act':''}${isPin&&st.pins.has(pk)||k==='popover'&&a.open?' on':''}${k==='ad'?' ad':''}`,textContent:k})
+ if(isPin)b.setAttribute('aria-pressed',st.pins.has(pk))
+ b.onclick=async e=>{
+  e.stopPropagation();clearTip()
+  if(isPin){const on=!st.pins.has(pk);flipPin(st,pk,on);await ov('pin',{frame:sp.frame,node:r.node,kind:k,on});onLoaded('layout')?.refresh?.();drawTree()}
+  else if((k==='slot'||k==='reveal')&&a.ref)pickNode(sp.frame,a.ref,true)
+  else if(k==='top-layer'){await ask('open',sp.frame,{node:'top-layer',on:true,deep:false});readTree()}
+  else if(k==='popover'){await ask('force_popover',sp.frame,{node:r.node,on:!a.open});readTree()}
+  else if(k==='ad'){
+   const i=await ask('ad_provenance',sp.frame,{url:a.url||''}).catch(()=>({}))
+   const m=i.matched?`Blocked by ${i.rule||'filter'}: ${a.url||''}`:`Ad filter provenance: ${a.url||'unknown'}`
+   announce(m);const rc=b.getBoundingClientRect()
+   adTip=make('div',{className:'el-ad-tip',textContent:m,style:`left:${Math.min(rc.left,innerWidth-260)}px;top:${Math.min(rc.bottom+4,innerHeight-60)}px`})
+   document.body.append(adTip);setTimeout(()=>document.addEventListener('pointerdown',clearTip,{once:true}),0)
   }
-  return b
+ }
+ return b
 }
 function drawTree(){
-  if(!treeEl||!treeInner||writes||ctx.isWorker)return
-  const st=stOf(ctx.activeTab),[all,count]=spansOf(st);spans=all
-  treeInner.style.height=`${count*ROW}px`
-  const from=Math.max(0,Math.floor(treeEl.scrollTop/ROW)-4),to=Math.min(count,Math.ceil((treeEl.scrollTop+treeEl.clientHeight)/ROW)+4),rows=[],sel=pickedAt(st)
-  for(let i=from;i<to;i++){
-    const x=spanAt(i),r=rowAt(i),e=make('div',{className:'row-of',style:`top:${i*ROW}px;padding-left:${indent(i)}px`});e.dataset.at=i
-    if(!r){rows.push(e);continue}
-    const bit=(t,c='')=>e.append(make('span',{className:c,textContent:t}))
-    if(r.opens)e.append(make('span',{className:'fold'}))
-    if(r.open)e.classList.add('open')
-    if(r.hides)e.classList.add('hides')
-    if(r.kind==='element'){
-      bit('<','sign');bit(r.name,'tag')
-      const attrs=make('span',{className:'attrs'})
-      for(const [k,v,tr] of r.attrs||[]){
-        const p=make('span',{className:'attr-p'});p.dataset.k=k;p.append(make('span',{className:'key',textContent:` ${k}`}))
-        if(v||tr){
-          p.append(make('span',{className:'sign',textContent:'="'}),make('span',{className:'value',textContent:v}))
-          if(tr)p.append(make('button',{type:'button',className:'el-more',textContent:'…',ariaLabel:`Expand ${k}`,onclick:async ev=>{
-            ev.stopPropagation();const f=await ask('attr_value',x.frame,{node:r.node,name:k}).catch(()=>({}));ev.target.previousSibling.textContent=f.value??v;ev.target.remove()
-          }}))
-          p.append(make('span',{className:'sign',textContent:'"'}))
-        }
+ if(!treeEl||!treeInner||writes||ctx.isWorker)return
+ const st=stOf(ctx.activeTab),[all,count]=spansOf(st);spans=all
+ treeInner.style.height=`${count*ROW}px`
+ const from=Math.max(0,Math.floor(treeEl.scrollTop/ROW)-4),to=Math.min(count,Math.ceil((treeEl.scrollTop+treeEl.clientHeight)/ROW)+4),rows=[],sel=pickedAt(st)
+ for(let i=from;i<to;i++){
+  const x=spanAt(i),r=rowAt(i),e=make('div',{className:'row-of',style:`top:${i*ROW}px;padding-left:${indent(i)}px`});e.dataset.at=i
+  if(!r){rows.push(e);continue}
+  const bit=(t,c='')=>e.append(make('span',{className:c,textContent:t}))
+  if(r.opens)e.append(make('span',{className:'fold'}))
+  if(r.open)e.classList.add('open')
+  if(r.hides)e.classList.add('hides')
+  if(r.kind==='element'){
+   bit('<','sign');bit(r.name,'tag')
+   const attrs=make('span',{className:'attrs'})
+   for(const [k,v,tr] of r.attrs||[]){
+    const p=make('span',{className:'attr-p'});p.dataset.k=k;p.append(make('span',{className:'key',textContent:` ${k}`}))
+    if(v||tr){
+     p.append(make('span',{className:'sign',textContent:'="'}),make('span',{className:'value',textContent:v}))
+     if(tr)p.append(make('button',{type:'button',className:'el-more',textContent:'…',ariaLabel:`Expand ${k}`,onclick:async ev=>{
+      ev.stopPropagation();const f=await ask('attr_value',x.frame,{node:r.node,name:k}).catch(()=>({}));ev.target.previousSibling.textContent=f.value??v;ev.target.remove()
+     }}))
+     p.append(make('span',{className:'sign',textContent:'"'}))
+    }
         attrs.append(p)
       }
       e.append(attrs);bit('>','sign')
@@ -176,6 +176,7 @@ async function pickNode(frame,node,reveal,more={}){
       }
     }
   }
+  if(tabId!==ctx.activeTab)return
   drawTree();drawCrumbs();stylesMod?.update?.(tabId,st.picked)
 }
 function editInline(old,label,text,multi,onDone){
@@ -264,38 +265,42 @@ function openNodeMenu(sp,r,x,y){
   ctx.openMenu(items,x,y)
 }
 async function thingAt(tab,x,y){
-  for(let f='',i=0;i<20;i++){
-    const r=await ask('at',f,{x,y},tab).catch(()=>({}))
-    if(r.frame===undefined)return r.node?{frame:f,node:r.node}:null
-    f=io(f,r.frame);x=r.x;y=r.y
-  }
-  return null
+ for(let f='',i=0;i<20;i++){
+  const r=await ask('at',f,{x,y},tab).catch(()=>({}))
+  if(tab!==ctx.activeTab)return null
+  if(r.frame===undefined)return r.node?{frame:f,node:r.node}:null
+  f=io(f,r.frame);x=r.x;y=r.y
+ }
+ return null
 }
 async function hoverOverlay(frame,node){
-  if(!node)return ov('clear')
-  const tab=ctx.activeTab,r=await ov('hover',{frame,node})
-  if(frame&&r?.bounds&&r?.hud){
-    let b=r.bounds
-    const ws=frame.split('.')
-    for(let i=ws.length;i>0;i--){
-      const at=await ask('where_frame',ws.slice(0,i-1).join('.'),{child:+ws[i-1]},tab).catch(()=>[])
-      if(at.length!==3){b=null;break}
-      const [[ox,oy],rt,dn]=at,dx=rt[0]-ox,dy=rt[1]-oy
-      b={x:ox+b.x*dx/100+b.y*(dn[0]-ox)/100,y:oy+b.x*dy/100+b.y*(dn[1]-oy)/100,w:b.w*Math.hypot(dx,dy)/100,h:b.h*Math.hypot(dn[0]-ox,dn[1]-oy)/100}
-    }
-    if(b)ov('hud',{...b,...r.hud})
+ if(!node)return ov('clear')
+ const tab=ctx.activeTab,r=await ov('hover',{frame,node})
+ if(tab!==ctx.activeTab)return
+ if(frame&&r?.bounds&&r?.hud){
+  let b=r.bounds
+  const ws=frame.split('.')
+  for(let i=ws.length;i>0;i--){
+   const at=await ask('where_frame',ws.slice(0,i-1).join('.'),{child:+ws[i-1]},tab).catch(()=>[])
+   if(tab!==ctx.activeTab)return
+   if(at.length!==3){b=null;break}
+   const [[ox,oy],rt,dn]=at,dx=rt[0]-ox,dy=rt[1]-oy
+   b={x:ox+b.x*dx/100+b.y*(dn[0]-ox)/100,y:oy+b.x*dy/100+b.y*(dn[1]-oy)/100,w:b.w*Math.hypot(dx,dy)/100,h:b.h*Math.hypot(dn[0]-ox,dn[1]-oy)/100}
   }
+  if(b)ov('hud',{...b,...r.hud})
+ }
 }
 async function runSearch(back){
-  const st=stOf(ctx.activeTab),q=(seekEl?.value||'').trim()
-  if(!q){st.matches=[];st.matchAt=-1;st.lastQuery='';soughtEl.textContent='';return}
-  if(q!==st.lastQuery||!st.matches.length){
-    const r=await ask('find_all','',{text:q}).catch(()=>({total:0,matches:[]}))
-    st.lastQuery=q;st.matches=r.matches||[];st.matchAt=-1
-  }
-  if(!st.matches.length){soughtEl.textContent='Not found';return}
-  st.matchAt=back?(st.matchAt<=0?st.matches.length-1:st.matchAt-1):(st.matchAt+1)%st.matches.length
-  const m=st.matches[st.matchAt];soughtEl.textContent=`${st.matchAt+1} of ${st.matches.length}`;pickNode(m.frame,m.node,true)
+ const tab=ctx.activeTab,st=stOf(tab),q=(seekEl?.value||'').trim()
+ if(!q){st.matches=[];st.matchAt=-1;st.lastQuery='';soughtEl.textContent='';return}
+ if(q!==st.lastQuery||!st.matches.length){
+  const r=await ask('find_all','',{text:q},tab).catch(()=>({total:0,matches:[]}))
+  if(tab!==ctx.activeTab)return
+  st.lastQuery=q;st.matches=r.matches||[];st.matchAt=-1
+ }
+ if(!st.matches.length){soughtEl.textContent='Not found';return}
+ st.matchAt=back?(st.matchAt<=0?st.matches.length-1:st.matchAt-1):(st.matchAt+1)%st.matches.length
+ const m=st.matches[st.matchAt];soughtEl.textContent=`${st.matchAt+1} of ${st.matches.length}`;pickNode(m.frame,m.node,true)
 }
 const clearDrop=()=>treeInner?.querySelectorAll('.drop-before,.drop-after,.drop-in').forEach(el=>el.classList.remove('drop-before','drop-after','drop-in'))
 const rowInfo=el=>{const rowEl=el?.closest?.('.row-of'),at=+(rowEl?.dataset.at??-1);return {rowEl,at,r:rowAt(at),sp:spanAt(at)}}

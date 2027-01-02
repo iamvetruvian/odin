@@ -62,9 +62,9 @@ pub fn Painter.shape(p: Painter, w: Scene, b: BoxId) -> Shape {
 
 /// The border of a box as it shows, without the room for its scrollbars.
 fn bare_border(d: dom.Dom, c: css.Css, x: Box) -> css.Edges<f32> {
-    let (beside, below) = bar_sides(d, c, x)
-    let is_left = has_left_bar(c.styles[x.style])
-    css.Edges { left: x.border.left - if is_left { beside } else { 0.0 }, right: x.border.right - if is_left { 0.0 } else { beside }, bottom: x.border.bottom - below, ..x.border }
+    let (beside, below, across) = bar_sides(d, c, x)
+    let (left, right) = if has_left_bar(c.styles[x.style]) { (beside, across) } else { (across, beside) }
+    css.Edges { left: x.border.left - left, right: x.border.right - right, bottom: x.border.bottom - below, ..x.border }
 }
 
 fn Painter.shape_at(p: Painter, w: Scene, x: Box, at: Area) -> Shape {
@@ -81,14 +81,14 @@ fn Painter.shape_at(p: Painter, w: Scene, x: Box, at: Area) -> Shape {
             match side { 0 => area.top += beside, 1 => area.right -= beside, _ => area.left += beside }
             border.put(side, line)
         }
-        let f = shape_of(area, radii_of(w.s.c, own, x, width, height), border, p.m, p.device.scale())
+        let f = shape_of(area, radii_of(w.s.c, own, x, width, height), border, p.m, p.pixel())
         f.content = snapped(inset(f.inner, x.padding), p.m)
         return f
     }
     let content = inset(inset(area, x.border), x.padding)
     // Of a checkbox only its own drawing shows, not what a page puts around all inputs.
     let shown = if flat.border_style.top == .None { content } else { area }
-    let f = shape_of(shown, radii_of(w.s.c, flat, x, shown.right - shown.left, shown.bottom - shown.top), flat.border, p.m, p.device.scale())
+    let f = shape_of(shown, radii_of(w.s.c, flat, x, shown.right - shown.left, shown.bottom - shown.top), flat.border, p.m, p.pixel())
     f.content = snapped(content, p.m)
     f
 }
@@ -98,11 +98,19 @@ priv fn shape_of(a: Area, radii: paint.Radii, border: css.Edges<f32>, m: paint.M
     let outer = snapped(a, m)
     let on_pixels = if m.is_upright() {
         css.Edges {
-            top: line_width(border.top, m.d), right: line_width(border.right, m.a), bottom: line_width(border.bottom, m.d),
-            left: line_width(border.left, m.a),
+            top: line_width(border.top, m.d, before), right: line_width(border.right, m.a, before), bottom: line_width(border.bottom, m.d, before),
+            left: line_width(border.left, m.a, before),
         }
     } else {
         border
+    }
+    if m.is_upright() && a.bottom - a.top < border.top + border.bottom + 0.01 {
+        let (top, bottom) = meeting(on_pixels.top, on_pixels.bottom, outer.bottom - outer.top, m.d)
+        on_pixels = css.Edges { top, bottom, ..on_pixels }
+    }
+    if m.is_upright() && a.right - a.left < border.left + border.right + 0.01 {
+        let (left, right) = meeting(on_pixels.left, on_pixels.right, outer.right - outer.left, m.a)
+        on_pixels = css.Edges { left, right, ..on_pixels }
     }
     let inner = inset(outer, on_pixels)
     // Chrome has soft lines there, which are as strong as that.
@@ -115,13 +123,23 @@ priv fn shape_of(a: Area, radii: paint.Radii, border: css.Edges<f32>, m: paint.M
     Shape { outer, radii, border: on_pixels, inner, inner_radii: inner_radii(radii, on_pixels), content: inner, exact: .Some(a), faint, thin }
 }
 
+/// Two lines with nothing between them, which meet however their widths were rounded: dots and triangles are made of that.
+priv fn meeting(a: f32, b: f32, room: f32, scale: f32) -> (f32, f32) {
+    let more = room - a - b
+    if !(a > 0.0 && b > 0.0 && more > 0.0) { return (a, b) }
+    let half = (more * 0.5 * scale.abs()).floor() / scale.abs()
+    (a + more - half, b + half)
+}
+
 /// How strong a line is, so many pixels wide, that a transform makes `k` times as wide.
 priv fn faintness(w: f32, k: f32) -> f32 { if w > 0.0 { (w.max(1.0) * k).min(1.0) } else { 1.0 } }
 
-/// The width of a line in whole pixels, at least one.
-priv fn line_width(w: f32, scale: f32) -> f32 {
+/// The width of a line in whole pixels, at least one. What transforms make of it goes to the nearest: nine tenths of two are still two. `before` as in `shape_of`.
+priv fn line_width(w: f32, scale: f32, before: f32 = 0.0) -> f32 {
     let k = scale.abs()
-    if w > 0.0 && k > 0.0 { (w * k + 0.01).floor().max(1.0) / k } else { 0.0 }
+    if !(w > 0.0 && k > 0.0) { return 0.0 }
+    let whole = if before > 0.0 { ((w * before + 0.01).floor().max(1.0) * k / before).round() } else { (w * k + 0.01).floor() }
+    whole.max(1.0) / k
 }
 
 /// Whether a box has a border, a background, and lines in its gaps.
@@ -200,7 +218,7 @@ pub fn Painter.frame(mut p: Painter, w: Scene, mut fonts: font.Fonts, b: BoxId) 
         let (left, top) = (seat.left + cut.x, seat.top + cut.y)
         let none = css.all_edges(0.0f32)
         let sides = if line.lies { css.Edges { top: cut.height, ..none } } else { css.Edges { left: cut.width, ..none } }
-        p.border(shape_of(Area { left, top, right: left + cut.width, bottom: top + cut.height }, paint.SQUARE, sides, p.m, p.device.scale()), border_sides(look))
+        p.border(shape_of(Area { left, top, right: left + cut.width, bottom: top + cut.height }, paint.SQUARE, sides, p.m, p.pixel()), border_sides(look))
     }
 }
 
@@ -285,9 +303,31 @@ priv fn Scene.add_cells(w: Scene, b: BoxId, level: u32, mut out: Vec<BoxId>) {
     }
 }
 
+/// Whether a box shows what is below it in a picture of its own, and its content in another one on that. So only the content throws the shadow of a
+/// `drop-shadow()` and mixes with what is below, and glass in it only changes that, as in Chrome: .work/exp/tmp/lang/frames/glass2.js, glassin.json
+/// `alone`: something in it mixes or is glass.
+fn Scene.has_glass_apart(w: Scene, b: BoxId, alone: bool) -> bool {
+    // shortcut: not for boxes in several pieces, add those once a page has some
+    let (x, s): (view Box, view css.Style) = (w.s.t.boxes[b.i], w.style(b))
+    // A filter that changes nothing opens no layer: `Css.needs_layer`.
+    s.backdrop_filter != 0 && (alone || s.blend != .Normal || w.s.c.does_filter(s.filter)) && x.kind != .Inline && x.cuts.len == 0 && x.node != w.s.d.html() && shows_frame(w.s.t, w.s.d, x, s)
+}
+
+/// Whether the glass of this box, the innermost one that is open, has been painted apart.
+fn Painter.is_apart(p: Painter, b: BoxId) -> bool { !p.apart.is_empty() && p.apart[p.apart.len() - 1] == b }
+
+/// Shows what is below a box through its `backdrop-filter`, and then through the entry `filter` of `Css.filters`.
+fn Painter.glass(mut p: Painter, w: Scene, mut fonts: font.Fonts, b: BoxId, s: css.Style, f: Shape, filter: u32) {
+    let effects = w.s.effects(mut fonts, w.images, b, s.backdrop_filter, p.m.scale(), true)
+    for e in move w.s.effects(mut fonts, w.images, b, filter, p.m.scale(), true) { if e is .Plain(x) && !(x is .DropShadow(_)) { effects.push(.Plain(x)) } }
+    // What mixes with the glass needs one as well that leaves all as it is.
+    if effects.is_empty() && p.is_apart(b) { effects.push(.Plain(.Opacity(1.0))) }
+    p.canvas.filter_below(f.outer.rect(), f.radii, move effects, p.aside == b)
+}
+
 priv fn Painter.frame_of(mut p: Painter, w: Scene, mut fonts: font.Fonts, b: BoxId, x: Box, s: css.Style, at: Area, border: bool, ground: bool, piece: Option<Area>) {
     let f = p.shape_at(w, x, at)
-    if s.backdrop_filter != 0 && x.node != w.s.d.html() { p.canvas.filter_below(f.outer.rect(), f.radii, w.s.effects(mut fonts, w.images, b, s.backdrop_filter, p.m.scale(), true), p.aside == b) }
+    if s.backdrop_filter != 0 && x.node != w.s.d.html() && !p.is_apart(b) { p.glass(w, mut fonts, b, s, f, 0) }
     if bend_of(w.s.c, s, x, f) is .Some(bend) { return p.bent_frame(w, mut fonts, b, s, f, bend, ground) }
     if s.box_shadow != 0 {
         let layers = w.s.c.backgrounds[s.background]
@@ -520,23 +560,30 @@ pub fn Painter.paint_ground(mut p: Painter, w: Scene, mut fonts: font.Fonts) {
 
 /// The colour and the images behind the box `b`, or behind everything.
 fn Painter.background(mut p: Painter, w: Scene, mut fonts: font.Fonts, b: BoxId, s: css.Style, f: Shape, everywhere: bool) {
-    if w.state.bare && !w.s.c.says(s, .PrintColorAdjust, "exact") { return }
     let layers = w.s.c.backgrounds[s.background]
     let n = layers.len()
+    // The colour goes as far as the lowest image.
+    let lowest: css.BoxArea = if n > 0 { layers[n - 1].clip } else { .BorderBox }
+    let local = n > 0 && layers[n - 1].local
+    let color = s.background_color
+    if w.state.bare && !w.s.c.says(s, .PrintColorAdjust, "exact") {
+        // A panel still has to cover the words behind it on paper.
+        if is_clear(color) && !has_picture(w.s.c, s) { return }
+        color = css.WHITE
+        n = 0
+    }
     // They mix with each other, but not with what is behind the box.
-    let mixes = layers.any({ l => l.blend != .Normal })
+    let mixes = n > 0 && layers.any({ l => l.blend != .Normal })
     if mixes {
         p.canvas.save()
         p.canvas.clip_rect(if everywhere { p.seen } else { f.outer.meet(p.seen) }.rect())
         p.canvas.push_layer(1.0, [])
     }
-    // The colour goes as far as the lowest image.
-    let lowest: css.BoxArea = if n > 0 { layers[n - 1].clip } else { .BorderBox }
     // A mask makes a sign of a small one, or text, and what mixes is a picture.
     let way: paint.Way = if mixes { .Keep } else if s.masked && f.outer.bottom - f.outer.top < 100.0 * s.zoom { .Sign } else if is_mask(lowest) { .Ink } else { .Ground }
     p.draws(w, way)
     // Text and borders cut out all of it together, or the colour would show around the edges of the picture on it.
-    let held = !everywhere && n > 0 && is_mask(lowest) && !is_clear(s.background_color) && layers.all({ l => l.clip == lowest && !l.local })
+    let held = !everywhere && n > 0 && is_mask(lowest) && !is_clear(color) && layers.all({ l => l.clip == lowest && !l.local })
     if held {
         let _ = p.clip_ground(w, mut fonts, b, s, f, lowest, false, false)
         p.canvas.push_layer(1.0, [])
@@ -545,11 +592,10 @@ fn Painter.background(mut p: Painter, w: Scene, mut fonts: font.Fonts, b: BoxId,
     // Nothing below this one would show but a rim around round corners, whose pixels both cover in part.
     let solid: Option<u64> = .None
     if !mixes && !everywhere && !is_mask(lowest) && radii_some(f.radii) { for i in 0..n { if solid.is_none() && p.hides_all(w, layers[i], lowest, f, s) { solid = .Some(i) } } }
-    if !is_clear(s.background_color) && solid.is_none() {
-        let local = n > 0 && layers[n - 1].local
+    if !is_clear(color) && solid.is_none() {
         if everywhere { lowest = .BorderBox }
         let (area, radii) = p.clip_ground(w, mut fonts, b, s, f, lowest, everywhere, local)
-        p.canvas.fill_rounded(area.rect(), radii, .Color(fainter(s.background_color, f.thin)))
+        p.canvas.fill_rounded(area.rect(), radii, .Color(fainter(color, f.thin)))
         if is_mask(lowest) { p.canvas.restore() }
     }
     for i in 0..n {
@@ -581,7 +627,12 @@ priv fn is_mask(which: css.BoxArea) -> bool { which is .Text | .BorderArea | .Bo
 
 /// Whether a layer of a background covers all of `which` with something that lets nothing through.
 priv fn Painter.hides_all(mut p: Painter, w: Scene, l: css.Background, which: css.BoxArea, f: Shape, s: css.Style) -> bool {
-    if l.clip != which || l.local || l.fixed { return false }
+    // A box that is all border has no room for the picture.
+    let place = match l.origin { .BorderBox => f.outer, .ContentBox => f.content, _ => f.inner }
+    if l.clip != which || l.local || l.fixed || place.right <= place.left || place.bottom <= place.top { return false }
+    // `background-size: 0 0` leaves nothing of it.
+    let (wide, high) = shown_size(w.s.c, Natural { width: 1.0, height: 1.0, ratio: 1.0 }, l.size, place.right - place.left, place.bottom - place.top)
+    if !(wide > 0.0 && high > 0.0) { return false }
     let is_bare = f.border.top + f.border.right + f.border.bottom + f.border.left == 0.0 && l.origin != .ContentBox
     let fills = l.repeat_x is .Repeat | .Round && l.repeat_y is .Repeat | .Round || is_bare && l.size is .Cover
     match l.image {
@@ -773,9 +824,11 @@ pub fn Painter.background_image(
         if aside {
             let tile = paint.Canvas.new(across.to_u32(), down.to_u32())
             let all = Area { left: 0.0, top: 0.0, right: across, bottom: down }
+            p.canvas.lend_noise(mut tile)
             std.mem.swap(mut p.canvas, mut tile)
             p.show(mut fonts, picture, size, all, all, false)
             std.mem.swap(mut p.canvas, mut tile)
+            p.canvas.lend_noise(mut tile)
             p.canvas.wishes.append_move(std.mem.take(mut tile.wishes))
             p.draw_tiles(tile.bitmap, x, y)
         } else {
@@ -1073,15 +1126,17 @@ priv fn Shape.radii_at(f: Shape, by: css.Edges<f32>) -> paint.Radii {
 }
 
 /// The regions of some sides of a border, which meet the others on the lines from the outer corners
-/// through the inner ones. At round corners those lines go on for as far as the corner does. Next to a side in `below`
-/// they have all of the corner.
+/// through the inner ones. At round corners those lines go on for as far as the corner does, but not past the inner edge of the side
+/// across from it. Next to a side in `below` they have all of the corner.
 priv fn sides_path(outer: Area, inner: Area, radii: paint.Radii, group: [bool; 4], below: [bool; 4] = [false; 4]) -> paint.Path {
     let from = [(outer.left, outer.top), (outer.right, outer.top), (outer.right, outer.bottom), (outer.left, outer.bottom)]
-    let to = [(inner.left, inner.top), (inner.right, inner.top), (inner.right, inner.bottom), (inner.left, inner.bottom)]
+    let corners = [(inner.left, inner.top), (inner.right, inner.top), (inner.right, inner.bottom), (inner.left, inner.bottom)]
+    let to = corners
     for i in 0..4u32 {
         let (dx, dy) = (to[i].0 - from[i].0, to[i].1 - from[i].1)
         if dx == 0.0 && dy == 0.0 { continue }
-        let k = (radii.x[i] / dx.abs()).min(radii.y[i] / dy.abs()).max(1.0)
+        let (wide, high) = ((corners[(i + 2) % 4].0 - from[i].0).abs(), (corners[(i + 2) % 4].1 - from[i].1).abs())
+        let k = (radii.x[i].min(wide) / dx.abs()).min(radii.y[i].min(high) / dy.abs()).max(1.0)
         to[i] = (from[i].0 + dx * k, from[i].1 + dy * k)
     }
     let out = paint.Path.new()
@@ -1134,7 +1189,7 @@ priv fn dash_sizes(dotted: bool, pen: f32) -> (f32, f32) {
 
 /// Dashes or dots along the middle of a border with round corners.
 priv fn Painter.dashed_ring(mut p: Painter, f: Shape, dotted: bool, width: f32, color: css.Color) {
-    let scale = p.device.scale().max(1.0e-6)
+    let scale = p.pixel().max(1.0e-6)
     let (dash, gap) = dash_sizes(dotted, width * scale)
     let half = scaled(f.border, 0.5)
     let middle = inset(f.outer, half)
@@ -1160,7 +1215,7 @@ priv fn Painter.dashed_side(p: Painter, mut path: paint.Path, f: Shape, dotted: 
     let (lo, hi) = if flat { (p.seen.left, p.seen.right) } else { (p.seen.top, p.seen.bottom) }
     let across = if i == 0 { f.outer.top } else if i == 1 { f.inner.right } else if i == 2 { f.inner.bottom } else { f.outer.left }
     // Counted in pixels of the screen, whatever transforms make of them.
-    let scale = p.device.scale().max(1.0e-6)
+    let scale = p.pixel().max(1.0e-6)
     let (long, pen) = ((to - from) * scale, width * scale)
     let (dash, gap) = dash_sizes(dotted, pen)
     let square = dotted && pen <= 3.0
@@ -1222,8 +1277,8 @@ priv fn repeats(from: f32, step: f32, lo: f32, hi: f32) -> Repeats {
     Repeats { start, count: ((hi - start) / step).ceil().max(0.0).min(count).to_u32(), solid: false }
 }
 
-/// Whether a box has a border on all sides.
-priv fn has_border(x: Box) -> bool { x.border.top.min(x.border.right).min(x.border.bottom).min(x.border.left) > 0.0 }
+/// Whether there is a border on all sides.
+priv fn has_border(e: css.Edges<f32>) -> bool { e.top.min(e.right).min(e.bottom).min(e.left) > 0.0 }
 
 /// The ring around what has the focus: two pixels thick, and half of it outside, except where there is a border on all sides.
 /// Then all of it is inside. One more pixel around it stands out from whatever the ring is on.
@@ -1231,7 +1286,7 @@ priv fn Painter.ring(mut p: Painter, w: Scene, b: BoxId, f: Shape, s: css.Style)
     let (x, z) = (w.s.t.boxes[b.i], s.zoom)
     // What the browser draws here has no border of its own.
     let kind = if s.appearance == .None { Kind.None } else { kind_of(w.s.d, x.node) }
-    let has_line = !(kind is .Check | .Radio | .Range) && has_border(x)
+    let has_line = !(kind is .Check | .Radio | .Range) && has_border(x.border)
     let beside = if has_line { 0.0 } else { z }
     let outer = inset(f.outer, css.all_edges(-s.outline_offset - beside))
     let radii = f.radii
@@ -1260,12 +1315,12 @@ pub fn Painter.outline(mut p: Painter, w: Scene, b: BoxId) {
     p.enter(w, w.s.seats[b.i].pane)
     let f = p.shape(w, b)
     if parts.len() > 1 || parts[0] != w.s.frame_area(b) { return p.outline_parts(parts, f.radii.x[0], s) }
-    if bend_of(w.s.c, s, w.s.t.boxes[b.i], f) is .Some(bend) { return p.bent_outline(s, bend, has_border(w.s.t.boxes[b.i])) }
+    if bend_of(w.s.c, s, w.s.t.boxes[b.i], f) is .Some(bend) { return p.bent_outline(s, bend, has_border(w.s.t.boxes[b.i].border)) }
     if s.outline_style == .Auto { return p.ring(w, b, f, s) }
     let by = s.outline_offset + s.outline_width
     // Far inside of a box it still has room for its own lines.
     let (across, down) = (by.max(s.outline_width - (f.outer.right - f.outer.left) / 2.0), by.max(s.outline_width - (f.outer.bottom - f.outer.top) / 2.0))
-    let ring = shape_of(inset(f.outer, css.Edges { top: -down, right: -across, bottom: -down, left: -across }), outer_radii(f.radii, css.all_edges(by), f.outer), css.all_edges(s.outline_width), p.m, p.device.scale())
+    let ring = shape_of(inset(f.outer, css.Edges { top: -down, right: -across, bottom: -down, left: -across }), outer_radii(f.radii, css.all_edges(by), f.outer), css.all_edges(s.outline_width), p.m, p.pixel())
     // Inside it goes along the box however wide it is.
     if !f.radii.is_shaped() { ring.inner_radii = outer_radii(f.radii, css.all_edges(s.outline_offset), f.outer) }
     p.border(ring, Sides { style: [s.outline_style; 4], color: [s.outline_color; 4] })

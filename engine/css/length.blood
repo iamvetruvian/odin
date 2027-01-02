@@ -293,10 +293,10 @@ fn Reader.unit(r: Reader, u: Unit) -> (i64, f64) fails { Bad } {
         .Vh | .Svh | .Lvh | .Dvh => height
         .Vmin | .Svmin | .Lvmin | .Dvmin => width.min(height)
         .Vmax | .Svmax | .Lvmax | .Dvmax => width.max(height)
-        .Cqw => r.room.0.to_f64() / 100.0
-        .Cqh => r.room.1.to_f64() / 100.0
-        .Cqmin => r.room.0.min(r.room.1).to_f64() / 100.0
-        .Cqmax => r.room.0.max(r.room.1).to_f64() / 100.0
+        .Cqw => r.room.0.to_f64() / 100.0 * r.zoom
+        .Cqh => r.room.1.to_f64() / 100.0 * r.zoom
+        .Cqmin => r.room.0.min(r.room.1).to_f64() / 100.0 * r.zoom
+        .Cqmax => r.room.0.max(r.room.1).to_f64() / 100.0 * r.zoom
         .Deg => return (ANGLE, 1.0)
         .Grad => return (ANGLE, 0.9)
         .Rad => return (ANGLE, 180.0 / std.f64.PI)
@@ -321,7 +321,7 @@ priv fn advance_of(x: f32, guess: f64) -> f64 { if x >= 0.0 { x.to_f64() } else 
 pub fn line_px(h: LineHeight, size: f32, m: font.Metrics) -> f32 {
     match h {
         .Px(px) => px
-        .Number(n) => (n * (size * 64.0).floor()).floor() / 64.0
+        .Number(n) => (n * (size * 64.0).floor() / 100.0).floor() / 64.0
         .Normal => if m.ascent > 0.0 { m.ascent + m.descent + m.line_gap } else { size * 1.2 }
     }
 }

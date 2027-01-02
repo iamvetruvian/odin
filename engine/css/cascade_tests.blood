@@ -39,6 +39,15 @@ test "words that every property takes work for parts of lists" {
     ] { assert seen("<div style='border-image: url(x) 5 / 6px'><p id=x style='border-image: url(y) 3 / 4px; $then'>", image) == want }
 }
 
+test "a property that goes back to its start leaves alone what is kept beside it" {
+    for (style, part, text) in [
+        ("shape-outside: circle(); shape-margin: var(--nothing)", Prop.ShapeOutside, "circle()"), ("shape-margin: 3px; shape-outside: initial", .ShapeMargin, "3px"), ("flood-color: red; mask-type: unset", .FloodColor, "rgb(255, 0, 0)"),
+        ("counter-reset: a; counter-increment: var(--nothing)", .CounterReset, "a 0"), ("counter-increment: b 2; counter-reset: inherit", .CounterIncrement, "b 2"), ("counter-increment: b 2; counter-reset: inherit", .CounterReset, "c 0"),
+        ("counter-increment: b 2; counter-increment: initial", .CounterIncrement, "none"), ("white-space: pre; text-wrap: initial", .WhiteSpace, "pre-wrap"), ("white-space: pre; white-space-collapse: initial", .WhiteSpace, "nowrap"),
+        ("white-space: nowrap; white-space: inherit", .WhiteSpace, "break-spaces"),
+    ] { assert "$style: ${seen("<div style='white-space: break-spaces; counter-reset: c'><p id=x style='$style'>", [part])}" == "$style: $text" }
+}
+
 test "a line height goes by the size that the font has in the end" {
     for size in ["inherit", "unset", "var(--nothing)", "20px"] {
         assert seen("<div style='font-size: 20px'><h1 id=x style='line-height: 1.5em; font-size: $size'>", [.FontSize, .LineHeight]) == "20px | 30px"
@@ -249,6 +258,14 @@ test "old rules for scrollbars count like the new properties" {
     assert bars == [.None, .Auto, .Thin, .Auto, .Auto, .Auto, .Thin]
     assert p.c.bar_colors(p.style("c")) == .Some((RED, TRANSPARENT)) && p.c.bar_colors(p.style("e")).is_none()
     assert p.c.bar_colors(p.style("f")) == .Some((BLUE, WHITE)) && p.c.bar_colors(p.style("g")).is_none()
+}
+
+test "scroll bars in a mix with the colour of the text go by the text of their own box" {
+    let p = paper("html\n body\n  div#a\n   p#b\n  div#c\n   p#d")
+    let _ = p.sheet("html { color: red; scrollbar-color: color-mix(in srgb, currentcolor 50%, transparent) blue } #a { color: lime } #c { color: lime; scrollbar-color: red white }")
+    p.update()
+    let bars = [if p.c.bar_colors(p.style(id)) is .Some((thumb, track)) { "${p.c.color_text(thumb)} ${p.c.color_text(track)}" } else { "" } for id in ["a", "b", "c", "d"]]
+    assert bars == ["color(srgb 0 1 0 / 0.5) rgb(0, 0, 255)", "color(srgb 0 1 0 / 0.5) rgb(0, 0, 255)", "rgb(255, 0, 0) rgb(255, 255, 255)", "rgb(255, 0, 0) rgb(255, 255, 255)"]
 }
 
 test "rules inside rules" {
@@ -595,4 +612,36 @@ test "a property of scrolling comes from the parent or starts over without the o
     let s = p.c.scrollings[p.style("i").scrolling]
     assert s.snaps == .X && s.must_snap && s.snap_at == (.Start, .Start) && s.always_stops && s.gutter == .Auto && s.bar == .Auto
     assert s.margin == Edges { bottom: 4.0, ..all_edges(2.0f32) } && s.padding.top == .Auto && s.padding.left == .Length(px(5.0))
+}
+
+test "sheets of the user are weaker than the page, stronger with !important, and hold in every tree" {
+    let p = paper("""
+        html
+          p#a
+          p#b.on
+          div#c
+        """)
+    let _ = p.sheet("p { color: blue; width: 7px !important } .on { height: 7px }")
+    p.c.add_user_sheet(mut p.d, "p { color: red; width: 1px; height: 1px } p { width: 2px !important }")
+    p.c.add_user_sheet(mut p.d, "@media (width")
+    p.c.add_user_sheet(mut p.d, "div { width: 3px }")
+    p.update()
+    assert p.style("a").color == BLUE && p.style("a").width == wide(2.0) && p.style("a").height == wide(1.0) && p.style("b").height == wide(7.0) && p.style("c").width == wide(3.0)
+    // Before anything of the page is there, and with the same rules after it.
+    let q = paper("html\n p#a")
+    q.c.add_user_sheet(mut q.d, "p { width: 2px }")
+    q.update()
+    assert q.style("a").width == wide(2.0)
+    let _ = q.sheet("p { width: 2px }")
+    q.update()
+    assert q.style("a").width == wide(2.0)
+}
+
+test "what a sheet has from elsewhere" {
+    for fine in ["", "a { color: red }", "b { background: url(data:image/png,x), url( 'DATA:,' ); filter: url(#a) }", "@media print { c { content: '@import url(x)' } }", "/* url(x) */ d { --src: 1 }"] { assert loads(fine).is_none() }
+    for (bad, what) in [
+        ("a { background: url(https://b.example/) }", "url(https://b.example/)"), ("a { background: URL( \"x\" ) }", "url(x)"), ("a { --a: u\\72l(x) }", "url(x)"), ("@IMPORT 'x';", "@import"), ("@import url(data:,a)", "@import"),
+        ("@font-face { src: url(a.woff) }", "url(a.woff)"), ("a { background: image-set('x' 1x) }", "image-set()"), ("a { background: -webkit-image-set(url(data:,) 1x) }", "-webkit-image-set()"), ("a { background: src(var(--x)) }", "src()"),
+        ("a { cursor: url(x) 1 1, auto", "url(x)"),
+    ] { assert loads(bad) == .Some(what.clone()) }
 }

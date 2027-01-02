@@ -21,6 +21,8 @@ test "the star saves a page, and a second press keeps its name and folder" {
     assert star_folders([], [Space {}], address, OTHERS) == [OTHERS, FAVOURITES, PINNED]
     assert !star_folders([], [Space {}], address, OTHERS).contains("Bookmark bar")
     assert star_folders(shelve(["[Trips/May]", "$address Walk"]), [], address, "Trips/May").contains("Trips")
+    // Each folder comes right behind the one that it is in.
+    assert star_folders(shelve(["[$BAR/Trips/May]", "[Work/Bills]", "[$BAR/Trips]", "[$BAR/Club]"]), [], address, OTHERS) == [OTHERS, "$BAR/Trips", "$BAR/Trips/May", "$BAR/Club", FAVOURITES, "Work", "Work/Bills"]
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
         with_lab(true) { mut b =>
             let (id, _) = b.pretend_tab(address)
@@ -49,6 +51,28 @@ test "legacy Bookmark bar headers migrate transparently into Bookmarks" {
     assert !all.any({ x => x.folder.starts_with("Bookmark bar") })
 }
 
+test "the windows of a profile see each other's bookmarks, and a busy disk holds nobody up" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let file = "${b.profile.own}/bookmarks"
+            assert b.set_star("https://a.example/", "A", true)
+            b.let_keep()
+            // A private window has the same ones.
+            std.sys.Fs.write_atomic(file, std.bytes.of_str("${std.sys.Fs.read_text(file) ?? ""}https://p.example/ P\n")) ?? ()
+            assert b.set_star("https://b.example/", "B", true)
+            b.let_keep()
+            assert b.profile.stars_on_way == 0 && (std.sys.Fs.read_text(file) ?? "") == "https://a.example/ A\nhttps://p.example/ P\nhttps://b.example/ B\n"
+            // One of them is still in line: nobody waits longer for it, and the file is older than what is here.
+            b.profile.stars_on_way = 1
+            let before = std.sys.Clock.now()
+            assert b.set_star("https://c.example/", "C", true) && std.sys.Clock.now() - before >= MOST_WAIT
+            std.sys.Fs.write_atomic(file, std.bytes.of_str("https://a.example/ A\n")) ?? ()
+            assert b.set_star("https://d.example/", "D", true) && b.profile.stars.len() == 5
+            b.let_keep()
+            assert b.profile.stars_on_way == 1 && (std.sys.Fs.read_text(file) ?? "").ends_with("https://b.example/ B\nhttps://c.example/ C\nhttps://d.example/ D\n")
+        }
+    } }
+}
 test "a pinned tab goes to rest when somebody closes it, and keeps its place" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
         with_lab(true) { mut b =>
@@ -123,7 +147,7 @@ priv fn bar_of(b: Browser) -> str needs { std.sys.Fs } {
     std.text.join([(if k.is_folder { "(${k.folder[BAR.len() + 1..]})" } else { "${k.folder[BAR.len()..]}:${name_of("", k.url)} ${k.title}".trim() }) for k in b.kept()], ", ")
 }
 
-test "the bar of bookmarks has what somebody puts there, as long as the tabs are above the page" {
+test "the bar of bookmarks has what somebody puts there, and with the tabs at the side that leaves them where they are" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
         with_lab(true) { mut b =>
             let (one, _) = b.pretend_tab("https://a.example/one")
@@ -134,6 +158,12 @@ test "the bar of bookmarks has what somebody puts there, as long as the tabs are
             b.pin(0, "https://z.example/z", BAR, "")
             b.pin(one, "", PINNED, "")
             assert bar_of(b) == ":two A link, :one, :z Starred"
+            // The window hears of the picture of a website once it can be read, and not before.
+            let told = b.kept_at
+            b.keep_icon("https://a.example/", "data:image/png;base64,AAAA")
+            assert b.kept_at == told
+            b.let_keep()
+            assert b.kept_at == told + 1 && [k.icon.clone() for k in b.kept()] == ["", "data:image/png;base64,AAAA", ""]
             // The tab stands for nothing, and closes like any other.
             assert b.tabs[b.tab(one) ?? 0].home == ""
             let made = b.add_folder(BAR, "https://z.example/z")
@@ -143,11 +173,27 @@ test "the bar of bookmarks has what somebody puts there, as long as the tabs are
             b.unpin("https://a.example/one", BAR, 0)
             b.unpin("$BAR/Work", "$BAR/Work", 0)
             assert bar_of(b) == ":two A link, :z Starred" && b.tabs.any({ t => t.id == one })
-            // With the tabs at the side that is where things stay.
+            // A folder goes with all that is in it, also in other folders there, and comes back the same.
+            let (work, deep) = (b.add_folder(BAR, "https://z.example/z"), "$BAR/New folder/New folder")
+            assert b.add_folder(work, "") == deep
+            for (address, into) in [("https://c.example/c", work.clone()), ("https://d.example/d", deep)] { b.pin(0, address, into, "", "", "D") }
+            let was = bar_of(b)
+            assert was.contains(":c D") && b.drop_folder(BAR) == 0 && b.drop_folder("$BAR/None") == 0 && bar_of(b) == was
+            assert b.drop_folder(work) == 2 && bar_of(b) == ":two A link, :z Starred"
+            b.set_star("https://n.example/n", "New", true)
+            b.bring_folder()
+            assert bar_of(b) == was && b.profile.is_starred("https://n.example/n")
+            assert b.drop_folder(work) == 2
             b.show_side(true)
-            assert b.kept().is_empty()
-            b.show_side(false)
-            assert b.kept().len() == 2
+            assert bar_of(b) == ":two A link, :z Starred"
+            // The same page can be a favourite, and stays that whatever becomes of it in the bar.
+            let (fave, _) = b.pretend_tab("https://f.example/f")
+            b.pin(fave, "", FAVOURITES, "")
+            b.pin(0, "https://f.example/f", BAR, "")
+            b.pin(one, "", BAR, "")
+            assert b.kept().len() == 5 && b.tabs[b.tab(fave) ?? 0].home == "https://f.example/f" && b.tabs[b.tab(one) ?? 0].home == ""
+            b.unpin("https://f.example/f", BAR, 0)
+            assert b.kept().len() == 4 && b.tabs[b.tab(fave) ?? 0].home == "https://f.example/f"
         }
     } }
 }
@@ -181,8 +227,8 @@ test "whoever updates keeps their tabs, whichever version wrote them" {
     let a = "011268747470733a2f2f612e6578616d706c652f014100008040000101"
     let b = "011268747470733a2f2f622e6578616d706c652f014200000000000100"
     let home = "1268747470733a2f2f612e6578616d706c652f"
-    // Up to 0.3.4, 0.4.0, 0.4.1, 0.7.1 and now. If the last one fails, PAST_FORMAT has to be another, and what is here now one more that is read.
-    let all = ["0102$a$b", "0202$a${home}07${b}0000", "0202$a${home}0705f02e${b}000005a01f", "0302$a${home}0705f02e${b}000005a01f", "0402$a${home}070005f02e${b}00000005a01f"]
+    // Up to 0.3.4, 0.4.0, 0.4.1, 0.7.1, 0.9.1 and now. If the last one fails, PAST_FORMAT has to be another, and what is here now one more that is read.
+    let all = ["0102$a$b", "0202$a${home}07${b}0000", "0202$a${home}0705f02e${b}000005a01f", "0302$a${home}0705f02e${b}000005a01f", "0402$a${home}070005f02e${b}00000005a01f", "0502$a${home}070005f02e0000${b}00000005a01f0000"]
     for i in 0..all.len() {
         let read = past_in(std.enc.hex_decode_vec(all[i]) ?? []) ?? []
         assert ["${t.visits[0].0} ${t.visits[0].1} ${t.visits[0].2 == 4.0} ${t.was_open} ${t.was_shown}" for t in read] == ["https://a.example/ A true true true", "https://b.example/ B false true false"]
@@ -312,7 +358,8 @@ test "whatever somebody does with tabs, folders and spaces, each tab has its pla
                     30 => b.duplicate(tab)
                     31 | 32 => b.select(tab)
                     _ => {
-                        // Another program writes the file.
+                        // Another program writes the file, once ours is there.
+                        b.let_keep()
                         let lines = [if r.below(3) == 0 { "[${folders[r.below(folders.len())]}]" } else { "https://a.example/${r.below(6)} T" } for _ in 0..r.below(9)]
                         std.sys.Fs.write_atomic("${b.profile.own}/bookmarks", std.bytes.of_str(std.text.join(lines, "\n"))) ?? ()
                         b.profile.read_stars()

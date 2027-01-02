@@ -83,7 +83,7 @@ pub fn effects_of(
         }
         let at = filter_at(d, s, n, s.strings[link])
         if at.is_some() { out.push(.Steps(steps_of(d, s, mut fonts, pictures, at, u, is_gone(d, s, at)))) }
-        else if files is .Some(all) && all.part(s, link, "filter") is .Some(file) { out.push(.Steps(steps_of(file.d, file.c, mut fonts, file.pictures, file.d.target, u, false))) }
+        else if files is .Some(all) && all.part(s, link, "filter") is .Some(file) { out.push(.Steps(steps_of(file.d, file.c, mut fonts, file.images.nodes, file.d.target, u, false))) }
     }
     out
 }
@@ -360,6 +360,9 @@ priv fn recall(kept: Vec<Kept>, key: (u64, u64), area: Area) -> Option<Made> {
     .None
 }
 
+/// What noise made so far goes to a canvas for a tile, or comes back from there: a tile is drawn anew with each picture, and pages lay grain over all they show.
+pub fn Canvas.lend_noise(mut c: Canvas, mut tile: Canvas) { std.mem.swap(mut c.kept, mut tile.kept) }
+
 priv fn nothing_made() -> Made { Made { b: new_bitmap(0, 0), linear: false } }
 
 /// How far to each side they look for what they show.
@@ -463,6 +466,8 @@ fn Steps.apply(f: Steps, move source: Bitmap, m: Matrix, mut kept: Vec<Kept>, k:
         }
         let out = x.make(move got, m, w, h, touched(m.bounds(room), all), k)
         keep_only(mut out.b, touched(m.bounds(x.part), all))
+        // What comes out is in the colours of the screen, and is kept like that: to work them out takes longer than all else in the next picture.
+        if i + 1 == n { out.turn(false) }
         // A small part of the view doesn't take the place of all of it.
         if alone[i + 2] && slow[i + 2] && (last[i + 2] > n || !alone[last[i + 2] + 1]) {
             let old = kept.find_index({ x => x.key == (key, i) })
@@ -472,9 +477,7 @@ fn Steps.apply(f: Steps, move source: Bitmap, m: Matrix, mut kept: Vec<Kept>, k:
         }
         made.push(move out)
     }
-    let out = made.try_pop() ?? nothing_made()
-    out.turn(false)
-    out.b
+    (made.try_pop() ?? nothing_made()).b
 }
 
 /// Does one step. `room` is what `feTile` repeats, and where the edges are for those that look around.

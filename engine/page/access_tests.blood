@@ -8,6 +8,8 @@ priv struct Told {
     from: Option<(u64, u32)> = .None
     /// How many items came with the last news.
     fresh: u64 = 0
+    /// How many times a link into the page led somewhere.
+    arrivals: u64 = 0
 }
 
 priv fn Told.hear(mut t: Told, mut l: Lab) {
@@ -20,6 +22,7 @@ priv fn Told.hear(mut t: Told, mut l: Lab) {
             t.caret = caret
             t.from = from
         }
+        if m is .Arrived { t.arrivals += 1 }
     }
 }
 
@@ -70,6 +73,14 @@ test "screen readers get the page as items with all of its text" {
     assert t.first("table").name == "Prices" && t.first("cell").cell == .Some(ItemCell { row: 1, column: 0, high: 1, wide: 1 }) && t.first("image").name == "A cat"
 }
 
+test "a screen reader hears what ::before and ::after show once it is seen" {
+    let (l, t) = told("<style>p::after { content: ' hint'; visibility: hidden } p.on::after { visibility: visible } div { visibility: hidden } div::before { content: 'Seen'; visibility: visible }</style><p id=a>Words</p><div>no</div>")
+    assert t.line(FIRST_ITEM) == "page\"*Seen\"(paragraph\"Words\")"
+    let _ = l.eval("a.className = 'on'")
+    t.hear(mut l)
+    assert t.line(FIRST_ITEM) == "page\"*Seen\"(paragraph\"Words hint\")"
+}
+
 test "the tags of a PDF give reading order to speech, find and copy" {
     let file = """
         %PDF-1.7
@@ -111,6 +122,29 @@ test "the tags of a PDF give reading order to speech, find and copy" {
     assert t.first("cell").cell == .Some(ItemCell { row: 1, column: 1, high: 1, wide: 1 }) && t.first("cell").name == "Thirteen"
 }
 
+test "empty paragraphs between list items do not change the count" {
+    let (_, t) = told("<ul><p></p><p></p><li>One</li><p></p><p></p><li>Two</li><p></p><p></p><li>Three</li><p></p><p></p></ul>")
+    let list = t.first("list")
+    assert list.inside.len() == 3 && list.inside.all({ id => t.at(id).role == "listitem" })
+    let (_, more) = told("<ol><p>First</p><p tabindex=0></p><li>One</li></ol>")
+    let children = more.first("list").inside
+    assert children.len() == 3 && more.at(children[0]).text == "First" && more.at(children[1]).has(FOCUSABLE)
+    let (_, words) = told("<ul>One<p></p>Two</ul>")
+    assert words.first("list").text == "One Two"
+}
+
+test "each of the radio buttons that belong together knows which one it is" {
+    let (_, t) = told("<body><input type=radio name=s><label><input type=radio name=s> Two</label><input type=radio name=other><input type=radio name=s aria-posinset=9 aria-setsize=9><input type=radio name=s aria-setsize=7>")
+    let all = [t.at(id) for id in t.items.keys() if t.at(id).role == "radio"]
+    js.sort_by(mut all, { a, b => a.id.cmp(b.id) })
+    assert std.text.join(["${x.said("posinset")}/${x.said("setsize")}" for x in all], " ") == "1/4 2/4 / 9/9 /7"
+    // Itself as well, for macOS.
+    assert std.text.join(["${x.ties.count({ y => y.0 == GOES_WITH })}" for x in all], " ") == "4 4 0 4 4" && all[0].ties.contains((GOES_WITH, all[0].id)) && all[0].ties.contains((GOES_WITH, all[4].id))
+    // To count hundreds for each of them would take long.
+    let (_, many) = told("<body>${"<input type=radio name=m>".repeat(300)}")
+    assert many.first("radio").said("setsize") == ""
+}
+
 test "screen readers hear what fields are called, what is in them and how they are" {
     let (l, t) = told("<body><label for=a>Your name</label><input id=a required value='Ada é' placeholder=Name><input type=password value=abc aria-label=Secret><input type=checkbox checked aria-describedby=d><p id=d>Why not</p>
         <select id=s aria-label=Size><option>Small<option selected>Large</select><input type=range min=1 max=5 step=2 value=3><button aria-expanded=false disabled>More</button><textarea>one\ntwo</textarea><input type=file multiple>")
@@ -118,7 +152,7 @@ test "screen readers hear what fields are called, what is in them and how they a
     assert a.name == "Your name" && a.text == "Ada é" && a.has(REQUIRED | EDITABLE | ONE_LINE | FOCUSABLE) && a.said("placeholder-text") == "Name"
     assert a.ties.len() == 1 && a.ties[0].0 == 2 && t.at(a.ties[0].1).role == "label"
     let box = t.first("checkbox")
-    assert box.has(CHECKABLE | CHECKED) && box.about == "Why not" && box.ties[0].0 == 18
+    assert box.has(CHECKABLE | CHECKED) && box.about == "Why not" && box.is_described && box.ties[0].0 == 18
     let s = t.first("combobox")
     assert s.name == "Size" && s.has(EXPANDABLE | HAS_POPUP) && t.line(s.inside[0]) == "menu\"**\"(menuitem\"Small\" menuitem\"Large\")"
     assert t.at(t.at(s.inside[0]).inside[1]).has(SELECTED)
@@ -160,6 +194,114 @@ test "a field that held up a form stays marked invalid until corrected" {
     assert !t.first("textbox").has(INVALID)
 }
 
+test "a link followed by a screen reader leaves the old caret for its destination" {
+    let (l, t) = told("<a href=#note>[1]</a><p id=more>Further reading</p><ol><li id=note>Chart of the lake</li></ol>")
+    let source = t.first("link").id
+    l.p.hear(.Access(.Select { item: source, from: 0, to: 0 }), l.now)
+    t.hear(mut l)
+    assert t.focus == source && t.caret == .Some((source, 0))
+    let _ = l.ask(.Press { key: "Enter" })
+    t.hear(mut l)
+    assert l.eval("location.hash") == "\"#note\"" && t.focus == 0
+    assert t.caret == .Some((t.first("listitem").id, 0)) && t.from.is_none() && t.arrivals == 1
+    // The next selection, even just a caret, counts again.
+    let _ = l.eval("getSelection().collapse(more.firstChild, 3)")
+    t.hear(mut l)
+    assert t.caret == .Some((t.first("paragraph").id, 3)) && t.arrivals == 1
+}
+
+test "a screen reader starts where the link into the page leads" {
+    let l = lab_with([("https://a.example/#garden", "<a href=#hill>Walks</a><h2 id=garden>Botanical <em>garden</em></h2><p>The <span id=hill>hill</span></p><div id=forest><h3>Oak</h3><h3>Beech</h3></div>")])
+    l.run(500.0)
+    l.p.hear(.Access(.Watch(true)), l.now)
+    let t = Told { items: Map.new() }
+    t.hear(mut l)
+    assert t.caret == .Some((t.first("heading").id, 0)) && t.from.is_none() && t.focus == 0 && t.arrivals == 1
+    let _ = l.eval("location.hash = 'hill'")
+    t.hear(mut l)
+    assert t.caret == .Some((t.first("paragraph").id, 4)) && l.eval("getSelection().rangeCount") == "0" && t.arrivals == 2
+    // Whoever reads on elsewhere isn't called back by a change of the text.
+    let _ = l.eval("hill.before('high ')")
+    t.hear(mut l)
+    assert t.caret == .Some((t.first("paragraph").id, 9)) && t.arrivals == 2
+    let _ = l.eval("location.hash = 'forest'")
+    t.hear(mut l)
+    let _ = l.eval("forest.firstChild.hidden = true")
+    t.hear(mut l)
+    // As in Chrome, a section at its own start, not a character somewhere in the page.
+    assert t.first("generic").said("id") == "forest" && t.caret == .Some((t.first("generic").id, 0))
+    let _ = l.eval("forest.hidden = true")
+    t.hear(mut l)
+    assert t.caret.is_none()
+}
+
+test "the reader finds the caret on entering an untouched text area" {
+    let (l, t) = told("<label>Text:<br><textarea rows=4></textarea></label><button>Send</button>")
+    let field = t.first("textbox")
+    assert field.has(MANY_LINES) && t.caret.is_none()
+    let _ = l.ask(.Press { key: "Tab" })
+    t.hear(mut l)
+    assert t.focus == field.id && t.from.is_none()
+    assert t.caret == .Some((field.id, 0))
+    let _ = l.ask(.Press { key: "Tab" })
+    t.hear(mut l)
+    assert t.focus == t.first("button").id && t.caret.is_none()
+}
+
+test "the reader moving the caret into a field gives it focus and Tab goes on from there" {
+    let (l, t) = told("<input id=day value=Sun onfocus='this.setSelectionRange(1,2)'><button>Next</button>")
+    let field = t.first("textbox").id
+    l.p.hear(.Access(.Select { item: field, from: 0, to: 0 }), l.now)
+    t.hear(mut l)
+    assert t.focus == field
+    assert l.eval("day.selectionStart + ',' + day.selectionEnd") == "\"1,2\""
+    let _ = l.ask(.Press { key: "Tab" })
+    t.hear(mut l)
+    assert t.focus == t.first("button").id
+}
+
+test "the caret of a hidden field does not go back to the button that opened it" {
+    let (l, t) = told("<body><div id=place><button id=add>Add</button><div id=sheet role=dialog><input id=street value=North></div></div>")
+    let _ = l.eval("location.hash = 'place'")
+    t.hear(mut l)
+    let _ = l.eval("street.focus(); street.setSelectionRange(1,1)")
+    t.hear(mut l)
+    assert t.caret == .Some((t.first("textbox").id, 1))
+    let _ = l.eval("sheet.hidden = true; add.focus()")
+    t.hear(mut l)
+    assert t.focus == t.first("button").id
+    assert t.caret.is_none()
+}
+
+test "a link that stays in the page says which item it leads to" {
+    let (_, t) = told("<p><a href=#h>a</a> <a href=#b>b</a> <a href=#c%20d>c</a> <a href=#d>d</a> <a href=#none>e</a> <a href=/other#h>f</a> <a href=#g>g</a></p><h2 id=h>Heading</h2><p>Some <b id=b>words</b></p><a name='c d'></a><h3>Behind</h3>
+        <p id=d hidden>no</p><div id=g><div><h4>Deep</h4></div><p>Text</p></div>")
+    let said: Vec<str> = []
+    for x in t.items.values_view() { if x.role == "link" { said.push("${x.text}: ${std.text.join([t.line(to) for (tie, to) in x.ties if tie == LEADS_TO], " ")}") } }
+    said.sort()
+    assert std.text.join(said, "\n") == "a: heading\"Heading\"\nb: paragraph\"Some words\"\nc: heading\"Behind\"\nd: \ne: \nf: \ng: heading\"Deep\""
+}
+
+test "a reader hears words in capitals where a line breaks within a letter" {
+    let (l, t) = told("<p id=a style='width: 1px; line-break: anywhere; text-transform: uppercase'>aß ﬁb</p>")
+    assert t.first("paragraph").text == "ASS FIB"
+    let _ = l.eval("getSelection().setBaseAndExtent(a.firstChild, 2, a.firstChild, 4)")
+    t.hear(mut l)
+    assert t.from == .Some((t.first("paragraph").id, 3)) && t.caret == .Some((t.first("paragraph").id, 6))
+}
+
+test "odd links of a hostile page into itself are read safely" {
+    let long = "x".repeat(3000)
+    let (l, t) = told("<a href=#a>one</a><a href=#%00>nil</a><a href=#$long>long</a><a name=a></a><h2 id=after>After</h2><a href=#>empty</a><a href=#%zz>bad</a>")
+    let one = t.first("link")
+    assert one.ties.any({ x => x.0 == LEADS_TO && t.at(x.1).role == "heading" && t.at(x.1).text == "After" })
+    for hash in ["a", "%00", long.clone(), "", "%zz", "after"] {
+        let _ = l.eval("location.hash = '$hash'")
+        t.hear(mut l)
+    }
+    assert t.arrivals > 0
+}
+
 test "the page caret crosses a link, opens it with Enter and tells a screen reader where the selection ends" {
     // What marks up to the end of a line.
     for (mac, last, held) in [(false, "End", SHIFT), (true, "ArrowRight", SHIFT | META)] {
@@ -189,6 +331,14 @@ test "the first text can already be a link when F7 is pressed" {
     assert t.caret == .Some((t.first("link").id, 0))
     let _ = l.ask(.Press { key: "Enter" })
     assert l.eval("window.hit") == "1"
+}
+
+test "F7 puts the caret where somebody is reading" {
+    let (l, t) = told("<p>one</p><p style='margin-top: 2000px'>two</p>")
+    let _ = l.eval("scrollTo(0, 1900)")
+    l.p.hear(.Resize(View { caret_browsing: true, ..l.p.view }), l.now)
+    t.hear(mut l)
+    assert l.eval("getSelection().focusNode.data + (scrollY > 1000)") == "\"twotrue\""
 }
 
 test "the page caret moves a screen at a time but leaves fields alone" {
@@ -316,6 +466,28 @@ test "a search field with a list of suggestions is a combo box, but a broken ref
     assert t.first("searchbox").has(FOCUSABLE) && t.first("textbox").has(FOCUSABLE) && !t.first("textbox").has(SUGGESTS)
 }
 
+test "the reader follows the matching suggestions of a field without taking them for its text" {
+    let (l, t) = told("<label>With a list: <input list=names></label><datalist id=names><option>abacus<option disabled>absent<option>abbey<option>lemon</datalist>")
+    let field = t.first("combobox").id
+    assert !t.at(field).has(EXPANDED) && t.first("listbox").id == 0
+    for key in ["Tab", "a", "b"] { let _ = l.ask(.Press { key: key.clone() }) }
+    t.hear(mut l)
+    assert t.focus == field && t.at(field).text == "ab"
+    let list = t.first("listbox")
+    assert t.at(field).has(EXPANDED) && list.inside.len() == 2
+    assert t.at(field).ties.contains((3u32, list.id)) && list.name == "Suggestions"
+    for (i, name) in [(0u64, "abacus"), (1, "abbey")] {
+        let _ = l.ask(.Press { key: "ArrowDown" })
+        t.hear(mut l)
+        let row = t.at(t.focus)
+        assert t.focus == list.inside[i] && row.role == "option" && row.name == name && row.has(SELECTED)
+        assert row.said("posinset") == "${i + 1}" && row.said("setsize") == "2" && t.at(field).text == "ab"
+    }
+    let _ = l.ask(.Press { key: "Enter" })
+    t.hear(mut l)
+    assert t.focus == field && t.at(field).text == "abbey" && !t.at(field).has(EXPANDED) && t.first("listbox").id == 0
+}
+
 test "only a named aside in a section is a landmark, but any aside in main is" {
     let (l, t) = told("<main><article><div><aside>Note</aside></div><aside title='Sources'>Links</aside></article>
         <section title='Weather'><aside>Note</aside><aside aria-label='Charts' title='About'>Maps</aside></section>
@@ -369,6 +541,33 @@ test "the first supported role wins unless it needs a name or would hide a contr
     assert t.line(FIRST_ITEM).split("heading").len() == 2
 }
 
+test "a spacer in a reply and tables around a letter are not tables of data" {
+    for html in [
+        "<table><tr><td width=30></td><td><a href='/'>West</a></td><td><p>We sail at noon.</p></td></tr></table>",
+        "<table><tr><td><img width=30 height=1 alt=''></td><td><a href='/'>West</a></td><td><p>We sail at noon.</p></td></tr></table>",
+        "<table width=600 border=0><tr><td><table><tr><td><a href='/'>West</a></td></tr></table></td></tr>
+            <tr><td><table><tr><td><p>We sail at noon.</p></td></tr></table></td></tr></table>",
+    ] {
+        let (_, t) = told(html)
+        assert t.first("table").id == 0 && t.first("row").id == 0 && t.first("cell").id == 0
+        assert t.first("link").name == "West" && t.first("paragraph").text == "We sail at noon."
+    }
+    // A small table of figures or a calendar may have no headings either.
+    for html in [
+        "<table><tr><td>Port</td><td>8:30</td></tr></table>",
+        "<table><tr><td></td><td>8:30</td></tr></table>",
+        "<table><tr><td width=30></td><td>1</td></tr><tr><td>2</td><td>3</td></tr></table>",
+        "<table role=table><tr><td width=30></td><td>2</td></tr></table>",
+        "<table><caption>Seats</caption><tr><td width=30></td><td>2</td></tr></table>",
+        "<table><tr><td width=30></td><th>Seats</th></tr></table>",
+        "<table><tr><td width=30></td><td colspan=2>Seats</td></tr></table>",
+        "<table><tr><td width=30></td><td role=cell>Seats</td></tr></table>",
+    ] {
+        let (_, t) = told(html)
+        assert t.first("table").id != 0 && t.first("cell").cell.is_some()
+    }
+}
+
 test "tables and fields take the first visible caption or legend, not the title or the cells" {
     let (l, t) = told("<table title='List'><caption hidden>Wrong</caption><caption>Rates</caption><tr title=Today><td>12</td></tr></table>
         <fieldset><legend aria-hidden=true>Hide</legend><legend>Size</legend></fieldset><select><optgroup id=g label=Large><option>L</option></optgroup></select>
@@ -376,6 +575,15 @@ test "tables and fields take the first visible caption or legend, not the title 
     assert t.first("table").name == "Rates" && t.first("table").about == "List" && t.first("row").name == "Today"
     assert t.first("group").name == "Size" && l.p.label_of(l.p.dom.by_id("g", dom.DOCUMENT)) == "Large"
     assert l.p.label_of(l.p.dom.by_id("a", dom.DOCUMENT)) == ""
+}
+
+test "the text of a table caption includes the words in a box of their own" {
+    for style in ["position:absolute;width:1px;height:1px;overflow:hidden", "display:block"] {
+        let (_, t) = told("<table><caption><span style='$style'>Cedar</span> North</caption><tr><th>Season</th><th>Fare</th></tr></table>")
+        assert t.first("caption").text == "Cedar North"
+    }
+    let (_, t) = told("<table><caption><a style='display:block' href='/'>Fir</a> South</caption><tr><td>12</td></tr></table>")
+    assert t.first("caption").inside == [t.first("link").id] && t.first("link").name == "Fir"
 }
 
 test "a lone picture without alt or title can use its figure caption" {
@@ -404,6 +612,12 @@ test "a listbox contributes its selection and a referenced checkbox its native l
     assert t.first("button").name == "Flash three times Daily"
 }
 
+test "the check box named by its tree item does not repeat the name in it" {
+    let (_, t) = told("<div role=tree><div role=treeitem id=t><span role=checkbox aria-checked=false aria-labelledby=t></span><span>Forest</span></div></div>")
+    assert t.first("checkbox").name == "Forest"
+    assert t.first("treeitem").name == "Forest"
+}
+
 test "nested list and tree items report their level through wrappers" {
     let (l, t) = told("<ul><li id=a>One<div><ol><li id=b>Two</li></ol></div></li><li id=c>Three</li></ul>
         <div role=tree><div role=treeitem id=d>Four<div role=group><div id=e role=treeitem>Five</div></div></div></div>
@@ -417,7 +631,7 @@ test "nested list and tree items report their level through wrappers" {
 test "the title can describe a labelled picture even when the words match" {
     let (_, t) = told("<img alt=Map title=Map><a href='/' aria-label=Home title=Home></a><input title=Search><div tabindex=0 title=Hint>Text</div>")
     assert t.first("image").about == "Map" && t.first("link").about == "Home" && t.first("textbox").about == ""
-    assert t.first("generic").name == "" && t.first("generic").about == "Hint"
+    assert t.first("generic").name == "" && t.first("generic").about == "Hint" && !t.first("generic").is_described
 }
 
 test "the reader hears the warning when a dialog gives a wrapper the focus" {
@@ -433,6 +647,31 @@ test "the reader hears the warning when a dialog gives a wrapper the focus" {
     let _ = l.eval("back.focus()")
     t.hear(mut l)
     assert t.at(id).name == ""
+}
+
+test "on Windows what is in a dialog right in the page is in a group, which NVDA needs to say what it asks" {
+    let (l, t) = told("<body style='margin:0; font: 16px/20px monospace'><p>Text</p><div><div role=dialog id=d aria-label='Delete it?' aria-live=polite hidden style='position:fixed; top:0'>For good.<button>No</button></div></div><main><div role=alertdialog id=e hidden>Sure?</div><div role=dialog aria-modal=true id=m hidden>Gone.<button>Yes</button></div></main>")
+    for (on, script, want) in [
+        (false, "d.hidden = false", "page\"***\"(paragraph\"Text\" dialog\"For good.*\"(button\"No\") main)"),
+        (true, "d.hidden = true; d.hidden = false", "page\"***\"(paragraph\"Text\" dialog\"*\"(generic\"For good.*\"(button\"No\")) main)"),
+        // Something around it is enough for NVDA.
+        (true, "e.hidden = false", "page\"***\"(paragraph\"Text\" dialog\"*\"(generic\"For good.*\"(button\"No\")) main\"*\"(alertdialog\"Sure?\"))"),
+        // But then it says that again at each Tab, so a modal one comes out of there.
+        (true, "e.hidden = true; m.hidden = false", "page\"****\"(paragraph\"Text\" dialog\"*\"(generic\"For good.*\"(button\"No\")) main dialog\"*\"(generic\"Gone.*\"(button\"Yes\")))"),
+        (false, "m.hidden = true; m.hidden = false; d.hidden = true; d.hidden = false", "page\"***\"(paragraph\"Text\" dialog\"For good.*\"(button\"No\") main\"*\"(dialog\"Gone.*\"(button\"Yes\")))"),
+        (true, "m.hidden = true; d.hidden = true; d.hidden = false", "page\"***\"(paragraph\"Text\" dialog\"*\"(generic\"For good.*\"(button\"No\")) main)"),
+    ] {
+        l.p.view.windows = on
+        let _ = l.eval(script)
+        t.hear(mut l)
+        assert t.line(FIRST_ITEM) == want
+    }
+    let all = t.first("generic")
+    assert all.said("roledescription") == "dialog" && all.said("container-live") == "polite" && all.said("live") == "" && t.first("dialog").said("live") == "polite"
+    // Its letters are found there.
+    l.p.hear(.Access(.At { ask: 1, x: 2.0, y: 5.0 }), l.now)
+    l.run(100.0)
+    assert l.told.any({ m => m is .There { item, letter: .Some(0), .. } && item == all.id })
 }
 
 test "a visible SVG picture has an item and its desc describes it" {
@@ -478,12 +717,27 @@ test "the choices in a disabled select are not enabled, and use their displayed 
 test "the native structure is the same for WebDriver and screen readers" {
     let (l, t) = told("<address id=a>Here</address><hgroup id=g><h2>Title</h2></hgroup><dl><dt id=b>Term</dt><dd id=c>Meaning</dd></dl>
         <dir id=d><div><li id=i>Wrapped</li></div></dir><ul role=none><li id=e>Plain</li></ul><li id=f>Alone</li>
-        <table><tr><th id=h>Row</th><td id=k>Value</td></tr><tr><th id=j scope=COL>Column</th><td>Other</td></tr></table>")
+        <table><tr><th id=h>Row</th><td id=k>Value</td></tr><tr><th id=j scope=COL><button>Date</button></th><td>Other</td></tr>
+        <tr><th id=m role=none>Plain</th><th id=n aria-label=Cost>Price</th></tr></table><table role=none><tr><th id=o>Layout</th></tr></table>")
     for (id, role) in [("a", "group"), ("g", "group"), ("b", "term"), ("c", "definition"), ("d", "list"), ("i", "listitem"), ("h", "rowheader"), ("j", "columnheader"), ("k", "cell")] {
         let n = l.p.dom.by_id(id, dom.DOCUMENT)
         assert structure_role(l.p, n) == role && t.at(item_of(l.p.dom, n)).role == role
     }
+    assert t.first("rowheader").name == "Row" && t.first("columnheader").name == "Date"
+    for (id, name) in [("h", "Row"), ("j", "Date"), ("m", ""), ("n", "Cost"), ("o", "")] { assert l.p.label_of(l.p.dom.by_id(id, dom.DOCUMENT)) == name }
     for id in ["e", "f"] { assert structure_role(l.p, l.p.dom.by_id(id, dom.DOCUMENT)) == "" }
+}
+
+test "cells that take clicks keep their place and their heading" {
+    let (l, t) = told("<table role=grid><tr><th scope=col aria-label=Wednesday onclick='day = 1'>W<th style='cursor:pointer'>Thursday
+        <tr><td draggable=true>30<td role=button onclick='day = 2'>31</table>")
+    let head = t.first("columnheader")
+    assert head.name == "Wednesday" && head.cell == .Some(ItemCell { row: 0, column: 0, high: 1, wide: 1 }) && head.said("clickable") == "true"
+    assert t.at(t.first("row").inside[1]).name == "Thursday" && t.first("button").name == "31"
+    assert t.first("cell").cell == .Some(ItemCell { row: 1, column: 0, high: 1, wide: 1 }) && t.first("cell").said("clickable") == "true"
+    l.p.hear(.Access(.Press(head.id)), l.now)
+    l.run(200.0)
+    assert l.eval("day") == "1"
 }
 
 test "the label of an output belongs to the status it names" {

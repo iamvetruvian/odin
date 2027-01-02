@@ -13,7 +13,7 @@ priv fn bit(x: ValidityProp) -> u16 { 1u16 << ValidityProp.index(x).to_u16() }
 /// Whether anyone checks the control at all: `el.willValidate`.
 pub fn will_validate(d: dom.Dom, n: dom.NodeId) -> bool {
     match d.nodes[n.i].tag {
-        .Input => if d.input_type(n) is .Hidden | .Reset | .Button || d.has_attr(n, "readonly") { return false }
+        .Input => if d.input_type(n) is .Hidden | .Reset | .Button | .Image || d.has_attr(n, "readonly") { return false }
         .Textarea => if d.has_attr(n, "readonly") { return false }
         .Button => if d.attr_or_empty(n, "type").ascii_lower_str() is "button" | "reset" { return false }
         .Select => {}
@@ -47,7 +47,7 @@ pub fn check_patterns(mut p: page.Page) {
         if p.dom.controls[c].fit_for == asked { continue }
         p.dom.controls[c].fit_for = move asked
         let unfit = !parts.all({ x => fits_pattern(mut p, pattern, x) })
-        if std.mem.replace(mut p.dom.controls[c].unfit, unfit) != unfit { p.dom.touch(n, .All) }
+        if std.mem.replace(mut p.dom.controls[c].unfit, unfit) != unfit { p.dom.touch(n, .Own) }
     }
     p.dom.patterned = p.dom.content_version
 }
@@ -93,7 +93,7 @@ pub fn problems(d: dom.Dom, n: dom.NodeId) -> u16 {
         let (is_below, is_above) = is_outside(kind, l, x)
         if is_below { out |= bit(.RangeUnderflow) }
         if is_above { out |= bit(.RangeOverflow) }
-        if l.step is .Some(step) && l.at(((x - l.base) / step).round()) != x { out |= bit(.StepMismatch) }
+        if !l.fits(x) { out |= bit(.StepMismatch) }
     }
     out
 }

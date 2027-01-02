@@ -4,6 +4,7 @@ A web browser written from scratch in [Blood](https://blood-lang.org), for Linux
 
 ## Rules
 
+- **STRICT PERMANENT RULE — Never run tests or `blood` commands locally on this host.** Due to host hardware limitations, NEVER execute `blood check`, `blood lint`, `blood test`, `blood build`, `blood bench`, `harness.self_tests`, or `./odin` locally — regardless of how small or isolated the change is. Per-phase and local verification must use **static checks only** (diff, signature, enum, and ownership inspection; `python3 tools/rebrand.py --check-idempotent`; `python3 tools/rebrand_check.py`; `python3 harness/verify.py --suite s13_brand_audit`; `python3 harness/verify.py --suite s03_kept_guard`; `python3 harness/verify.py --tier A --suite s14_devtools`; `python3 -m py_compile`; and YAML / CI partition / `ast.parse` checks). **All builds, checks, and tests run exclusively in GitHub Actions CI** after committing and pushing completed work directly to `main`.
 - **Nothing from another browser.** Don't copy, translate or link code from Blink, WebKit, Gecko, Servo, V8, SpiderMonkey, JavaScriptCore, QuickJS or any other engine, or from Skia, FreeType or HarfBuzz. Write from the standards (WHATWG, W3C, ECMA-262, OpenType). Blood's own `std` and packages are fine. What you remember of such code counts, too: if you know a rule or a number from there, leave it out and measure what pages and pictures show. A measured rule says where its script or its table is.
 - **`engine` stays `caps: []`.** It gets bytes in and gives messages out. If it needs something from outside, add a message to `engine/page/protocol.blood`.
 - **The browser process trusts no page.** Check every `page.Out` as if an attacker wrote it. Enforce origins, CORS and cookies there, never in the page.
@@ -31,7 +32,7 @@ A web browser written from scratch in [Blood](https://blood-lang.org), for Linux
 | `engine/web/` | `web` | What scripts see of the page: `document`, events, `fetch` |
 | `engine/page/` | `page` | One page as a whole, its event loop, and the protocol with the browser |
 | `access/` | `odin.access` | The window and its pages for screen readers, over D-Bus |
-| `ui/` | `odin.ui` | Tabs, menus and Settings (a tab without an address). For a checkbox follow `name="places"` in `interface.blood` through `describe_settings` and `change_setting` in `shell.blood`. Test it with `settings_shown` in `ui_tests.blood` |
+| `ui/` | `odin.ui` | Tabs, menus and Settings (a tab without an address). For a checkbox follow `name="places"` in `interface.blood` through `describe_settings` and `change_setting` in `shell.blood`. Test it with `settings_shown` in `ui_tests.blood`. How all of it looks and moves: `.agents/skills/interface/SKILL.md` |
 | `cocoa/` | `cocoa` | The windows on macOS: AppKit, in a process of its own that decides nothing. `window/desk.blood` does |
 | `user32/` | `user32` | The same on Windows: USER32 and its neighbours |
 | `desk/` | `desk` | What the two of them say to each other |
@@ -51,20 +52,33 @@ A web browser written from scratch in [Blood](https://blood-lang.org), for Linux
 
 ## Commands
 
-[Build the browser](README.md#build). Leave out `--lto thin` for a quicker build and a slower browser.
+**All builds, checks, and tests run exclusively in GitHub Actions CI** (after committing and pushing completed work directly to `main`). Never run `blood check`, `blood lint`, `blood test`, `blood build`, `blood bench`, `harness.self_tests`, or `./odin` locally on this host.
 
-Test the folder you changed, for example `blood test engine/css`. For just the test of the `h1` rule in `engine/css/defaults.blood`, run `blood test engine/css -k "elements look the way everybody expects"`.
+Run these static checks locally before pushing:
 
-Before you call work done, run all three. Lint can exit with 1 for warnings. Take its advice when it is right.
+    python3 tools/rebrand.py --check-idempotent
+    python3 tools/rebrand_check.py
+    python3 harness/verify.py --suite s03_kept_guard
+    python3 harness/verify.py --suite s13_brand_audit
+    python3 harness/verify.py --tier A --suite s14_devtools
 
-    blood check
-    blood lint
-    blood test
+CI executes `blood check`, `blood lint` / harness suites, `blood test` across all shards (for targeted local docs reference only: `blood test engine/css -k "<name>"` in CI), and `blood build odin.main -o ./odin` ([Build the browser](README.md#build)). Leave out `--lto thin` for a quicker build and a slower browser.
+
+### CI & wiring new tests
+
+Details and shard counts live in `.github/workflows/ci.yml` and `harness/README.md`.
+
+- Put new tests in dedicated `*_tests.blood` files — never inline in widely imported production `.blood` files.
+- Never pass non-test production `.blood` file paths to `blood test` in CI: Blood `0.0.26` widens them to sibling `*_tests.blood` + 1-hop callers across the workspace, and warm cache hits lift the 500-test cap. Use directory targets, pure `*_tests.blood` lists, or exact `<namespace>.<test name>` targets (`engine-page-inline`, `engine-page-lab-a`, `engine-page-lab-b`).
+- Keep the 6 disjoint `engine/page` shards (`tests-a`, `tests-b`, `inline`, `lab-a`, `lab-b`, `devtools` — 67 files / 1,341 tests) and the remaining 12 directory-target shards (`engine-web-layout`, `engine-css-font`, `engine-js`, `net-fido`, `processes-system-sound`, `browser`, `profile-adblock-agent-driver`, `vulkan`, `plugin`, `engine-other`, `ui-devtools`, `access-desk-user32-window`) gap-free with `BLOOD_JOBS: 1`, `timeout-minutes: 60`, and `--timeout 90`.
+- Keep the runner SDK cleanup + dynamic swap block (`8192 MB` `/mnt` reserve, `16G` cap, `vm.swappiness=10`) on every `check`, `test`, and `build-dev` job, and keep `shell: bash .github/room.sh {0}` on `blood check` (`13G` `MemoryMax`).
+- Before pushing `.github/workflows/ci.yml` edits, verify statically with `yaml.safe_load`, zero-overlap/zero-gap shard coverage over all `.blood` files on disk matching `^test "` (tracked + untracked), `ast.parse` on inline Python selectors, and `python3 tools/rebrand_check.py`. Never run `blood` locally.
 
 ## Blood, as we learned it
 
 - The payload of an enum can't be changed in place. Keep state that changes in a struct field, or in a pool that a `Copy` enum names by number (`js.Kind`, `js.Pool`).
 - `match` and `is` bind views. Copy what you need out of a `view` before you change its owner: `.clone()`, `.to_owned()` for `view str`. Matching on a `Copy` enum has no such problem.
+- An `if`, a `match` or a `??` that hands on one of two lists, texts or the like copies it, without a word: `f(if a { x.these } else { x.those })`, and `let v = if ..` as well. In a loop that is the square of the time. `let v: view T = if ..` lends, and so does a function that gives a `view`.
 - A `for` only lends its elements. What a struct, a pair or a list keeps of one needs `.clone()`, or a loop over something that is given away: `for x in move files()`, `for (name, n) in move std.mem.take(mut waiting)`. A list that is written out in the loop can't be.
 - `priv fn Type.method` is visible in its own file only. A free `priv fn` is visible in the whole namespace of the package.
 - `second_class_closure` in a function that stores no closure: it has a whole page as a local of its own (`for a in mut pages`) and a closure as well, and the compiler looks at 4,096 types at the most. Go by index there.
@@ -77,3 +91,4 @@ Before you call work done, run all three. Lint can exit with 1 for warnings. Tak
 - `if std.os.target() is .MacOs { .. }`, written out like that, keeps calls that only one system has out of builds for the others. `std.os.macos()` doesn't, and is for values.
 - A value is gone right after its last use, even while C still has its address. Pass C the value itself, or use it once more after the call: `at_words` in `system/win32.blood`.
 - Integer arithmetic traps on overflow, `a - b` on unsigned numbers included. Mark hashing and bit tricks `@overflow(wrap)`.
+- On Wayland, memory that a desktop has a buffer of stays as it is until that buffer is gone. Plasma since 6.7 holds on to the very pages of each one that begins at a whole page, so after `MADV_REMOVE` it shows the old ones for good. Take new memory and a new buffer.

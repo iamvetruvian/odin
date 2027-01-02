@@ -5,9 +5,10 @@ makes a list of the functions that a start with a window runs and, below an empt
 
     tools/train.py [FOLDER]
 
-Needs blood, clang, llvm-profdata of the same version, the network, and on Linux a desktop: `xvfb-run tools/train.py` where there is none. A function that
-changed later is built as if there were no profile, so a new one is worth it only now and then, and a compiler of another version may not know what to do
-with it.
+Needs blood, clang, llvm-profdata of the same version, the network, and on Linux an X11 and a Wayland desktop, as a window has functions of its own for each.
+Where there are none: `weston --backend=headless --socket=wayland-9 &` and then `WAYLAND_DISPLAY=wayland-9 xvfb-run tools/train.py`. A function that
+changed later is built as if there were no profile, so a new one is the last thing before a release: with one of its very source 0.7.3 was 1 % quicker in
+Speedometer than with that of an hour before. A compiler of another version may not know what to do with it.
 """
 import argparse
 import lzma
@@ -20,6 +21,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+import pack
 
 HERE = pathlib.Path(__file__).resolve().parent.parent
 # A page that is locked in can't write down what it counted, nor one that is stopped before its end, nor a browser that leaves at once. So these
@@ -40,7 +43,9 @@ store.steampowered.com docs.python.org/3/library/functions.html'''.split()
 
 # These paint and unpack all the time beside a page, some of it more often than anything else runs. What they counted is divided by so much, or clang
 # would take what scripts, styles and layout do for something that hardly happens, and make it small instead of quick.
-LESS = {'engine_gl': 20, 'engine_media': 5, 'engine_wasm': 5}
+LESS = {'engine_gl': 20, 'engine_media': 5}
+# Of the many steps of its loop websites take a few, and clang moves the others away. Without a word about them programs run 6 to 25 % quicker on x86-64, and 2 to 3 % slower on ARM.
+UNSAID = 'engine_wasm'
 
 
 def main():
@@ -48,8 +53,9 @@ def main():
     options.add_argument('folder', nargs='?', default='.')
     out = pathlib.Path(options.parse_args().folder).resolve() / f'odin-{platform.system()}-{platform.machine()}.profdata.xz'.lower()
     out.parent.mkdir(parents=True, exist_ok=True)
-    if platform.system() == 'Linux' and not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
-        sys.exit('There is no desktop for a window: xvfb-run tools/train.py')
+    desks = ['DISPLAY', 'WAYLAND_DISPLAY'] if platform.system() == 'Linux' else []
+    if not all(map(os.environ.get, desks)):
+        sys.exit('A window needs both an X11 and a Wayland desktop: tools/train.py --help')
     beside = pathlib.Path(shutil.which('clang')).resolve().parent / 'llvm-profdata'
     merge = beside if beside.exists() else shutil.which('llvm-profdata') or sys.exit(f'There is no llvm-profdata, neither {beside} nor in the PATH')
     with tempfile.TemporaryDirectory() as folder:
@@ -60,8 +66,9 @@ def main():
             if text.count(old) != 1:
                 sys.exit(f'{name} no longer has {old.strip()} once: change tools/train.py as well')
             (source / name).write_text(text.replace(old, new))
-        subprocess.run(['blood', 'build', 'odin.main', '--lto', 'thin', '--pgo', f'generate={counts}', '-o', odin], check=True, cwd=source)
-        names = in_window(odin, counts, merge) if platform.system() == 'Linux' else []
+        with pack.scripts_compiled(source):
+            subprocess.run(['blood', 'build', 'odin.main', '--lto', 'thin', '--pgo', f'generate={counts}', '-o', odin], check=True, cwd=source)
+        names = [name for desk in desks for name in in_window(odin, counts, merge, desk)]
 
         def train(url, *then, seconds):
             """Answers what the browser said"""
@@ -88,19 +95,21 @@ def main():
             sys.exit(f'What Speedometer did is not in the profile: {said}')
         for site in WEBSITES:
             train(f'https://{site}', *'then wait 4000 then scroll down then scroll down then screenshot'.split(), f'{folder}/page.png', seconds=60)
-        thin(merge, merged())
-        out.write_bytes(lzma.compress(pathlib.Path(folder, 'profile').read_bytes(), preset=9))
+        profile = merged()
+        ever = {*ran(merge, profile)}
+        thin(merge, profile)
+        out.write_bytes(lzma.compress(profile.read_bytes(), preset=9))
         if platform.system() == 'Linux':
-            order = '\n'.join([*sorted({*names}), '', *sorted({*ran(merge, f'{folder}/profile')} - {*names}), ''])
+            order = '\n'.join([*sorted({*names}), '', *sorted(ever - {*names}), ''])
             out.with_name(out.name.replace('.profdata.', '.order.')).write_bytes(lzma.compress(order.encode(), preset=9))
     print(f'{out}: {out.stat().st_size / 1e6:.1f} MB')
 
 
 def thin(merge, profile):
-    """Divides the counts of `LESS`. What ran once stays something that ran."""
+    """Divides the counts of `LESS`, where what ran once stays something that ran, and leaves out `UNSAID`."""
     text = profile.with_name('text')
     subprocess.run([merge, 'merge', '--text', '-o', text, profile], check=True)
-    functions = text.read_text(errors='surrogateescape').split('\n\n')
+    functions = [x for x in text.read_text(errors='surrogateescape').split('\n\n') if f'${UNSAID}.' not in x.split('# Func Hash:')[0]]
     for i, function in enumerate(functions):
         by = next((by for part, by in LESS.items() if f'${part}.' in function.split('# Func Hash:')[0]), 1)
         less = lambda n: str(max(int(n[0]) // by, min(int(n[0]), 1)))
@@ -118,11 +127,12 @@ def ran(merge, profile):
     return [name.split(';')[-1] for name in re.findall(r'^  (\S.*):$', said, re.M)]
 
 
-def in_window(odin, counts, merge):
-    """The functions that a start with a window runs, which the websites go without. Their counts stay out of the profile, or clang would make them small,
-    as if they ran seldom."""
+def in_window(odin, counts, merge, desk):
+    """The functions that a start with a window on this desktop runs, which the websites go without. Their counts stay out of the profile, or clang would
+    make them small, as if they ran seldom."""
+    alone = {name: value for name, value in os.environ.items() if name == desk or not name.endswith('DISPLAY')}
     for _ in range(3):
-        window = subprocess.Popen([odin, '--session', 'window', f'https://{WEBSITES[0]}'], restore_signals=False)
+        window = subprocess.Popen([odin, '--session', 'window', f'https://{WEBSITES[0]}'], restore_signals=False, env=alone)
         time.sleep(20)
         # Whoever asks a browser that isn't there gets one without a window.
         if window.poll() is not None:

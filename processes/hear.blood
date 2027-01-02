@@ -5,6 +5,12 @@ fn Browser.obey(mut b: Browser, number: u32, move x: Letter) needs { Machine } {
     let i = b.page(number) ?? return
     if b.pages[i].in_parts.size != 0 && !(x.message is .SavePart { at, .. } && at != 0) { b.pages[i].in_parts = InParts {} }
     if x.message is .WantsSheet { return b.stand(number) }
+    if b.pages[i].role is .Plugin && x.message is .Reached(stage) {
+        b.pages[i].reached = .Some(stage)
+        return b.plugins_began()
+    }
+    if b.stranger(number) is .Some(k) { return b.serve_stranger(k, number, move x.message) }
+    if b.panel(number) is .Some(k) { return b.obey_panel(k, number, move x) }
     if b.pages[i].role is .Interface(_) | .Plugin | .Tools(_) { return b.serve_trusted(number, move x) }
     if b.pages[i].role is .Service(worker) { return b.obey_service(number, worker, move x) }
     if b.sleeper(number) is .Some(top) { return b.obey_sleeper(top, number, move x) }
@@ -12,6 +18,7 @@ fn Browser.obey(mut b: Browser, number: u32, move x: Letter) needs { Machine } {
     let (top, id) = b.top_of(number) ?? return b.obey_leaving(number, move x)
     let t = b.tab(id) ?? return
     if !b.pages[i].is_open || b.tabs[t].live != top { return }
+    if x.message is .Hears { who, text } { return b.guest_heard(i, who, text) }
     if x.message is .Navigate(_) | .Go(_) | .GoTo(_) && b.is_leaving(id) { return }
     if top != number { return b.obey_child(id, number, move x) }
     let Letter { message, pixels, lies } = move x
@@ -29,7 +36,8 @@ fn Browser.obey(mut b: Browser, number: u32, move x: Letter) needs { Machine } {
         .Title(text) => {
             b.tabs[t].title = one_line(cut(text, MAX_TITLE))
             let at = b.tabs[t].at
-            if at < b.tabs[t].visits.len() { b.tabs[t].visits[at].title = b.tabs[t].title.clone() }
+            // What we say in place of a page is no name for it, neither behind Back nor the next day.
+            if at < b.tabs[t].visits.len() && !b.tabs[t].origin_failed { b.tabs[t].visits[at].title = b.tabs[t].title.clone() }
             if b.tabs[t].is_a_visit() { b.profile.visited(b.tabs[t].url, b.tabs[t].title) }
             b.news.push(.Tabs)
         }
@@ -51,6 +59,7 @@ fn Browser.obey(mut b: Browser, number: u32, move x: Letter) needs { Machine } {
         }
         .Reached(stage) => {
             b.pages[i].reached = .Some(stage)
+            if stage is .Parsed { b.invite_guests(i) }
             driver.note(mut b, number, "", .Reaches(stage))
             if stage is .Loaded {
                 b.tabs[t].loading = false
@@ -64,7 +73,7 @@ fn Browser.obey(mut b: Browser, number: u32, move x: Letter) needs { Machine } {
             }
             b.news.push(.Tabs)
         }
-        .Scrolled { key, y } => b.tabs[t].note_place(key, y)
+        .Scrolled { key, at } => b.tabs[t].note_place(key, at)
         .Typed(all) => {
             let (at, size) = (b.tabs[t].at, 0u64)
             for (key, value) in all { size += key.len() + value.len() }
@@ -72,6 +81,7 @@ fn Browser.obey(mut b: Browser, number: u32, move x: Letter) needs { Machine } {
         }
         .Menu(menu) => b.news.push(.Menu { page: number, by: number, menu: cut_menu(menu) })
         .Found { count, at, y } => b.hear_found(id, number, count, at, y)
+        .FindIn(child) => b.find_in(id, number, child)
         .Close => if b.tabs[t].from_script || b.tabs[t].visits.len() <= 1 { b.shut(id) }
         other => b.obey_any(id, number, move other)
     }
@@ -86,7 +96,9 @@ fn Browser.obey_any(mut b: Browser, id: u32, number: u32, move message: page.Out
         .Fetch(r) => b.hear_request(number, move r)
         .Preconnect(address) => if address.len() <= net.MAX_ADDRESS && !b.leaves_out(number, address, "GET", .Other) { b.net.preconnect(number, move address) }
         .Link(address) => {
-            let link = cut(address, MAX_TITLE)
+            // Where the links of our own pages lead tells nobody anything.
+            let is_ours = address.starts_with("odin:") && b.page(number) is .Some(k) && b.pages[k].is_error
+            let link = if is_ours { "" } else { cut(address, MAX_TITLE) }
             if std.mem.replace(mut b.tabs[t].link, link.clone()) != link { b.news.push(.Tabs) }
         }
         .Hint(text) => if b.is_up(id) { b.news.push(.Hint { page: b.tabs[t].live, text: harmless(cut(text, 1000)) }) }
@@ -98,6 +110,7 @@ fn Browser.obey_any(mut b: Browser, id: u32, number: u32, move message: page.Out
         .MindsCover => if b.pages[i].role is .Child(around) && b.page(around) is .Some(k) { b.pages[k].send(.ChildMinds(b.pages[i].child)) }
         .Runs(clock) => b.hear_runs(number, clock)
         .Chip(x) => b.ask_chip(number, move x)
+        .Easel(wants) => b.ask_easel(number, wants)
         .Place { ask, area } => b.hear_place(number, ask, area)
         .HeldOver { id: child, x, y } => {
             let (x, y) = (tame(x), tame(y))
@@ -140,14 +153,21 @@ fn Browser.obey_any(mut b: Browser, id: u32, number: u32, move message: page.Out
         }
         .Store { session, key, value } => b.store(id, number, session, key, value)
         .Minds { before } => if before { b.pages[i].minds_before = true } else { b.pages[i].minds_end = true }
+        .Wrote => {
+            b.pages[i].is_written = true
+            if b.tabs.get_view(t) is .Some(tab) && b.page(tab.live) is .Some(k) { b.pages[k].is_written = true }
+        }
         .Left { may } => b.hear_left(number, may)
         .Cast { width, height, parts } => b.hear_cast(number, width, height, move parts)
         .Copy(clip) => {
+            let k = b.agent_at(t)
             if !b.has_window(t) || b.is_driven {
-                let k = b.agent_at(t)
-                b.agents[k].copied = clip.text.clone()
+                b.agents[k].copied = clip.clone()
+                b.agents[k].copy = b.take_number()
                 b.agents[k].has_copied = true
             }
+            // Its process has that already.
+            b.pages[i].copy = b.agents[k].copy
             if b.has_window(t) && b.is_real(number) { b.news.push(.Copy(clip)) }
         }
         // Also from behind another tab: the window waits for what became of a shortcut, and asks who says so.
@@ -186,7 +206,8 @@ fn Browser.obey_any(mut b: Browser, id: u32, number: u32, move message: page.Out
         .Pick { many, accept, folder } => {
             // Without a window nobody can choose; agents give files with `upload`.
             if b.is_watched { driver.note(mut b, number, "", .Picks(many)) }
-            else if b.has_window(t) && b.is_real(number) { b.news.push(.Pick { page: number, many, accept: cut(accept, MAX_TITLE), folder }) }
+            // From behind another tab it would come over what the user does there.
+            else if b.has_window(t) && b.is_up(id) && b.is_real(number) { b.news.push(.Pick { page: number, many, accept: cut(accept, MAX_TITLE), folder }) }
             else { b.pages[i].send(.Picked([])) }
         }
         .Login { x, y, width, height, room, name } => b.hear_login(id, number, paint.Rect { x, y, w: width, h: height }, room, name)
@@ -198,8 +219,17 @@ fn Browser.obey_any(mut b: Browser, id: u32, number: u32, move message: page.Out
         .Choose(c) => if b.options.window && b.is_real(number) && b.top_of(number) is .Some((top, _)) {
             b.tell_at(number, page.ItemArea { x: c.x, y: c.y, width: c.width, height: c.height }, .Choose { page: number, top, choose: cut_choose(c) })
         }
+        // It lies over all that the tab shows, so only the user opens it, and the window chooses its place.
+        .WantsRoom(area) => if b.is_up(id) && b.has_window(t) && b.is_real(number) && b.top_of(number) is .Some((top, _)) {
+            b.tell_at(number, area, .WantsRoom { page: number, top, area, place: area })
+        }
+        .Hangs { above, x, y, width, look } => if b.has_window(t) && b.is_up(id) {
+            b.news.push(.Hangs { page: number, above, x: tame(x), y: tame(y), width: tame(width), look: if is_picture(look.across, look.pixels, page.MOST_HELD) { move look } else { page.Small {} } })
+        }
         .Save { name, data, printed, url } => if (!printed || b.may_print(id, number)) && b.may_save(id, number) {
-            if printed && b.has_window(t) && !b.is_driven { let _ = b.preview(Print { from: id, title: cut(name.replace(".pdf", ""), 200), is_fixed: true }, data) } else { b.save_file(id, number, name, move data, url) }
+            // A frame without a title of its own goes by that of its page.
+            let title = if name == "page.pdf" && b.tabs[t].title != "" { b.tabs[t].title.clone() } else { name.replace(".pdf", "") }
+            if printed && b.has_window(t) && !b.is_driven { let _ = b.preview(Print { from: id, title: cut(title, 200), is_fixed: true }, data) } else { b.save_file(id, number, name, move data, url) }
         }
         .SavePart { at, size, data, last } => {
             let file = std.mem.replace(mut b.pages[i].in_parts, InParts {})
@@ -215,12 +245,10 @@ fn Browser.obey_any(mut b: Browser, id: u32, number: u32, move message: page.Out
         }
         .Child(c) => b.open_child(number, c)
         .ChildView { id: child, view } => b.fit_child(number, child, view)
-        .ChildInput { id: child, input } => {
-            let what = unpack<page.In>(input) catch { std.Malformed { .. } => return b.lose_page(number, "it wrote what nobody can read") }
-            b.pass_input(number, child, move what)
-        }
+        .ChildInput { id: child, input } => b.hear_input(number, child, input)
         .ChildGone(child) => b.drop_child(number, child)
         .Frames(frames) => b.hear_frames(number, frames)
+        .Sandbox { id: child, sandbox } => b.hear_sandbox(number, child, sandbox)
         .FullScreen(on) => if on { b.ask_full(id, number) } else { b.leave_full(id) }
         .TakeMouse { on, raw } => {
             let may = !on || b.is_up(id) && (b.is_real(number) || b.pages[i].gave_mouse)
@@ -229,6 +257,11 @@ fn Browser.obey_any(mut b: Browser, id: u32, number: u32, move message: page.Out
             if may && b.has_window(t) { b.news.push(.TakeMouse { page: number, on, raw }) } else { b.pages[i].send(.MouseTaken(on && may)) }
         }
         .Post { to, data, target, ports } => b.pass_post(number, to, data, target, ports)
+        .PostBy { by, to, data, target, ports } => {
+            let host = b.host_of(number)
+            let sender: Option<u32> = if by == 0 { .Some(host) } else if b.pages.find_index({ p => p.host == host && p.alias == by }) is .Some(k) { .Some(b.pages[k].number) } else { .None }
+            b.pass_post(number, to, data, target, ports, sender)
+        }
         .Window { id: window, close } => b.tend_window(number, window, close)
         .CutOpener(window) => {
             let of: Option<u64> = if window != 0 { b.opened_tab(number, window) } else if b.pages[i].role is .Tab(_) { .Some(t) } else { .None }
@@ -289,7 +322,7 @@ priv fn Browser.obey_anywhere(mut b: Browser, number: u32, move message: page.Ou
         .SocketData { id: socket, data } => b.net.send_data(number, socket, data)
         .SocketClose { id: socket, code, reason } => b.net.close_socket(number, socket, code, reason)
         .Call { id: call, wish } => b.hear_call(number, call, wish)
-        .Reply { id: run, reply } => b.hear_reply(number, run, reply)
+        .Reply { id: run, reply } => if !b.guest_reply(number, run, reply) { b.hear_reply(number, run, reply) }
         .Tools { id, reply } => b.hear_tools_reply(number, id, reply)
         .Traced { from, to } => if b.top_of(number) is .Some((_, id)) && b.tab(id) is .Some(t) && b.tabs[t].traces.len() < 1000 { b.tabs[t].traces.insert(cut(from, MAX_TITLE), one_line(cut(to, 1000))) }
         .Event { name, text } => driver.note(mut b, number, "", .Says { name, text })
@@ -305,6 +338,8 @@ priv fn Browser.obey_sleeper(mut b: Browser, top: u32, number: u32, move x: Lett
     match move x.message {
         .Fetch(r) => b.hear_request(number, move r)
         .Store { session, key, value } => b.store(id, number, session, key, value)
+        // It hears of the keys that lead away from it.
+        .Pong => { b.pages[i].pinged_at = 0 }
         // It can't have these now, and would wait for them forever. Whoever comes back loads it anew.
         .Child(_) | .SocketOpen { .. } | .DbTake { .. } | .Lock { .. } | .Call { .. } => b.drop_page(top)
         other => b.obey_anywhere(number, move other)
@@ -367,8 +402,14 @@ fn Browser.hear_caret(mut b: Browser, number: u32, at: Option<page.Caret>) {
     b.news.push(.Caret { page: number, left: at.is_none(), tapped: at is .Some(c) && c.tapped })
 }
 
+/// `Out.ChildInput`
+priv fn Browser.hear_input(mut b: Browser, number: u32, child: u32, input: [u8]) needs { Machine } {
+    let what = unpack<page.In>(input) catch { std.Malformed { .. } => return b.lose_page(number, "it wrote what nobody can read") }
+    b.pass_input(number, child, move what)
+}
+
 /// Each press of the middle button brings one text.
-priv fn Browser.want_selected(mut b: Browser, number: u32) {
+fn Browser.want_selected(mut b: Browser, number: u32) {
     let i = b.page(number) ?? return
     if std.mem.replace(mut b.pages[i].may_paste, false) { b.news.push(.WantsSelected(number)) }
 }
@@ -413,7 +454,8 @@ priv fn Browser.serve_trusted(mut b: Browser, number: u32, move x: Letter) needs
                 else if name.starts_with("ui.tools.") { b.news.push(.Asked { page: number, id: run, name, params: params.all.encode() }) }
                 else { b.told(run, "{\"error\":\"Not allowed from about:devtools\"}") }
             } else if name.starts_with("ui.") { b.news.push(.Asked { page: number, id: run, name, params: params.all.encode() }) }
-            else if name == "command" { b.add_command(run, number, params) }
+            else if name.starts_with("panel.") && role is .Interface(_) { b.tend_panels(run, number, name, params) }
+            else if name == "command" { b.add_command(run, number, params.text("name") ?? "", params.text("help") ?? "") }
             else { b.run_as(run, name, params.all.encode()) }
         }
         .AskBinary { id, text } => {
@@ -433,6 +475,12 @@ priv fn Browser.serve_trusted(mut b: Browser, number: u32, move x: Letter) needs
             let params = Params { all: asked.all.get("params") ?? std.json.Value.Null }
             b.run_tools_binary(run, window, name, params)
         }
+        // The only frames of the interface are the panels of plugins.
+        .Child(c) => b.open_panel(number, c)
+        .ChildView { id: child, view } => b.fit_child(number, child, view)
+        .ChildInput { id: child, input } => b.hear_input(number, child, input)
+        .ChildGone(child) => if b.child(number, child) is .Some(i) { b.drop_page(b.pages[i].number) }
+        .TookLaid(serial) => if b.page(number) is .Some(i) { b.pages[i].laid.free(serial) }
         .Gone(why) => b.lose_page(number, why)
         _ => {}
     }
@@ -524,10 +572,28 @@ fn cut(text: str, most: u64) -> str {
 /// As much as answers show of an address, which can hold a whole document, or of a message.
 fn start_of(text: str) -> str { if text.len() > 1000 { "${cut(text, 1000)}… (${text.len()} bytes)" } else { text.clone() } }
 
-/// Whether the user did something in the page a moment ago. What a page says of that doesn't count.
+/// Whether the user did something in the page a moment ago. What a page says of that doesn't count. What they do in the page around a frame of the same website
+/// counts there, too, as for `web.user_is_active`: the button of an editor copies what is selected in its frame.
 fn Browser.is_real(b: Browser, number: u32) -> bool needs { std.sys.Clock } {
     let i = b.page(number) ?? return false
-    b.pages[i].touched != 0 && std.sys.Clock.now() - b.pages[i].touched < ACTIVATION
+    b.is_touched(i) || b.around_alike(i) is .Some(p) && b.is_real(b.pages[p].number)
+}
+
+/// The same for this very page.
+fn Browser.is_touched(b: Browser, i: u64) -> bool needs { std.sys.Clock } { b.pages[i].touched != 0 && std.sys.Clock.now() - b.pages[i].touched < ACTIVATION }
+
+/// What a click allows once has happened. As in the standard no page of the tab has it any more then: https://html.spec.whatwg.org/multipage/interaction.html#consume-user-activation
+fn Browser.use_up(mut b: Browser, i: u64) {
+    b.pages[i].touched = 0
+    let top = b.top_of(b.pages[i].number) ?? return
+    for k in 0..b.pages.len() { if b.top_of(b.pages[k].number) == .Some(top) { b.pages[k].touched = 0 } }
+}
+
+/// The page around a frame, if it has the same origin.
+priv fn Browser.around_alike(b: Browser, i: u64) -> Option<u64> {
+    let .Child(around) = b.pages[i].role else { return .None }
+    let p = b.page(around) ?? return .None
+    if b.pages[i].origin == b.pages[p].origin && b.pages[i].origin != "null" { .Some(p) } else { .None }
 }
 
 /// How many tabs a page may open without anyone doing something there.
@@ -549,7 +615,7 @@ priv fn Browser.may_print(mut b: Browser, id: u32, number: u32) -> bool needs { 
     b.pages[i].prints == 1
 }
 
-priv fn Browser.may_save(mut b: Browser, id: u32, number: u32) -> bool needs { std.sys.Clock } {
+fn Browser.may_save(mut b: Browser, id: u32, number: u32) -> bool needs { std.sys.Clock } {
     let i = b.page(number) ?? return false
     if b.gets_files(id) != 0 && !b.is_at_home(number) { return false }
     if b.is_real(number) { return true }
@@ -625,7 +691,7 @@ priv fn shows_data(address: str) -> bool {
 
 /// Why a page may not lead to a file, or nothing if it may.
 priv fn Browser.keeps_out(b: Browser, number: u32, address: str) -> str {
-    let (from, to) = ((try url.parse(b.url_of_page(number), .None)).ok(), (try url.parse(address, .None)).ok())
+    let (from, to) = ((try url.parse(if b.is_opaque(number) { b.url_of_page(number) } else { b.address_of(number) }, .None)).ok(), (try url.parse(address, .None)).ok())
     if from is .Some(f) && to is .Some(t) { net.keeps_out(f, t) ?? "" } else { "Websites can't open files" }
 }
 
@@ -636,8 +702,6 @@ fn Browser.leave(mut b: Browser, id: u32, number: u32, move n: page.Navigation) 
     let real = floats || b.is_real(number)
     n.by_user = n.by_user && real
     let scheme = scheme_of(n.url)
-    // What a page made itself is only there under an address of its own.
-    if n.source.is_some() && !(scheme == "blob" && (try url.parse(n.url, .None)) is .Ok(u) && u.origin() != "null" && u.origin() == b.net.origin(number)) { n.source = .None }
     if !["http", "https", "file", "data", "about"].any({ x => x == scheme }) && n.source.is_none() {
         b.stay(id, "", true)
         return b.ask_outside(id, number, n.url)
@@ -680,6 +744,7 @@ fn Browser.leave(mut b: Browser, id: u32, number: u32, move n: page.Navigation) 
         if b.tab(opened) is .Some(o) {
             if n.behind && n.by_user && n.by_hand { b.opened_behind(opened) }
             b.tabs[o].from_script = true
+            b.tabs[o].is_popup = n.is_popup
             b.tabs[o].opened_by = number
             if b.is_forbidden(number, "allow-popups-to-escape-sandbox") { b.tabs[o].sandbox = b.pages[i].sandbox.clone() }
             b.tabs[o].window_name = cut(n.target, MAX_NAME)
@@ -693,7 +758,7 @@ fn Browser.leave(mut b: Browser, id: u32, number: u32, move n: page.Navigation) 
         }
         // One click opens one tab.
         if b.page(number) is .Some(i) {
-            b.pages[i].touched = 0
+            b.use_up(i)
             b.pages[i].floats_until = 0
         }
         if real { b.follow_tab(id, opened) } else if b.tab(id) is .Some(t) { b.tabs[t].note("The page opened tab $opened without a click") }
@@ -763,14 +828,16 @@ fn Browser.note(mut b: Browser, id: u32, text: str) {
     b.stir_bits(t, page.DIRTY_CONSOLE)
 }
 
-/// A file was saved, which is nothing for the console.
-fn Browser.mention(mut b: Browser, id: u32, text: str) {
+/// A file was saved, which is nothing for the console: number `file` of the downloads, or it could not be.
+fn Browser.mention(mut b: Browser, id: u32, text: str, file: u32 = 0) {
     if text == "" { return }
     if b.tab(id) is .Some(t) {
         b.tabs[t].note(text)
         if !b.has_window(t) { return }
     }
-    b.news.push(.Notice(text.clone()))
+    // Its folder is a click away, so people need no path.
+    let title = if b.downloads.find({ d => d.id == file }) is .Some(d) { d.title() } else { "" }
+    b.news.push(if title == "" { .Notice(text.clone()) } else { .Kept { id: file, text: "Saved $title" } })
 }
 
 /// Puts new pixels into a page's picture, or notes where the page did.
@@ -1057,6 +1124,13 @@ priv fn Browser.ask_user(mut b: Browser, id: u32, move d: Dialog) needs { std.sy
     if b.has_window(t) || b.is_driven {
         // One at a time: a frame that asks while another one waits gets a no.
         if b.tabs[t].dialog.is_some() { return b.pages[i].send(.Answer(.None)) }
+        // Behind another tab nobody sees that the page waits, and all others in its process would wait with it, such as one in front that it opened. As in Chrome a
+        // question gets a no there, and who comes to the tab finds what it only wanted to say.
+        if !b.is_driven && !b.is_up(id) {
+            b.pages[i].send(.Answer(.None))
+            if !(d.kind is .Alert) { return }
+            d.page = 0
+        }
         driver.note(mut b, d.page, "", .Asks(Dialog { message: d.message.clone(), initial: d.initial.clone(), ..d }))
         b.tabs[t].dialog = .Some(d)
         b.news.push(.Tabs)

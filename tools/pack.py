@@ -10,6 +10,7 @@ is in it is the runtime of the AppImage project; it is downloaded, and only take
 """
 import argparse
 import base64
+import contextlib
 import hashlib
 import lzma
 import os
@@ -34,9 +35,9 @@ SHA256 = {'x86_64': '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47e
 OLDEST = {'x86_64': (b'GLIBC_2.2.5\0', 0x09691A75), 'aarch64': (b'GLIBC_2.17\0', 0x06969197)}.get(CPU)
 # What tools/train.py found out about the program, so that clang can put what runs all the time together. An older clang than this can't read it, and Apple counts its own.
 CLANG = 17 if MAC else 20
-# Upstream `profile-16` PGO profiles were trained on pre-rebrand mangled symbols and do not apply after rebranding to `odin.*`.
+# Upstream `profile-22` (and earlier `profile-16`) PGO profiles were trained on pre-rebrand mangled symbols and do not apply after rebranding to `odin.*`.
 # Keep PROFILES empty (gracefully building without PGO) until Odin profiles are generated with `tools/train.py`.
-PROFILE = 'https://github.com/iamvetruvian/odin/releases/download/profile-16/'
+PROFILE = 'https://github.com/iamvetruvian/odin/releases/download/profile-22/'
 PROFILES = {}
 HERE = pathlib.Path(__file__).resolve().parent.parent
 SHARE = pathlib.Path('usr/share')
@@ -86,19 +87,34 @@ def built(folder, cpu=CPU):
     odin = folder / ('odin.exe' if WINDOWS else 'odin')
     clang = clang_for_windows(folder) if WINDOWS else clang_for_all(folder)
     for_arm = ['--target', 'aarch64-pc-windows-msvc'] if WINDOWS and cpu == 'aarch64' else []
-    build = subprocess.Popen(['blood', 'build', 'odin.main', *for_arm, '--lto', 'thin', *trained(folder, cpu), '-o', odin], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=HERE, env={**os.environ, 'BLOOD_CC': str(clang)})
-    said = b''
-    for line in build.stdout:
-        sys.stdout.buffer.write(line)
-        sys.stdout.flush()
-        said += line
-    if build.wait():
-        sys.exit(build.returncode)
+    with scripts_compiled(HERE):
+        build = subprocess.Popen(['blood', 'build', 'odin.main', *for_arm, '--lto', 'thin', *trained(folder, cpu), '-o', odin], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=HERE, env={**os.environ, 'BLOOD_CC': str(clang)})
+        said = b''
+        for line in build.stdout:
+            sys.stdout.buffer.write(line)
+            sys.stdout.flush()
+            said += line
+        if build.wait():
+            sys.exit(build.returncode)
     # A function that changed since the profile was made is built as if there were none. Nothing breaks by that, so somebody has to be told.
     lost = max(map(int, re.findall(rb'stale fn.*?up to (\d+) count', said)), default=0)
     if lost > 300_000_000:
         print(f'::warning::This build is slower than it could be: what changed since the profile was made ran {lost:,} times in it. Run tools/train.py again', flush=True)
     return odin
+
+
+@contextlib.contextmanager
+def scripts_compiled(source):
+    """Has the program bring its built-in scripts compiled, so that no page has to do that. There are none in the source: whoever works on how scripts are read would wait for them each time."""
+    ready = source / 'engine/js/ready.blood'
+    before, made = ready.read_bytes(), subprocess.run(['blood', 'run', 'odin.ready.main'], check=True, stdout=subprocess.PIPE, cwd=source).stdout
+    if made.count(b'\n    ("') < 100:
+        sys.exit('odin.ready.main says too few scripts')
+    try:
+        ready.write_bytes(made)
+        yield
+    finally:
+        ready.write_bytes(before)
 
 
 def clang_for_all(folder):
@@ -118,18 +134,18 @@ exec clang "$@" {more}
 ''')
     # The linker puts what runs most in front, by who calls whom. What it doesn't know that of, and what only a window needs, lies all over the other half of the
     # program, that nobody ever runs, and each start had pieces from there in memory for it. So it links once more: what is hot, what a start with a window runs,
-    # what else ever ran, and the rest, each in the order that it chose. Some of these names are none for the linker, such as the seldom parts that LLVM splits off:
-    # they come last by themselves. No path that changes may stand in here, as Blood names the parts of the program after this file.
+    # the seldom parts of that, which LLVM splits off, what else ever ran, and the rest, each in the order that it chose. No path that changes may stand in here,
+    # as Blood names the parts of the program after this file.
     if not MAC and fetched(f'odin-linux-{CPU}.order.xz', folder / 'order'):
         clang.write_text(f'''#!/bin/sh
 case " $* " in *" -c "*) exec clang "$@";; *" -flto=thin "*) ;; *) exec clang "$@" {more};; esac
 here=${{0%/*}}
 clang "$@" {more} -Wl,--thinlto-cache-dir="$here/made" -Wl,-Map="$here/map" || exit
 sed -n 's/.*:(\\.text\\.\\(.*\\))$/\\1/p' "$here/map" > "$here/names"
-awk 'NR == FNR {{ if ($0 == "") later = 1; else rank[$0] = 2 + later; next }}
-{{ name = $0; hot = sub(/^hot\\./, "", name); sub(/^unlikely\\./, "", name); plain = name; sub(/\\.llvm\\.[0-9]+$/, "", plain) }}
-{{ r = hot ? 1 : plain in rank ? rank[plain] : 4; all[r, ++n[r]] = name }}
-END {{ for (r = 1; r <= 4; r++) for (i = 1; i <= n[r]; i++) print all[r, i] }}' "$here/order" "$here/names" > "$here/all"
+awk 'NR == FNR {{ if ($0 == "") later = 2; else rank[$0] = 2 + later; next }}
+{{ name = $0; hot = sub(/^hot\\./, "", name); sub(/^unlikely\\./, "", name); seldom = sub(/^split\\./, "", name); plain = name; sub(/\\.llvm\\.[0-9]+$/, "", plain) }}
+{{ r = hot ? 1 : plain in rank ? rank[plain] : 5; if (seldom) {{ r = r == 2 ? 3 : 5; name = name ".cold" }} all[r, ++n[r]] = name }}
+END {{ for (r = 1; r <= 5; r++) for (i = 1; i <= n[r]; i++) print all[r, i] }}' "$here/order" "$here/names" > "$here/all"
 exec clang "$@" {more} -Wl,--thinlto-cache-dir="$here/made" -Wl,--no-warn-symbol-ordering -Wl,--symbol-ordering-file="$here/all"
 ''')
     clang.chmod(0o755)
@@ -340,9 +356,15 @@ def fill(app, odin):
         put(SHARE / f'icons/hicolor/{size}x{size}/apps/odin.png', drawn(odin, size))
     for path, name in [
         ('icons/hicolor/scalable/apps/odin.svg', 'brand/icon.svg'), ('applications/odin.desktop', 'packaging/odin.desktop'),
-        ('metainfo/io.github.iamvetruvian.odin.metainfo.xml', 'packaging/io.github.iamvetruvian.odin.metainfo.xml'),
     ]:
         put(SHARE / path, (HERE / name).read_bytes())
+    # Keep the committed <releases> entry when present; if <releases/> is ever used, fill from package version and commit date.
+    version = re.search(r'VERSION: str = "(.+)"', (HERE / 'browser/browser.blood').read_text(encoding='utf-8'))[1]
+    about = (HERE / 'packaging/io.github.iamvetruvian.odin.metainfo.xml').read_text(encoding='utf-8')
+    if '<releases/>' in about:
+        day = subprocess.run(['git', 'log', '-1', '--format=%cs'], cwd=HERE, check=True, capture_output=True, text=True).stdout.strip()
+        about = about.replace('<releases/>', f'<releases><release version="{version}" date="{day}"/></releases>')
+    put(SHARE / 'metainfo/io.github.iamvetruvian.odin.metainfo.xml', about.encode())
     # What the runtime starts, and what file managers and launchers look for.
     (app / 'AppRun').symlink_to('usr/bin/odin')
     (app / 'odin.desktop').symlink_to(SHARE / 'applications/odin.desktop')
@@ -353,7 +375,7 @@ def fill(app, odin):
 def main():
     options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     options.add_argument('folder', nargs='?', default='.')
-    options.add_argument('--arm', action='store_true', help='the program for Windows on ARM; that for x86-64 lies in FOLDER already')
+    options.add_argument('--arm', action='store_true', help='the program for Windows on ARM: FOLDER gets odin.exe alone, and where that runs, the same again packs it')
     options.add_argument('--without-profile', action='store_true', help='a slower program, for a trial where the profile or a clang for it is missing')
     asked = options.parse_args()
     if asked.without_profile:
@@ -369,12 +391,15 @@ def main():
         return
     if WINDOWS:
         cpu = 'aarch64' if asked.arm else 'x86_64'
-        archive = out / f'odin-windows-{cpu}.zip'
+        archive, bare = out / f'odin-windows-{cpu}.zip', out / 'odin.exe'
+        if asked.arm and not bare.exists():
+            with tempfile.TemporaryDirectory() as folder:
+                shutil.copy(built(pathlib.Path(folder), cpu), bare)
+            return
         with tempfile.TemporaryDirectory() as folder, zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as packed:
-            # What is for ARM doesn't run here, so the other one draws its icon.
-            other = zipfile.ZipFile(out / 'odin-windows-x86_64.zip').extract('odin.exe', pathlib.Path(folder, 'x86_64')) if asked.arm else None
-            odin = built(pathlib.Path(folder), cpu)
-            dress(odin, other or odin)
+            # It draws its own icon, so what is for ARM is packed on such a computer.
+            odin = pathlib.Path(shutil.move(bare, folder)) if asked.arm else built(pathlib.Path(folder), cpu)
+            dress(odin, odin)
             for file in odin, HERE / 'packaging/remove.ps1', *(HERE / name for _, name in LICENCES):
                 packed.writestr(zipfile.ZipInfo(file.name), file.read_bytes(), zipfile.ZIP_DEFLATED, 9)
         print(f'{archive}: {archive.stat().st_size / 1e6:.1f} MB')
@@ -393,4 +418,5 @@ def main():
         print(f'{file}: {file.stat().st_size / 1e6:.1f} MB')
 
 
-main()
+if __name__ == '__main__':
+    main()

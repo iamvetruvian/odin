@@ -43,6 +43,9 @@ let muted = false
 let pressed = null
 // What moving does while the left button is down: `text`, `slide`, `corner`, or a drag.
 let doing = null
+// Where the left button went down, until the mouse first moves away from there. Only then it is known what comes along: lists often make a row draggable
+// some time after the press. What Chrome does: tools/lang-libtest/latedrag.html.
+let begun = null
 // The list that the left button went down in: `hold` of `script/menu.blood`.
 let list = null
 // Whether something took what was dragged last, until somebody asks.
@@ -137,7 +140,7 @@ const finish = () => {
 // All buttons are up.
 const letGo = () => {
   $.setActive(null)
-  pressed = doing = list = nextCaptor = null
+  pressed = doing = begun = list = nextCaptor = null
   muted = false
   settleCapture()
 }
@@ -204,6 +207,8 @@ const mouse = (kind, x, y, button, held, clicks, mods, about, left = farX, top =
   } else {
     const held = captor
     release(hit, x, y, clicks)
+    // A field may choose all of itself on a click.
+    $.offerSelected()
     // A click that took away what was under the mouse leaves it over what is around that. It goes on from there: React believes nothing else.
     if (under && !$.isConnected(under)) cross($.hovered())
     // As long as someone held the mouse, it was over that one, wherever it went.
@@ -293,7 +298,7 @@ const stay = (x, y, mods, about) => {
   try { mouse(MOVE, x, y, LEFT, 0, 0, mods, about) } finally { isTap = false }
   const hit = $.hit(x, y)
   if (!hit || !tell(hit, 'contextmenu', { button: -1 })) return false
-  $.showMenu(hit, x, y)
+  $.showMenu($.hit(x, y) ?? hit, x, y)
   return true
 }
 
@@ -343,22 +348,35 @@ const toFrame = (hit, kind, x, y, button, held, clicks, mods) => {
 
 const isFar = d => d > 3 || d < -3
 
+// The same as `tell`. As in Chrome a drag begins where the button went down, however far the mouse has gone since: pages go by that to know where one holds a card.
+const tellDrag = (el, type, more) => tell(el, type, type === 'dragstart' ? { ...more, clientX: doing.x, clientY: doing.y, screenX: doing.x + farX, screenY: doing.y + farY } : more)
+
 const move = (hit, x, y) => {
   tell(hit, 'pointermove', inPointer)
   if (!muted) tell(hit, 'mousemove', inMouse())
+  if (begun && (isFar(x - begun.x) || isFar(y - begun.y))) {
+    const from = begun, inField = doing, held = $.hit(from.x, from.y), source = held && $.draggable(held, from.x, from.y)
+    begun = null
+    if (source) {
+      doing = from
+      drags($.use('drag').start(source, tellDrag, from), hit, x, y)
+      // Where the page says no to that, pulling in a field selects as anywhere else.
+      if (doing || !inField?.text) return
+      doing = inField
+    }
+  }
   if (doing?.stays && (isFar(x - doing.x) || isFar(y - doing.y))) {
     if ($.isSecret()) {
       doing.stays = false
       $.pick(doing.x, doing.y, 1, false)
-    } else return drags($.use('drag').startText(doing.text, tell, doing), hit, x, y)
+    } else return drags($.use('drag').startText(doing.text, tellDrag, doing), hit, x, y)
   }
   if (doing?.text) {
-    if (!doing.stays) $.pickTo(x, y, captor), doing.follows || follow(doing)
+    if (!doing.stays && !(begun && doing.waits)) $.pickTo(x, y, captor), doing.follows || follow(doing)
   }
   else if (doing?.slide) slide(doing.slide, x, y)
   else if (doing?.corner) $.pullCorner(x, y)
   else if (list) list.move(x, y)
-  else if (doing?.source && (isFar(x - doing.x) || isFar(y - doing.y))) return drags($.use('drag').start(doing.source, tell, doing), hit, x, y)
   $.showPointer(hit, x, y)
 }
 
@@ -367,7 +385,7 @@ const move = (hit, x, y) => {
 const FRAME = 1000 / 60
 const follow = (mine, before = $.now() - FRAME) => {
   const now = $.now(), late = (now - before) / FRAME, frames = late > 6 ? 6 : late
-  mine.follows = doing === mine && $.isConnected(mine.hit) && $.pullAlong(mine.hit, at.clientX, at.clientY, 2, frames)
+  mine.follows = doing === mine && $.isConnected(mine.hit) && $.pullAlong(mine.hit, at.clientX, at.clientY, frames)
   if (!mine.follows) return
   $.pickTo(at.clientX, at.clientY, captor)
   $.timer(() => follow(mine, now), FRAME)
@@ -412,17 +430,25 @@ const press = (hit, x, y, clicks, mods) => {
   if (isFirst) $.setActive(hit)
   // More buttons while one is down are moves to a pointer.
   if (!tell(hit, isFirst ? 'pointerdown' : 'pointermove') && isFirst) muted = true
-  pressed = { el: hit, button }
-  // What is around something that a listener took away gets the rest.
-  if (!$.isConnected(hit)) hit = $.hovered() ?? $.hit(x, y)
+  pressed = { el: hit, button, x, y }
+  // What is around something that a listener took away gets the rest. But a layer that went alone, as behind a dialog, leaves the caret to what lay below it.
+  let isThere = true, uncovers = false
+  const look = () => {
+    if ($.isConnected(hit)) return
+    isThere = false
+    uncovers = $.uncovers(hit)
+    hit = $.hovered() ?? $.hit(x, y)
+  }
+  look()
   // An option is no field, but the list around it.
   const around = button === LEFT && $.focusTarget(hit)
   if (around) list = $.fieldKind(around) === 'list' ? $.use('menu').hold(around) : null
   // A disabled control hears no mouse buttons, and still of a menu.
   const isDeaf = $.isDisabled(hit)
   if (!muted && (isDeaf || tell(hit, 'mousedown', { detail: clicks }))) {
-    const isThere = $.isConnected(hit)
-    if (!isThere) hit = $.hovered() ?? $.hit(x, y)
+    look()
+    const below = uncovers ? $.hit(x, y) : null, field = below && $.focusTarget(below)
+    if (field && takesText(field)) hit = below
     if (button === LEFT && $.takeCorner(x, y)) return void (doing = { corner: true })
     // After a click that gives nothing the focus, or what has it, one that a script gives still shows.
     const next = $.focusTarget(hit, !isThere)
@@ -445,7 +471,7 @@ const press = (hit, x, y, clicks, mods) => {
       const isPassed = !!to && $.common(to, hit) !== to
       moveFocus(to, undefined, isPassed ? false : undefined, undefined, !isPassed)
       // What the page selects in a field that gets the focus stays, wherever the mouse is: `field.onfocus = () => field.select()`.
-      isChosen = ($.markedIn(to) || isPassed) && $.focused() === to
+      isChosen = ($.markedIn(to) || isPassed && takesText(to)) && $.focused() === to
       // Where the page gave it to something else right away, or took it back, the press selects nothing.
       isElsewhere = (to || $.focused()) && $.focused() !== to
     }
@@ -453,11 +479,15 @@ const press = (hit, x, y, clicks, mods) => {
     if (before !== to && before && $.canType(before)) wasIn = before
     if (to !== before && to !== wasIn && to && takesText(to)) mods &= ~SHIFT
     if (button === LEFT && !isDeaf && !isChosen && isThere) grab(hit, x, y, clicks, mods, isElsewhere, to !== before)
+    // What is around a disabled field can be dragged by that.
+    else if (button === LEFT && isDeaf) begun = { x, y }
+    if (button === LEFT && below && !isChosen && !isElsewhere && !$.draggable(below)) doing = point(below, x, y, clicks, mods, to !== before)
     // What the menu pastes goes to where the mouse is.
     if (button === RIGHT && !isDeaf && !isChosen && isThere && !isElsewhere && !$.draggable(hit)) point(hit, x, y, 1, mods, to !== before)
     if (button === MIDDLE && !isDeaf && !$.linkAround(hit) && $.startPan(hit)) pan = { x, y }
   }
-  if (button === RIGHT && tell(hit, 'contextmenu')) $.showMenu(hit, x, y)
+  // A terminal puts its field below the mouse now, for the menu to have Paste.
+  if (button === RIGHT && tell(hit, 'contextmenu')) $.showMenu($.hit(x, y) ?? hit, x, y)
 }
 
 // Puts the caret where a button went down, or takes the word or the paragraph there. Answers what moving the mouse then does.
@@ -476,7 +506,7 @@ const point = (hit, x, y, clicks, mods, isNew) => {
 // What holding the left button on something begins.
 const grab = (hit, x, y, clicks, mods, isElsewhere, isNew) => {
   const kind = $.fieldKind(hit), part = $.fieldPart(hit)
-  doing = null
+  doing = begun = null
   // Fingers have no key for choosing more than one.
   if (list) return list.pick(x, y, isTap ? CONTROL : mods)
   if (part.startsWith('Arrow')) return spin(hit, part)
@@ -490,11 +520,20 @@ const grab = (hit, x, y, clicks, mods, isElsewhere, isNew) => {
   else if (kind === 'moment') {
     $.pickMoment(hit, x)
     if (part === 'sign') doing = { sign: hit }
+    else begun = { x, y }
   }
   else {
-    const source = $.draggable(hit)
-    if (source) doing = { source, x, y }
-    else if (!isElsewhere && (doing = point(hit, x, y, clicks, mods, isNew)) && suggested !== hit) $.openMenu(hit)
+    // With Alt somebody selects words of a link, and neither takes it along nor clicks it.
+    const ofLink = !!(mods & ALT && $.linkAround(hit))
+    if (!ofLink) begun = { x, y }
+    // Words of an editor that are draggable themselves get selected, too.
+    if (!ofLink && $.draggable(hit) && $.draggable(hit, x, y)) doing = begun
+    else if (!isElsewhere && (doing = point(hit, x, y, clicks, mods, isNew))) {
+      doing.ofLink = ofLink
+      // In something draggable a field is pulled along with that, once the mouse has gone far enough. But selected words come alone, and two clicks or Shift select.
+      if (begun && $.draggable(hit, x, y)) doing.stays || clicks > 1 || mods & SHIFT ? begun = null : doing.waits = true
+      if (suggested !== hit) $.openMenu(hit)
+    }
   }
 }
 
@@ -514,9 +553,9 @@ const spin = (el, name) => {
   go(500)
 }
 
-const clearSearch = el => {
+const clearSearch = (el, hasFocus = true) => {
   $.putTyped(el, '')
-  fire(el, 'input')
+  if (hasFocus) fire(el, 'input')
   fire(el, 'search')
 }
 
@@ -545,13 +584,13 @@ const lift = (hit, x, y, clicks) => {
   const isFine = !muted && !isDeaf && tell(hit, 'mouseup', { detail: clicks })
   const option = isFine && !isStill && button === LEFT && pressed && $.optionAround(hit)
   if (option && $.selectAround(pressed.el) === $.selectAround(option)) $.use('menu').pick(option)
-  const selects = !!(doing?.text && !doing.stays && $.selectedText())
+  const selects = !!(doing?.text && !doing.stays && $.selectedText()), ofLink = selects && doing.ofLink
   // What is selected stays, too, where the page prevented either of these.
   if (doing && !(isKept && isFine)) doing.stays = false
   if (button === LEFT) {
     $.tapped()
     finish()
-    doing = list = null
+    doing = begun = list = null
   }
   if (isLast) {
     muted = false
@@ -569,9 +608,10 @@ const lift = (hit, x, y, clicks) => {
     $.use('layers').dismiss(false, hit)
     if (!$.isConnected(el) || $.isDialog(el) && !$.isOpen(el)) return
   }
-  if (button === LEFT && $.isDisabled(el)) return
+  if (button === LEFT && ($.isDisabled(el) || ofLink)) return
   const about = { detail: clicks }
   if (button === LEFT) {
+    if ($.loaded('guest')?.click(el)) return
     $.use('forms').setSelecting(selects)
     const isKept = tell(el, 'click', about)
     $.use('forms').setSelecting(false)
@@ -579,15 +619,19 @@ const lift = (hit, x, y, clicks) => {
     if (clicks === 2) tell(el, 'dblclick', about)
     if (clears === el && $.fieldPart(el) === 'clear') clearSearch(el)
     else if (asks === el && $.fieldPart(el) === 'sign') $.use('forms').choose(el)
-  } else if (tell(el, 'auxclick', about) && button === MIDDLE) {
+  } else {
+    const isTold = tell(el, 'auxclick', about)
+    if (button !== MIDDLE) return
     const link = $.linkAround(el), field = $.focused()
-    if (link) navigate(link, { newTab: true, behind: !at.shiftKey, trusted: true })
-    else if (field && $.canType(field) && $.common(field, el) === field) {
-      $.pick(x, y, 1, false)
-      expectsPaste = true
-      refusesPaste = false
-      $.wantSelected()
-    }
+    if (link) return void (isTold && navigate(link, { newTab: true, behind: !at.shiftKey, trusted: true }))
+    // As in Chrome the page prevents it as the button goes up, and not here.
+    if (!isKept || !isFine || !field || !$.canType(field)) return
+    if ($.common(field, el) === field) $.pick(x, y, 1, false)
+    // The field of a terminal that has the keyboard isn't below the mouse. Nor is that of a drawing board, but who pulls one along with this button pastes nothing.
+    else if (isFar(x - from.x) || isFar(y - from.y)) return
+    expectsPaste = true
+    refusesPaste = false
+    $.wantSelected()
   }
 }
 
@@ -643,7 +687,13 @@ const wheel = (x, y, dx, dy, mods, isNotch) => {
   endPan()
   if (locked) ({ clientX: x, clientY: y } = at)
   at = { ...at, clientX: x, clientY: y, screenX: x + farX, screenY: y + farY, movementX: 0, movementY: 0, button: 0, ...keysHeld(mods) }
-  const hit = locked ?? $.hit(x, y)
+  const hit = locked ?? $.hit(x, y), select = $.menuOwner()
+  if (select) {
+    // As in Chrome the page hears nothing of a turn over the open list, which scrolls alone, nor of one elsewhere that puts it away. What a field suggests is in nobody's way.
+    if ($.menuRow(hit) !== -1) return $.wheeled($.scrollFrom(hit, dx, dy, mods))
+    if ($.fieldKind(select) === 'select') return $.use('menu').shut(), $.wheeled(true)
+    $.closeMenu()
+  }
   if ($.childOf(hit) && $.wheelToFrame(hit, x, y, dx, dy, mods)) return
   // Old scripts read `wheelDelta`: 120 for a notch up, which is as many pixels here. On a Mac each pixel counts three times.
   const turned = d => isNotch && d ? d > 0 ? -120 : 120 : d * ($.isMac() ? -3 : -1) | 0, wheelDeltaX = turned(dx), wheelDeltaY = turned(dy)
@@ -664,6 +714,9 @@ let expectsPaste = false
 // What `key` answers when the page prevented what the key does.
 const PREVENTED = 'prevented'
 
+// A click with a key, unless a plugin wants it for itself.
+const clickBy = (el, ...how) => { $.loaded('guest')?.click(el) || clickOn(el, ...how) }
+
 const key = (isDown, name, code, text, mods, repeat, ask, modifierCapsLock, number) => {
   // Nobody gets to prevent that.
   if (isDown && name === 'Escape' && $.fullElement()) return $.use('fullscreen').leave()
@@ -678,6 +731,7 @@ const key = (isDown, name, code, text, mods, repeat, ask, modifierCapsLock, numb
   }
   const inner = keysTo()
   if (inner && $.childOf(inner)) return $.keyToFrame(inner, isDown, name, code, text, mods, repeat, ask, modifierCapsLock, number)
+  if ($.loaded('guest')?.key(name, mods, isDown)) return void (ask && $.took(ask, true))
   const about = { view: window, key: name, code, repeat, location: $.keyLocation(code), isComposing: $.isDrafting(), modifierCapsLock, ...keysHeld(mods) }
   const keyCode = name !== 'Process' && number || $.keyCode(name, code)
   // Of a marker for scrolling its element hears the keys, and not the box that has the focus for it.
@@ -691,15 +745,18 @@ const key = (isDown, name, code, text, mods, repeat, ask, modifierCapsLock, numb
   if (owner ? $.use('menu').guide(isDown, name, mods) : !isDown && $.loaded('menu')?.guide(isDown, name, mods)) return
   if (!isDown) {
     const kept = fire(from, 'keyup', { ...about, keyCode, which: keyCode })
-    const el = spaced
-    spaced = null
-    if (el) $.setActive(null)
+    // Shift may come up before it.
+    const el = name === ' ' ? spaced : null
+    if (el) {
+      spaced = null
+      $.setActive(null)
+    }
     // Nobody hears of a click on a radio button that is on already.
-    if (kept && el === holder && name === ' ' && !($.fieldKind(el) === 'radio' && $.isOnOrPicked(el))) clickOn(el)
-    return
+    if (kept && el === holder && name === ' ' && !($.fieldKind(el) === 'radio' && $.isOnOrPicked(el))) clickBy(el, null, keysHeld(mods))
+    return $.offerSelected()
   }
   const short = mods & (CONTROL | META) ? $.shortcutKey(name, code) : name
-  const isPaste = !!(mods & ($.isMac() ? META : CONTROL | META)) && (short === 'v' || short === 'V') || !!(mods & SHIFT) && name === 'Insert'
+  const isPaste = !!(mods & ($.isMac() ? META : CONTROL | META)) && (short === 'v' || short === 'V') || !!(mods & SHIFT) && name === 'Insert', had = $.hasFocus()
   const kept = fire(from, 'keydown', { ...about, keyCode, which: keyCode })
   // With Command and an arrow a Mac goes to the end of a line, and through the history only where there is none.
   if (ask) $.took(ask, !kept || $.isMac() && $.isArrow(name) && /^(text|lines|number|editable)$/.test($.fieldKind($.focused() ?? $.body())))
@@ -714,35 +771,49 @@ const key = (isDown, name, code, text, mods, repeat, ask, modifierCapsLock, numb
   const el = $.focused() ?? $.body()
   const kind = $.fieldKind(el)
   if (name === 'Enter' && el === holder && !$.focusesLead()) {
-    const link = kind === 'link' ? el : $.browses() && $.caretLink()
-    if (link) return clickOn(link, null, keysHeld(mods))
+    // Held down it presses a button again and again, but no link: measured with .work/exp/tools/js-keys/repeat.mjs.
+    const link = !repeat && (kind === 'link' ? el : $.browses() && $.caretLink())
+    if (link) return clickBy(link, null, keysHeld(mods))
   }
   const option = el === holder && /^(|button|link)$/.test(kind) && $.optionAround(el)
   if (option && $.use('menu').press(option, el !== option, name, text, mods)) return
-  const typed = text || (name === 'Enter' ? '\r' : '')
+  // Enter with Control or Alt is for the page alone, which may send what was written then. Measured with tools/lang-hv-enters2.js.
+  const isHeld = name === 'Enter' && mods & (CONTROL | ALT) && !$.isMac()
+  const typed = text || (name !== 'Enter' || isHeld && mods & ALT ? '' : isHeld ? '\n' : '\r')
   if (typed) {
     const charCode = $.codePoint(typed)
     if (!fire(el === holder ? from : el, 'keypress', { ...about, charCode, keyCode: charCode, which: charCode })) return PREVENTED
   }
-  act(el, kind, short, text, mods, repeat, el === holder)
+  if (isHeld) return
+  // It even gave it to another page here, as the editor of WordPress does: Tab goes on from there.
+  if (isTab(name, mods) && ($.childOf(el) || had && !$.hasFocus())) return $.tabThere(!!(mods & SHIFT))
+  // Escape is for the field that heard it, and only `search` is told where that lost the focus, as in Chrome: exp/tmp/apps-look10/esc.html. Another one may hold what somebody wrote.
+  act(short === 'Escape' ? holder : el, kind, short, text, mods, el === holder)
 }
 
+// Option goes with it on a Mac: in Safari only that reaches the links.
+const isTab = (name, mods) => name === 'Tab' && !(mods & ($.isMac() ? CONTROL | META : CONTROL | ALT | META))
+
 // `isSame`: the key went down on the element that it acts on, and not on one that had the focus before.
-const act = (el, kind, name, text, mods, repeat, isSame) => {
+const act = (el, kind, name, text, mods, isSame) => {
+  // As in Chrome this opens the calendar, too.
+  if (kind === 'moment' && mods === ALT && name === 'ArrowDown') [name, mods] = ['F4', 0]
+  // Nor does it matter there what else is down when an arrow steps.
+  if (/^(moment|number|range)$/.test(kind) && /^Arrow(Up|Down)$/.test(name) || kind === 'range' && !(mods & ALT) && /^(Arrow|Home|End)/.test(name)) mods &= ~(CONTROL | ALT)
   const isPlain = !(mods & (CONTROL | ALT | META))
   if (name === 'Escape') {
-    if ($.searchText(el)) clearSearch(el)
+    if ($.searchText(el)) clearSearch(el, isSame)
     else if ($.topmost()) $.use('layers').escape()
+    else $.leavesPanel()
     return
   }
   if (kind === 'moment' && (isPlain || mods & CONTROL && /^(Backspace|Delete)$/.test(name)) && $.use('edit').turn(el, name, text, !!(mods & SHIFT))) return
-  // Option goes with it on a Mac: in Safari only that reaches the links.
-  if (name === 'Tab' && !(mods & ($.isMac() ? CONTROL | META : CONTROL | ALT | META))) return tab(!!(mods & SHIFT))
+  if (isTab(name, mods)) return tab(!!(mods & SHIFT))
   if (mods & ALT && (!$.isMac() || mods & CONTROL) && name.length === 1) {
     const to = $.accessKey(name)
     if (to) {
       if ($.canFocus(to)) moveFocus(to)
-      return clickOn(to)
+      return clickBy(to)
     }
   }
   const led = isPlain && $.keyOnLead(name)
@@ -752,26 +823,26 @@ const act = (el, kind, name, text, mods, repeat, isSame) => {
     case 'button':
     case 'box':
     case 'radio':
-      if (!isPlain) break
+      // Whatever else is held: a page marks all boxes up to one with Shift (exp/tmp/lang/frames/spacemods3.js).
       if (name === ' ') {
-        if (repeat || !isSame) return
+        if (!isSame) return
         spaced = el
         return $.setActive(el, true)
       }
-      if (name === 'Enter') return kind === 'button' ? repeat || clickOn(el) : enter(el)
+      if (!isPlain) break
+      if (name === 'Enter') return kind === 'button' ? clickBy(el, null, keysHeld(mods)) : enter(el, mods)
       if (kind === 'radio' && $.isArrow(name)) {
         const to = $.nextRadio(el, name)
-        if (to) {
-          moveFocus(to, true, undefined, undefined, undefined, el => $.revealFocus(el))
-          clickOn(to)
-        }
+        if (!to) break
+        moveFocus(to, true, undefined, undefined, undefined, el => $.revealFocus(el))
+        clickBy(to)
         return
       }
       break
     case 'range':
     case 'number':
       if (kind === 'range') {
-        if (name === 'Enter') return enter(el)
+        if (name === 'Enter') return enter(el, mods)
         if (!isPlain || !$.stepBy(el, name)) break
         fire(el, 'input')
         $.takeEdited(el)
@@ -788,25 +859,25 @@ const act = (el, kind, name, text, mods, repeat, isSame) => {
     case 'editable':
       if (isPlain && name === 'ArrowDown' && $.openMenu(el)) return
       if ($.use('edit').key(el, name, text, mods)) return
-      if (name === 'Enter' && kind !== 'editable') return enter(el)
-      if (kind !== 'editable' && isPlain && !/^(Page|Home|End)/.test(name)) return
+      if (name === 'Enter' && kind !== 'editable') return enter(el, mods)
+      if (kind !== 'editable' && isPlain && !/^( |Page|Home|End)/.test(name)) return
       break
     case 'select':
     case 'list':
       if ($.use('menu').key(el, name, text, mods)) return
       break
     case 'moment':
-      if (name === 'Enter') return enter(el)
+      if (name === 'Enter') return enter(el, mods)
   }
   // None of these has a text of its own, so the keys are for what is selected on the page.
   if (!$.use('edit').shortcut(name, mods)) $.scrollByKey(el, name, mods)
 }
 
 // Enter in a field sends its form, as a click on the button that does so.
-const enter = el => {
+const enter = (el, mods) => {
   commit(el)
   const form = $.formOf(el), button = form && $.defaultButton(form)
-  if (button) clickOn(button)
+  if (button) clickOn(button, null, keysHeld(mods))
   else if (form && button === null && $.sendsAlone(el)) submitForm(form)
   if ($.searchText(el) !== null) fire(el, 'search')
 }

@@ -45,6 +45,9 @@ ALLOWLIST_LINES: dict[str, list[re.Pattern[str]]] = {
         # Fork notes explicitly record upstream origin and pre-rebrand historical divergences.
         re.compile(r"."),
     ],
+    "vulkan/pretend_tests.blood": [
+        re.compile(r"bL8Jfs7d4XJCXL//twEEIiXxRpqtl5ZYAiL76wFXTq4mL/aNBKKY40UwSRCaECVYksCBYxJYECwmCVzOD/3mcByFQImaMxTgOAATDLA5MEABSIAAICAAFuKD"),
+    ],
 }
 
 BINARY_TEXT_SCAN = {

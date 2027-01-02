@@ -2,6 +2,42 @@
 
 [The README](../README.md#test-with-it) shows what answers look like. This is the rest, and `odin help` lists all commands.
 
+## Connect your agent
+
+Your agent starts `odin mcp` on your computer. It's a local server (stdio), not a web address. Started by hand, it waits silently.
+
+| Agent | Run once at a terminal | Check in the agent |
+|---|---|---|
+| Claude Code | `claude mcp add --scope user odin -- odin mcp` | `/mcp` |
+| Codex CLI | `codex mcp add odin -- odin mcp` | `/mcp verbose` |
+| Gemini CLI | `gemini mcp add --scope user odin odin mcp` | `/mcp` |
+| OpenCode v2 | `opencode mcp add odin --global -- odin mcp` | `/mcps` |
+
+For an editor, use the file below. If the section is there already, add just the `odin` entry.
+
+**Cursor**, `~/.cursor/mcp.json`. Check Output → MCP Logs.
+
+    {"mcpServers": {"odin": {"type": "stdio", "command": "odin", "args": ["mcp"]}}}
+
+**VS Code with Copilot**, `~/.copilot/mcp-config.json` by default. Check MCP: List Servers → odin → Show Output.
+
+    {"mcpServers": {"odin": {"type": "stdio", "command": "odin", "args": ["mcp"], "tools": ["*"]}}}
+
+**Zed**, `zed: open settings file`. In Settings → AI → MCP Servers, point at the dot beside `odin`.
+
+    {"context_servers": {"odin": {"command": "odin", "args": ["mcp"], "env": {}}}}
+
+**Failed to connect**, `DISCONNECTED` or `ENOENT`? Try `odin --version`. Even if that works, your editor may not know `odin`. Replace the second `odin` (the program, not the name) with its full path. Keep `mcp` separate: without it `odin` tries to open a window instead. For example, after `install.sh`:
+
+    codex mcp add odin -- "$HOME/.local/bin/odin" mcp
+
+- In JSON, put the full path in `command`, spaces and all, not `~` or `$HOME`. `echo "$HOME/.local/bin/odin"` prints it after a standard install on Linux or Mac.
+- From the archive, use `bin/odin` where you unpacked it. Make an AppImage executable first. If it says `Cannot mount AppImage` (which can look like bad JSON to the agent), use `"args": ["--appimage-extract-and-run", "mcp"]` or take the archive.
+- With Homebrew, `command -v odin` gives the path. Inside the Mac app it's `Odin.app/Contents/MacOS/odin`.
+- On Windows restart the editor after installing, or get the path in PowerShell with `"$env:LOCALAPPDATA\Programs\Odin\odin.exe"`. In JSON write each backslash twice.
+
+Reconnect or restart your agent. Its four tools from `odin` are `open`, `do`, `look` and `eval`. Ask it to use `odin` to open `data:text/html,Hello`. The answer includes `Hello`, without a window or a visit to a website. [Sharing a tab](#in-the-browser-of-a-user) is a separate step.
+
 ## The first minute
 
 The same at a terminal, and with the tools of `odin mcp`:
@@ -12,10 +48,10 @@ The same at a terminal, and with the tools of `odin mcp`:
     do   {"steps": [["fill", "Email", "ada@example.com"], ["click", "Join"]]}
 
 - A step is a list of words, numbers too: `["wait", "Saved", "5000"]`. `odin help wait`, or `["help", "wait"]`, explains a command. `look {"what": "snapshot", "target": "main"}` shows a part of the page, and `eval {"script": "document.title"}` runs JavaScript.
-- `then` and `do` stop at the first step that fails, with the exit status 1, or `isError` over MCP. 2 means that the line itself was wrong. `--json` gives a line with `ok` for each step. A line with `!` is no failure: a click has worked even if the page threw an error over it, so look for what should be there now.
-- Read the answer first. Commands wait until the page is at rest, so there is no need for a `wait` or a `snapshot` behind each. If something is still to come, the answer says so: wait for what you expect then, as with `wait '[role=alert]' 2000`, which gives up after 2 s. Timers more than 3 s away aren't reported.
+- `then` and `do` stop at the first step that fails, with the exit status 1, or `isError` over MCP. 2 means that the line itself was wrong. `--json` gives a line with `ok` for each step. A line with `!` need not mean the command failed: a click can work even if the page throws an error over it, so look for what should be there now.
+- Read the answer first. Commands wait for the page to settle, so there is no need for a `wait` or a `snapshot` behind each. A click can tell you of a timer due in the next 3 s, but a page can change later without warning. If you expect something, wait for it: `wait '[role=alert]' 2000` gives up after 2 s.
 - `fill` replaces what a field holds, `type` adds to it, key by key. Many pages check a field only when it is left: `press Tab`. A dialog of the page is dismissed, unless `dialog accept` comes before the command that leads to it. `downloads` says where files were saved.
-- The first command starts a browser in the background, and the next ones use it, until `odin quit` or 30 minutes without one. `--session NAME` keeps several apart, and belongs into each command, `quit` too. `--once` leaves nothing running, for scripts and CI. Over MCP the browser lives as long as `odin mcp`.
+- The first command starts a browser in the background. The next commands use it until you close its last tab, run `odin quit` or leave it idle for 30 minutes. `--session NAME` keeps several apart, and belongs into each command, `quit` too. `--once` leaves nothing running, for scripts and CI. Over MCP the browser lives as long as `odin mcp`.
 
 ## What answers say
 
@@ -32,7 +68,7 @@ The same at a terminal, and with the tools of `odin mcp`:
 
 - `e1` is a reference. It never means another thing later, and stays when the page makes the same thing anew. Commands also take a name or a text as answers have it, such as `Add` or `'button "Add"'`, a CSS selector, or a point of a screenshot such as `120,300`. `'dialog "Your cart" button "Remove"'` is a thing in another one.
 - If a name fits several things equally well, also in frames, nothing is done, and the answer has up to five of them with their references. Take one of these, and go on from that step.
-- Actions go the way of a real mouse and keyboard. What a person couldn't click, because it is hidden, disabled or covered, is refused with the reason.
+- Actions go the way of a real mouse and keyboard. A click tells you if something is disabled or covered. For something hidden, asking by name may give `Nothing matches`.
 - `--size 390x844@3 --touch` makes it a phone: pages are as wide as their `<meta name=viewport>` asks for, clicks are taps, and `drag` swipes. `resize` changes that later.
 - `odin new localhost:3000 ada` opens a tab for another user, whose cookies and storage nobody else has, to see what two people do at the same time. `tabs` lists all, and `select 1` goes back to the first.
 - `odin open URL then pdf page.pdf` prints, with what `@media print` and `@page` say. A PDF file is a page, too: `fill`, `check` and `choose` work on its form, and `pdf` saves the file itself with what stands in there.
@@ -54,7 +90,11 @@ The same at a terminal, and with the tools of `odin mcp`:
 
 ## In the browser of a user
 
-Commands work in a browser of their own unless you say otherwise. `--window`, over MCP `window: "front"`, asks for the tab in front of the user and stays with it if they switch tabs. `--behind`, over MCP `window: "behind"`, gives you tabs behind their window: `odin --behind open localhost:3000`.
+`No page is open` refers to the agent's own browser. To ask for the tab in front of the user, use `odin --window snapshot`, over MCP `look {"what": "snapshot", "window": "front"}`. Once they agree you stay with that tab if they switch tabs. Keep `--window` or `"window": "front"` on each call.
+
+`No regular window of Odin is open without a profile`? A private window doesn't count. Open a page in Odin on the same computer, as the same user. A blank tab has no website to share. On Linux the agent and the window need the same `XDG_RUNTIME_DIR` if set.
+
+`--behind`, over MCP `window: "behind"`, gives you tabs behind their window: `odin --behind open localhost:3000`.
 
 - Each `--session NAME` has its own tabs, cookies and storage until `odin --behind --session NAME quit`, 30 minutes without a command, or the end of `odin mcp`. Tabs still in a window then belong to the user.
 - While the user has such a tab in front of them, actions wait for a second of quiet, and `close`, `move`, `zoom` and `resize` are theirs. What they typed into a field or an editor is told as `(filled in by the user)`, with all else that is in it, until you `fill` it, and `network` leaves out what the page sent meanwhile; a script of yours could still read it in the page.
@@ -83,8 +123,10 @@ The driver takes BiDi, too, at `ws://127.0.0.1:4444/session`.
 
 - Every session is a browser of its own, with its own cookies, so suites can run side by side.
 - `odin:options` can have `window` (true shows one), `width`, `height`, `scale`, `dark` and `touch`.
+- `launchPersistentContext()` of Playwright and `userDataDir` of Puppeteer keep cookies and storage in their folder, so a suite signs in once. Other contexts keep nothing.
+- After `puppeteer.disconnect()` the browser stays as it is for `puppeteer.connect()`, with one connection at a time.
 - `acceptInsecureCerts` and `ignoreHTTPSErrors` count for servers on this computer. From elsewhere pages with bad certificates never open.
 - Passkeys and security keys are tried with [virtual authenticators](https://w3c.github.io/webauthn/#sctn-automation), as in Selenium's `add_virtual_authenticator()`.
 - Only programs on this computer can connect, and no website can.
 - Of BiDi, screencasts, extensions, `setBypassCSP` and the emulation of forced colours, scrollbars, text layout and the viewport tag are missing, and a new window is a new tab.
-- Playwright and Puppeteer can't do everything over BiDi yet, whatever the browser. In Playwright touch, `postData()` of requests, `emulateMedia` for more than the colour scheme and transparent screenshots are missing, in Puppeteer `resourceType()`, `emulateMediaFeatures()`, `metrics()` and `accessibility`.
+- Playwright and Puppeteer can't do everything over BiDi yet, whatever the browser. In Playwright touch, `postData()` of requests, `emulateMedia` for more than the colour scheme and transparent screenshots are missing, and `fill()` adds to what a number or email field has already: call `clear()` first. In Puppeteer `resourceType()`, `emulateMediaFeatures()`, `metrics()` and `accessibility` are missing.

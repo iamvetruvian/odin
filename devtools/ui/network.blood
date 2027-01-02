@@ -70,14 +70,17 @@ function drawList() {
     const name = (x.method === 'GET' ? '' : `${x.method} `) + (u ? u.pathname.split('/').filter(Boolean).at(-1) || '/' : x.url) + (u?.search || '')
     const e = make('div', { className: `net-row${failed(x) ? ' bad' : ''}${x.key === st.one ? ' on' : ''}`, style: `top:${i * ROW}px`, role: 'option', 'aria-selected': x.key === st.one, title: x.url },
       make('span', { textContent: name }), make('span', { textContent: statusTxt(x) }), make('span', { className: 'soft', textContent: kindOf(x) }),
-      make('span', { textContent: x.cached ? 'cached' : x.socket ? (x.count || '') : x.status ? sizeTxt(x.size) : '' }),
+      make('span', { textContent: x.cached ? 'cached' : x.socket ? (x.count || '') : x.status ? sizeTxt(x.wire || x.size) : '' }),
       make('span', { textContent: x.time === null || x.served ? '' : timeTxt(x.time) }), make('span', {}, bar))
     e.onmousedown = () => { st.one = x.key; drawList(); drawDetail() }
     rows.push(e)
   }
   listInner.replaceChildren(...rows)
-  const bytes = filtered.reduce((n, x) => n + (x.cached ? 0 : x.size), 0), bad = filtered.filter(failed).length
-  if (sumEl) sumEl.textContent = `${filtered.length} req, ${sizeTxt(bytes)}${bad ? `, ${bad} failed` : ''}`
+  const sum = of => filtered.reduce((n, x) => n + (x.cached || x.served ? 0 : of(x)), 0), wire = sum(x => x.wire || x.size), size = sum(x => x.size), bad = filtered.filter(failed).length
+  if (sumEl) {
+    sumEl.textContent = `${filtered.length} req, ${sizeTxt(wire)}${bad ? `, ${bad} failed` : ''}`
+    sumEl.title = size > wire ? `${sizeTxt(size)} unpacked` : ''
+  }
 }
 
 const line = (k, v) => make('div', {}, make('span', { className: 'name', textContent: k }), ': ', `${v}`)

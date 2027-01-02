@@ -127,9 +127,20 @@ fn holds_on(w: u64) -> bool needs { System } {
 
 priv fn packed(at: Point) -> u64 { (at.x & 0xFFFF).cast_unsigned().to_u64() | (at.y & 0xFFFF).cast_unsigned().to_u64() << 16 }
 
+/// Windows also says that a mouse moved when another window comes, goes or slides, as the frame of Narrator does at each key. Pages in Edge and Chrome hear nothing of that: tools/win/probe-still.
+fn Pane.rests(p: Pane, there: u64) -> bool { p.tracks && p.mouse == there }
+
+test "a mouse that rests has not moved, until it leaves or a button goes down" {
+    let p = Pane { id: 1, head: 0, window: 0, next: 0, width: 10, height: 5, tracks: true, mouse: packed(Point { x: 3, y: 4 }) }
+    assert p.rests(packed(Point { x: 3, y: 4 })) && !p.rests(packed(Point { x: 4, y: 3 })) && !p.rests(packed(Point { x: 3, y: 4 }) | 1 << 32)
+    assert !Pane { tracks: false, ..p }.rests(p.mouse) && !Pane { id: 1, head: 0, window: 0, next: 0, width: 10, height: 5, tracks: true }.rests(p.mouse)
+}
+
 priv fn move_mouse(w: u64, at: Point, held: u64, pen: Option<desk.Pen> = .None) needs { System } {
-    let (p, scale) = (see<Pane>(own(w)), scale_of(w))
+    let (p, scale, there) = (see<Pane>(own(w)), scale_of(w), packed(at) | (held & 0x73) << 32)
     if p.holds { return if !p.is_raw && pen.is_none() { follow(w, held) } }
+    if pen.is_none() && p.rests(there) { return }
+    set(own(w), Pane { mouse: there, ..p })
     tell(.Mouse { id: p.id, kind: .Move, x: points(at.x, scale), y: points(at.y, scale), button: 0, clicks: 0, held: (held & 0x73).to_u8(), flags: flags(), pen })
 }
 
@@ -150,6 +161,7 @@ priv fn press(w: u64, button: u8, down: bool, b: u64, held: u64, pen: Option<des
         // Whoever pulls a selection out of the window goes on with that.
         let _ = user(c"SetCapture", [w])
     } else if held & 0x73 == 0 && pen.is_none() { let _ = user(c"ReleaseCapture", []) }
+    p.mouse = std.u64.MAX
     set(at, p)
     tell(.Mouse { id: p.id, kind: if down { .Down } else { .Up }, x: points(place.x, scale), y: points(place.y, scale), button, clicks: p.clicks, held: (held & 0x73).to_u8(), flags: flags(), pen })
 }
@@ -415,8 +427,8 @@ priv fn type_units(w: u64, units: [u16]) needs { System } {
 fn know_caret(w: u64, at: Option<(f32, f32, f32)>, secret: bool) needs { System } {
     let p = see<Pane>(own(w))
     let at: Option<(f32, f32, f32)> = if secret { .None } else { at }
-    // Fingers have no keys to hold, and `call_keys` has to wait whenever it changes.
-    if p.has_method != at.is_some() && (at.is_some() || secret || !p.by_hand) {
+    // Fingers have no keys to hold, and `call_keys` has to wait whenever it changes. In the middle of a word the keyboard is on its way to another field, or there was `leave_draft`.
+    if p.has_method != at.is_some() && (at.is_some() || secret || !p.by_hand && !p.has_draft) {
         let as_usual: u64 = 0x10
         let _ = imm(c"ImmAssociateContextEx", [w, 0, if at.is_some() { as_usual } else { 0 }])
         p.has_method = at.is_some()
@@ -474,14 +486,17 @@ fn move_keys(w: u64, comes: bool) needs { System } {
     let _ = given(see<Pane>(own(w)).keys, if comes { try_show } else { try_hide }, [])
 }
 
+/// `GCS_RESULTSTR`: a text that stays.
+priv const FINAL: u64 = 0x800
+
 /// It wrote something: `about` says what there is.
 priv fn write(w: u64, about: u64) needs { System } {
     let (at, method) = (own(w), imm(c"ImmGetContext", [w]))
     if method == 0 { return }
-    let (final, draft, caret) = (0x800u64, 8u64, 0x80u64)
+    let (draft, caret) = (8u64, 0x80u64)
     let p = see<Pane>(at)
-    if about & final != 0 {
-        let all = written(method, final)
+    if about & FINAL != 0 {
+        let all = written(method, FINAL)
         set(at, Pane { has_draft: false, ..p })
         if !p.leaves && all != "" { tell(.Text { id: p.id, text: all, back: 0 }) }
     }
@@ -504,6 +519,11 @@ priv fn written(method: u64, which: u64) -> str needs { System } {
 }
 
 priv fn end_draft(w: u64) needs { System } {
+    // Windows' own for Korean ends the draft first, and what became of it waits right behind that. It is one thing, which `write` tells.
+    let (m, stays) = (lend(Message {}), 0u64)
+    let goes_on = low(user(c"PeekMessageW", [m, w, 0x10F, 0x10F, stays])) != 0
+    let m: Message = back(m)
+    if goes_on && m.b & FINAL != 0 { return }
     let at = own(w)
     let p = see<Pane>(at)
     set(at, Pane { has_draft: false, ..p })

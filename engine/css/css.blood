@@ -33,9 +33,9 @@ pub struct Css {
     /// `Pseudo.index`. See `Css.pseudo`.
     pub of_pseudo: Map<(u32, u32), u32>
 
-    /// The stylesheets that are files of their own, each with its address and its place in `page.REFERRER_POLICIES`, and which of them was the
-    /// first to name an address, by the word of that.
-    pub outside: Vec<(str, u8)> = []
+    /// The stylesheets that are files of their own, each with its address, its place in `page.REFERRER_POLICIES` and whether scripts must not
+    /// look into it, and which of them was the first to name an address, by the word of that.
+    pub outside: Vec<(str, u8, bool)> = []
     named_by: Map<u32, u32> = Map.new()
     /// Some style has `contain-intrinsic-size: auto`, so elements remember how large they were.
     pub keeps_sizes: bool = false
@@ -217,8 +217,9 @@ pub struct Viewport {
     pub height: f32
     /// Device pixels per CSS pixel.
     pub scale: f32
-    /// `font.Fonts.fine`
+    /// `font.Fonts.fine`, `font.Fonts.level`
     pub fine: bool = false
+    pub level: font.Level = .None
     pub dark: bool
     pub reduced_motion: bool
     pub contrast: bool = false
@@ -265,7 +266,10 @@ fn Viewport.is_paper(v: Viewport) -> bool { v.print || v.paper }
 
 pub const NO_VIEW: Viewport = Viewport { width: 0.0, height: 0.0, scale: 1.0, dark: false, reduced_motion: false, touch: false, print: false }
 
-pub fn Css.new() -> Css {
+pub fn Css.new() -> Css { Css { props: prop_names(), ..Css.unnamed() } }
+
+/// One that knows no property by its name, which takes most of the time.
+priv fn Css.unnamed() -> Css {
     Css {
         styles: [Style.initial()], of_node: [], restarts: 0, of_pseudo: Map.new(), strings: [""],
         gradients: [Gradient { shape: .Linear { angle: 0.0 }, stops: [], repeating: false }], shadows: [[]],
@@ -275,7 +279,7 @@ pub fn Css.new() -> Css {
         areas: [Areas { columns: 0, cells: [] }], contents: [[]], counters: [[]], transitions: [Timing.new()],
         animations: [Timing.new()], timelines: [Timelines.new()], slopes: [[]], names: [[]], dashes: [[]], features: [[]], palettes: [.Normal], alternates: [[]], quotes: [[]], scrollings: [NO_SCROLLING], anchorings: [Anchoring.new()], castings: [Casting {}], extras: [NO_EXTRA],
         wides: [WideBits { space: .Srgb, v: [0; 3], alpha: std.u32.MAX, legacy: true }],
-        families: [[]], exprs: [Expr { op: .Add, a: px(0.0), b: px(0.0) }], calc_sizes: [no_calc_size()], known: Map.new(), props: prop_names(),
+        families: [[]], exprs: [Expr { op: .Add, a: px(0.0), b: px(0.0) }], calc_sizes: [no_calc_size()], known: Map.new(), props: Map.new(),
         words: dom.Words.new(), now: 0.0, still: false, base: "", cascade: Cascade.new(), queries: Selectors.new(), known_queries: Map.new(), symbol_styles: Map.new(),
         known_images: Set.new(), looked_at: 0, rewritten: Set.new(), reordered: Set.new(),
     }
@@ -295,6 +299,15 @@ pub fn Css.has_columns(c: Css) -> bool { c.cascade.sel.columns }
 
 /// The style of a pseudo-element, if there is one.
 pub fn Css.pseudo(c: Css, n: dom.NodeId, p: Pseudo) -> Option<u32> { c.of_pseudo.get_cloned((n.i, p.index().to_u32())) }
+
+/// Whether a `<details>` shows what is behind its summary. A closed one does as well if the page has a `content-visibility` of its own for `::details-content`, as for filters that are
+/// always open on wide screens, or leaves it no box that could hide anything. Measured with `site/js/shut`.
+pub fn Css.shows_details(c: Css, d: dom.Dom, n: dom.NodeId) -> bool {
+    let is_open = d.has_attr(n, "open")
+    let .Some(k) = c.pseudo(n, .DetailsContent) else { return is_open }
+    let s: view Style = c.styles[k]
+    s.display == .Contents || s.display != .None && !s.skips() && (is_open || s.own_visibility)
+}
 
 /// A length in pixels, with percentages of `basis`.
 @inline(always)
@@ -321,6 +334,45 @@ pub fn Css.add_sheet(mut c: Css, mut d: dom.Dom, node: dom.NodeId, source: str, 
 
 pub fn Css.remove_sheet(mut c: Css, node: dom.NodeId) { c.cascade.remove(node) }
 
+/// Adds a sheet of the user, for all trees of the page: weaker than what the page says, and stronger with `!important`.
+pub fn Css.add_user_sheet(mut c: Css, mut d: dom.Dom, source: str) {
+    let k = c.take_cascade()
+    k.start(mut c, mut d)
+    let s = k.read_sheet(mut c, mut d, source, "")
+    k.users.push(k.put_sheet(move s))
+    k.changed = true
+    c.cascade = move k
+}
+
+/// Replaces the user's sheets, for all trees of the page.
+pub fn Css.set_user_sheets(mut c: Css, mut d: dom.Dom, sources: Vec<str>) {
+    let k = c.take_cascade()
+    k.start(mut c, mut d)
+    for i in k.users.clone() { k.drop_sheet(i) }
+    k.users.clear()
+    for source in sources {
+        let s = k.read_sheet(mut c, mut d, source, "")
+        k.users.push(k.put_sheet(move s))
+    }
+    k.changed = true
+    c.cascade = move k
+}
+
+/// What a sheet or some declarations would have from elsewhere, if anything. In plugins that isn't allowed: an address can carry what they saw.
+pub fn loads(source: str) -> Option<str> {
+    let words = dom.Words.new()
+    for t in tokenize(mut words, source) {
+        let word = words.text(t.word).to_owned()
+        match t.kind {
+            .Url => if !word.starts_with("#") && !word.ascii_lower_str().starts_with("data:") { return .Some("url($word)") }
+            .At => if word.ascii_lower_str() == "import" { return .Some("@import") }
+            .Function => if word.ascii_lower_str() is "src" | "image" | "image-set" | "-webkit-image-set" { return .Some("$word()") }
+            _ => {}
+        }
+    }
+    .None
+}
+
 /// For reading declarations as a sheet of the page would.
 pub fn Css.scratch(c: Css) -> Cx {
     let x = Cx.new(Style.initial(), c.cascade.scratch.view)
@@ -331,17 +383,17 @@ pub fn Css.scratch(c: Css) -> Cx {
 /// `apply` needs all of `Css` while the cascade goes over its own tables.
 pub fn Css.take_cascade(mut c: Css) -> Cascade { std.mem.replace(mut c.cascade, Cascade.new()) }
 
-/// Whether the tables have grown so much that it is time for `start_over`.
-pub fn Css.is_full(c: Css) -> bool { c.cascade.fresh_size > 0 && c.cascade.size(c) > c.cascade.fresh_size * 4 + SPARE }
+/// Whether the tables have grown so much that it is time for `start_over`. A large page stands still for some 50 ms then, so while it `rests` half of that is enough.
+pub fn Css.is_full(c: Css, rests: bool = false) -> bool { c.cascade.fresh_size > 0 && c.cascade.size(c) * (if rests { 2u64 } else { 1 }) > c.cascade.fresh_size * 4 + SPARE }
 
 /// Whether most of that is of no use any more. A page that only became larger needs it, and goes on.
-pub fn Css.is_waste(mut c: Css, d: dom.Dom) -> bool {
+pub fn Css.is_waste(mut c: Css, d: dom.Dom, rests: bool = false) -> bool {
     let used = Vec.filled<bool>(c.styles.len(), false)
     for i in 0..std.num.min(c.of_node.len(), d.nodes.len()) { if d.nodes[i].flags & dom.CONNECTED != 0 { used[c.of_node[i]] = true } }
     for (key, i) in c.of_pseudo.entries() { if d.nodes[key.0].flags & dom.CONNECTED != 0 { used[i] = true } }
     let size = c.cascade.size(c)
     c.cascade.fresh_size = size * used.count({ x => x }) / used.len()
-    c.is_full()
+    c.is_full(rests)
 }
 
 /// Whoever lays out and paints knows all styles as they are now. What movers left behind may stand for something else from here on.
@@ -383,8 +435,8 @@ pub fn Css.take_imports(mut c: Css) -> Vec<Import> {
     out
 }
 
-/// The stylesheet that asks for the file at this address, if it is a file itself, and its referrer policy.
-pub fn Css.asker(c: Css, address: str) -> Option<(str, u8)> {
+/// The stylesheet that asks for the file at this address, if it is a file itself, its referrer policy, and whether scripts must not look into it.
+pub fn Css.asker(c: Css, address: str) -> Option<(str, u8, bool)> {
     let k = c.named_by.get_cloned(c.words.find(address)?.id)?
     .Some(c.outside[k].clone())
 }
@@ -412,6 +464,7 @@ pub fn Css.update(mut c: Css, mut d: dom.Dom, mut fonts: font.Fonts, view: Viewp
     c.scale = view.steps()
     fonts.grid = c.scale
     fonts.fine = view.fine && !view.is_paper()
+    fonts.level = if view.is_paper() { .None } else { view.level }
     let k = c.take_cascade()
     let effect = k.update(mut c, mut d, mut fonts, view)
     c.cascade = move k
@@ -627,14 +680,19 @@ pub fn Css.matches(mut c: Css, mut d: dom.Dom, n: dom.NodeId, selector: str) -> 
 }
 
 /// Any colour as `#rrggbb`, without how clear it is.
-pub fn plain_color(text: str) -> Option<str> {
+pub fn plain_color(text: str) -> Option<str> { .Some("#${std.text.fmt_hex_u64((color_in(text, BLACK, false)?.rgba >> 8).to_u64(), 6)}") }
+
+/// A colour that is no part of a stylesheet, where text has the colour `current` and the page is `dark` or not.
+pub fn color_in(text: str, current: Color, dark: bool) -> Option<Color> {
     let text = text.trim()
-    if text == "" || text.contains("\0") { return .None }
-    let c = Css.new()
+    if text == "" || text.contains("\0") || keyword<Common>(text).is_some() { return .None }
+    let c = Css.unnamed()
     let x = Cx.new(Style.initial(), NO_VIEW)
+    x.s.color = Color { rgba: current.rgba }
+    x.s.scheme.dark = dark
     let v = tokenize(mut c.words, text)
-    if text.ascii_lower_str() is "inherit" | "initial" | "unset" | "revert" | "revert-layer" | "revert-rule" || !apply(mut c, mut x, .Color, v) { return .None }
-    .Some("#${std.text.fmt_hex_u64((x.s.color.rgba >> 8).to_u64(), 6)}")
+    if !apply(mut c, mut x, .StopColor, v) { return .None }
+    .Some(Color { rgba: x.s.stop_color.rgba })
 }
 
 /// The nearest one that fits, from `n` on outwards, which is `:scope` for all of them.

@@ -14,7 +14,6 @@ priv const OURS: str = "org.a11y.atspi."
 
 fn Access.answer(mut a: Access, mut b: odin.Browser, x: Thing, m: odin.window.Letter, mut v: odin.window.Values) -> Reply needs { odin.Machine } {
     let g = m.given()
-    if m.interface == "org.freedesktop.DBus.Peer" { return .Says("") }
     if m.interface == "org.freedesktop.DBus.Properties" {
         let of = g.text()
         let faces = a.interfaces(x)
@@ -119,7 +118,7 @@ fn Access.interfaces(a: Access, x: Thing) -> Vec<str> {
     if x == .App { return ["Accessible", "Application"] }
     let out: Vec<str> = ["Accessible", "Component", "Collection"]
     let .Item(number, id) = x else { return out }
-    if id == page.FIRST_ITEM && number != a.sight.face { out.push("Document") }
+    if id == page.FIRST_ITEM && !a.is_panel(number) { out.push("Document") }
     let i = a.tree(number) ?? return out
     let item = a.trees[i].at(id) ?? return out
     if action_of(item) != "" { out.push("Action") }
@@ -246,7 +245,7 @@ fn Access.name(a: Access, x: Thing) -> str {
         .App => "Odin"
         .Window => a.sight.title.clone()
         // The bar and the menus are just there.
-        .Item(number, page.FIRST_ITEM) if number == a.sight.face => ""
+        .Item(number, page.FIRST_ITEM) if a.is_panel(number) => ""
         _ => if a.item(x) is .Some(i) { i.name.clone() } else { "" }
     }
 }
@@ -332,7 +331,7 @@ fn Access.role(a: Access, x: Thing) -> u32 {
     match x {
         .App => application
         .Window => frame
-        .Item(number, page.FIRST_ITEM) => if number == a.sight.face { panel } else { web }
+        .Item(number, page.FIRST_ITEM) => if a.is_panel(number) { panel } else { web }
         _ => if a.item(x) is .Some(i) { role_number(i) } else { 0 }
     }
 }
@@ -742,7 +741,7 @@ priv fn Access.answer_links(a: Access, b: odin.Browser, i: u64, id: u64, member:
             v.group()
             v.text(if to == .Nothing { "" } else { a.bus.name })
             // The library that most programs use takes a link for the item itself where both have one path, and crashes.
-            v.text(if to == .Nothing { to.path() } else { "${to.path()}$LINK" })
+            v.text(if to == .Nothing { to.path() } else { "${a.path(to)}$LINK" })
             .Says("(so)")
         }
         "GetLinkIndex" => {
@@ -764,6 +763,7 @@ priv fn Access.answer_links(a: Access, b: odin.Browser, i: u64, id: u64, member:
 /// What is selected in a list or something like it. The choices of a `<select>` are in the list that it opens.
 fn Tree.chosen(t: Tree, id: u64) -> Vec<u64> { [c for c in t.choices(id) if t.at(c) is .Some(x) && x.states & page.SELECTED != 0] }
 
+/// What there is to choose from in there.
 fn Tree.choices(t: Tree, id: u64) -> Vec<u64> {
     let out: Vec<u64> = []
     let work = t.inside(id)

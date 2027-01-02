@@ -18,7 +18,7 @@ const { stringify } = JSON
 const BEHIND = '\uffff'
 const needKey = value => $.dbKey(value) ?? $.fail('DataError', 'The parameter is not a valid key.')
 
-let rangeOf, makeRange
+let isRange, rangeOf, makeRange
 
 class IDBKeyRange {
   #r
@@ -56,9 +56,11 @@ class IDBKeyRange {
   }
   static {
     makeRange = (from, to, fromOpen = false, toOpen = false) => new IDBKeyRange(KEY, { from, to, fromOpen, toOpen })
+    // Also one of another window.
+    isRange = value => isObject(value) && #r in value
     // What an argument that is a key or a range asks for.
     rangeOf = (value, required) => {
-      if (isObject(value) && #r in value) return value.#r
+      if (isRange(value)) return value.#r
       if (value === undefined || value === null) {
         if (required) $.fail('DataError', 'No key or key range specified.')
         return { from: null, to: null, fromOpen: false, toOpen: false }
@@ -444,8 +446,8 @@ class T {
     if (this.state === 'done') return
     if (failures() > before && !this.committing) return this.abort(aborted('A listener failed.'))
     if (error && kept) return this.abort(error)
-    // Promises that the event settled still belong to it, so the rest is another task.
-    $.later(() => {
+    // Promises that the event settled still belong to it, so the rest comes right after them: what they say may have a test suite close the page at once.
+    $.next(() => {
       if (this.state === 'done') return
       this.state = 'inactive'
       this.running = null
@@ -538,7 +540,7 @@ handlers(IDBTransaction, 'abort complete error')
 const DIRECTIONS = ['next', 'nextunique', 'prev', 'prevunique']
 // What `getAll(query, count)` or `getAll({ query, count, direction })` asks for.
 const wanted = (first, second) => {
-  const isPlain = isObject(first) && !(first instanceof IDBKeyRange) && !(first instanceof Date) && !Array.isArray(first) && !$.isBytes(first)
+  const isPlain = isObject(first) && !isRange(first) && !(first instanceof Date) && !Array.isArray(first) && !$.isBytes(first)
   const { query, count, direction = 'next' } = isPlain ? first : { query: first, count: second }
   return {
     r: rangeOf(query, false),
@@ -1299,9 +1301,8 @@ class IDBDatabase extends EventTarget {
 }
 handlers(IDBDatabase, 'abort close error versionchange')
 
-// Pages without an origin have no databases.
 const databaseAt = name => {
-  if ($.origin() === 'null') $.fail('SecurityError', 'Access to the IndexedDB API is denied in this context.')
+  if ($.keepsNothing()) $.fail('SecurityError', 'Access to the IndexedDB API is denied in this context.')
   // Text for the browser has no halves of characters.
   const id = name.isWellFormed() ? name : stringify(name)
   if (!databases.has(id)) databases.set(id, new Data(name, id))

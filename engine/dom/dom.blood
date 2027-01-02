@@ -155,7 +155,8 @@ pub struct Control {
     /// means that a script took the choice away; for a `<dialog>`, `value` is its `returnValue`.
     pub value: str
     pub value_set: bool
-    /// The user typed it last, so it may not be valid, and limits to its length count.
+    /// The user typed it last, so it may not be valid, and limits to its length count. For an `<option>`: somebody chose it, or took that
+    /// back, so its attribute doesn't count any more.
     pub typed: bool
     /// A person typed into this field or editor, and no agent in their place, whatever scripts made of that; and what an agent wrote in the place of
     /// all of it since then. `web.claim`
@@ -169,6 +170,8 @@ pub struct Control {
     /// Whether a checkbox, a radio button or an option is on. Counts once `checked_set`.
     pub checked: bool
     pub checked_set: bool
+    /// The option that a `<select>` for one choice shows. In there no other one is on.
+    pub shown: NodeId = NONE
     pub indeterminate: bool
     /// The selected text, in UTF-16 units. Equal ends are the caret. In a date: the part that keys are for, and how many digits
     /// were typed into it.
@@ -197,7 +200,14 @@ pub struct Control {
     pub fit_for: str = ""
     /// What it was scrolled to last, unless something else scrolled it since.
     pub aim: NodeId = NONE
+    /// How it is with a film or a song, for `:paused` and its kin, once anybody asked for that: bits from `FILM_KNOWN` on.
+    pub film: u8 = 0
 }
+
+pub const FILM_KNOWN: u8 = 1
+pub const FILM_PLAYS: u8 = 2
+pub const FILM_SEEKS: u8 = 4
+pub const FILM_MUTED: u8 = 8
 
 pub struct File {
     /// With the way to it if it is out of a folder that the user chose: `Photos/sub/a.txt`.
@@ -257,6 +267,8 @@ pub struct Dom {
     pub version: u64
     /// Goes up only when nodes come, go or move.
     pub tree_version: u64
+    /// How many of these were only text or comments.
+    pub words_moved: u64 = 0
     /// Goes up only when something changes by which lists such as `getElementsByClassName` find elements, besides the tree.
     pub named_version: u64 = 0
     /// Goes up only when a custom element may belong to another form, or may be off or on now.
@@ -268,9 +280,13 @@ pub struct Dom {
     pub shows: Set<str>
     /// The attributes that some selector asks for.
     pub asked: Set<str>
+    /// The numbers of the words for classes, ids and attributes that rules of the page ask for in a `:has()`.
+    pub asked_inside: Set<u32> = Set.new()
     /// Nodes that layout has to look at again: something about them changed, or what is right inside, or they are
     /// new. Layout empties it. `DOCUMENT` stands for all of them.
     pub touched: Vec<NodeId>
+    /// Which boxes with `overflow: auto` have room for a bar at the side, and for one below, by their node: `layout.Tree.fit_bars`.
+    pub bars: Map<u32, (bool, bool)> = Map.new()
     /// Names of what is in drawings that came into the document or left it since the last layout, and whether styles can say each.
     pub renamed: Vec<(str, bool)> = []
     /// Elements the page has to act on, because they load, run or style something: they came into the
@@ -288,6 +304,8 @@ pub struct Dom {
     pub sized: Vec<NodeId>
     /// Other frames are in the document than before, or they are called something else.
     pub frames_changed: bool
+    /// Those whose `sandbox` says something else than the browser has heard: `Page.tell_boxes`.
+    pub reboxed: Vec<NodeId> = []
     /// The user or a script changed what a control holds.
     pub filled: bool
     /// Which controls those were, for whoever wants to know.
@@ -359,12 +377,16 @@ pub struct Dom {
     pub other_body: NodeId = NONE
     /// Some control says with `form` where it belongs, which can be anywhere.
     pub names_forms: bool = false
+    /// What a script got from a form by a name, with its `turn`: `form.old` finds it also after a script gave it another name.
+    pub past_names: Map<(NodeId, Word), (NodeId, u32)> = Map.new()
     /// What `slot.assign` gave out: a slot, and a node it shows.
     pub by_hand: Vec<(NodeId, NodeId)>
     /// Of those custom elements, the ones that belong to forms like controls do.
     pub form_customs: Set<u64>
     /// A node moves inside of the document, so it neither leaves nor comes.
     priv moving: bool
+    /// What comes and goes is only text in the place of text: `Dom.replace_children_with_text`.
+    priv only_words: bool = false
     /// How many `<base>` elements are in the document.
     pub bases: u32
     /// The forms of controls that the parser gave to a form which isn't around them, as in a table.
@@ -375,6 +397,8 @@ pub struct Dom {
     pub hover_too: NodeId = NONE
     /// The part of that control which the mouse is over, as `layout.part_number` counts them, or 0.
     pub hover_part: u8 = 0
+    /// The select whose list is open, and the choice that keys went to in there, which it shows until that closes.
+    pub led: [NodeId; 2] = [NONE; 2]
     /// In which states markers and buttons for scrolling are, by their element and the number of their `css.Pseudo`: a bit for each
     /// `css.PartState`. With 0 it is the element itself.
     pub part_states: Map<(u32, u32), u16> = Map.new()
@@ -528,6 +552,13 @@ fn Dom.let_go(mut d: Dom, n: NodeId) {
     d.loose.push(n)
 }
 
+/// The same for a tree that stood in the page beside its document, as `curtain` does. Scripts can have objects of what is in it, so it goes like all others.
+pub fn Dom.let_fall(mut d: Dom, top: NodeId) {
+    d.nodes[top.i].host = NONE
+    d.mark_connected(top, false)
+    d.let_go(top)
+}
+
 /// Frees what is among `Dom.loose`, but no tree whose top is one of `keep`.
 pub fn Dom.free_loose(mut d: Dom, keep: Set<u32>) {
     let stays: Set<u32> = Set.new()
@@ -544,9 +575,10 @@ pub fn Dom.new_element(mut d: Dom, name: str) -> NodeId { d.new_element_in(name,
 pub fn Dom.new_element_in(mut d: Dom, name: str, space: Space) -> NodeId {
     let n = d.add(.Element)
     d.nodes[n.i].space = space
-    // An SVG `<a>` or `<title>` isn't the HTML one, but `<svg>` itself counts as known.
+    // An SVG `<a>` or `<title>` isn't the HTML one, and `createElement('svg')` makes no drawing.
     let tag = d.tag(name)
-    d.nodes[n.i].tag = if space == .Html || tag == .Svg || tag == .Math { tag } else { .Other }
+    let own: Space = match tag { .Svg => .Svg, .Math => .Math, _ => .Html }
+    d.nodes[n.i].tag = if space == own { tag } else { .Other }
     if d.nodes[n.i].tag == .Other { d.nodes[n.i].name = d.words.word(name) }
     if d.nodes[n.i].tag == .Slot { d.has_slots = true }
     d.note_holder(n)
@@ -612,6 +644,7 @@ pub fn Dom.free_tree(mut d: Dom, n: NodeId) {
             let _ = d.owners.remove(x.i)
             if d.is_tag(x, .Form) { d.owners.retain { _, form => form != x } }
         }
+        if !d.past_names.is_empty() && d.is_tag(x, .Form) { d.past_names.retain { at, _ => at.0 != x } }
         if !d.by_hand.is_empty() { d.by_hand.retain { pair => pair.0 != x && pair.1 != x } }
         if !d.nonces.is_empty() { let _ = d.nonces.remove(x.i) }
         if !d.vouched.is_empty() { let _ = d.vouched.remove(x.i) }
@@ -903,13 +936,10 @@ pub fn Dom.count_columns(mut d: Dom, n: NodeId, count: u64) -> bool {
         d.columns.insert(n.i, top)
     }
     for _ in all.len()..count { d.append(top, d.new_element(" column")) }
-    for x in all.slice(std.num.min(count, all.len()), all.len()) {
-        d.remove(x)
-        d.free_tree(x)
-    }
+    for x in all.slice(std.num.min(count, all.len()), all.len()) { d.remove(x) }
     if count == 0 {
         let _ = d.columns.remove(n.i)
-        d.free_tree(top)
+        d.let_fall(top)
     }
     true
 }
@@ -961,9 +991,15 @@ pub fn Dom.is_connected(d: Dom, n: NodeId) -> bool {
 }
 
 /// The top of the tree around `n`, out of shadow trees too.
-pub fn Dom.root_through_shadows(d: Dom, n: NodeId) -> NodeId {
-    let at = d.root(n)
-    while d.is_shadow(at) { at = d.root(d.nodes[at.i].host) }
+pub fn Dom.root_through_shadows(d: Dom, n: NodeId) -> NodeId { d.root(d.out_of_shadows(n)) }
+
+/// `n`, or the outermost element whose shadow tree it is in.
+pub fn Dom.out_of_shadows(d: Dom, n: NodeId) -> NodeId {
+    let (at, top) = (n, d.root(n))
+    while d.is_shadow(top) {
+        at = d.nodes[top.i].host
+        top = d.root(at)
+    }
     at
 }
 
@@ -1022,17 +1058,32 @@ pub fn Dom.by_id(d: Dom, id: str, root: NodeId) -> NodeId {
 }
 
 /// The same for `root` and all elements inside of it, in document order, unless there are many: then looking at each is as quick.
-pub fn Dom.with_id(d: Dom, id: Word, root: NodeId) -> Option<Vec<NodeId>> {
+/// `or_name`: also those of HTML whose `name` it is.
+pub fn Dom.with_id(d: Dom, id: Word, root: NodeId, or_name: bool = false) -> Option<Vec<NodeId>> {
     let out: Vec<NodeId> = []
     let .Some(found) = d.ids.get_view(id.id) else { return .Some(out) }
     if found.len() > 16 { return .None }
     for i in 0..found.len() {
         let n = found[i]
-        if d.nodes[n.i].id == id && d.is_inside(n, root) && !out.contains(n) { out.push(n) }
+        if (d.nodes[n.i].id == id || or_name && d.has_name(n, id)) && d.is_inside(n, root) && !out.contains(n) { out.push(n) }
     }
     if out.len() > 1 { out.sort_by { a, b => if d.is_before(a, b) { .Less } else { .Greater } } }
     .Some(out)
 }
+
+/// The same for ids and names, however many there are.
+pub fn Dom.called(d: Dom, word: Word, root: NodeId) -> Vec<NodeId> {
+    if word != NO_WORD && d.with_id(word, root, true) is .Some(few) { return few }
+    let out: Vec<NodeId> = []
+    let at = root
+    while at.is_some() {
+        if word != NO_WORD && d.nodes[at.i].id == word || d.has_name(at, word) { out.push(at) }
+        at = d.following(at, root)
+    }
+    out
+}
+
+priv fn Dom.has_name(d: Dom, n: NodeId, word: Word) -> bool { d.nodes[n.i].space == .Html && d.attr(n, "name") is .Some(name) && name == d.words.text(word) }
 
 /// The same for a class.
 pub fn Dom.with_class(d: Dom, class: Word, root: NodeId) -> Option<Vec<NodeId>> {
@@ -1155,10 +1206,13 @@ pub fn Dom.touch(mut d: Dom, n: NodeId, dirty: Dirty) {
 }
 
 /// The same where nothing but new styles can change the layout.
-priv fn Dom.touch_styles(mut d: Dom, n: NodeId, dirty: Dirty) {
+fn Dom.touch_styles(mut d: Dom, n: NodeId, dirty: Dirty) { d.mark_styles(n, dirty, std.num.min(dirty, Dirty.Inside)) }
+
+/// `around`: what that is for all elements around it.
+priv fn Dom.mark_styles(mut d: Dom, n: NodeId, dirty: Dirty, around: Dirty) {
     d.version += 1
     if d.nodes[n.i].dirty < dirty { d.nodes[n.i].dirty = dirty }
-    let (at, around) = (if d.nodes[n.i].parent.is_some() { d.nodes[n.i].parent } else { d.nodes[n.i].host }, std.num.min(dirty, Dirty.Inside))
+    let at = if d.nodes[n.i].parent.is_some() { d.nodes[n.i].parent } else { d.nodes[n.i].host }
     while at.is_some() && d.nodes[at.i].dirty < around {
         d.nodes[at.i].dirty = around
         at = if d.nodes[at.i].parent.is_some() { d.nodes[at.i].parent } else { d.nodes[at.i].host }
@@ -1274,12 +1328,6 @@ pub fn Dom.move_node(mut d: Dom, parent: NodeId, n: NodeId, next: NodeId) {
     let (prev, after) = (d.nodes[n.i].prev, d.nodes[n.i].next)
     let (focus, hover, active) = (d.focus, d.hover, d.active)
     let (start, start_gone) = (d.start, d.start_gone)
-    // What its select shows because it comes first, the new one shows because it is chosen.
-    if d.is_tag(n, .Option) && d.is_selected(n) {
-        let c = d.control(n)
-        d.controls[c].checked = true
-        d.controls[c].checked_set = true
-    }
     d.moving = true
     d.unlink(n)
     d.shift_ranges(parent, next, 1)
@@ -1318,6 +1366,7 @@ priv fn Dom.link(mut d: Dom, parent: NodeId, n: NodeId, next: NodeId) {
     if next.is_some() { d.nodes[next.i].prev = n } else { d.nodes[parent.i].last = n }
     d.nodes[n.i].dirty = if d.moving { std.num.max(d.nodes[n.i].dirty, Dirty.Moved) } else { .All }
     d.tree_version += 1
+    if !d.is_element(n) { d.words_moved += 1 }
     if d.brings_ties(n) { d.ties += 1 }
     if d.nodes[parent.i].flags & CONNECTED != 0 { d.mark_connected(n, true) } else {
         d.join_radios(n)
@@ -1325,10 +1374,7 @@ priv fn Dom.link(mut d: Dom, parent: NodeId, n: NodeId, next: NodeId) {
         if d.nodes[n.i].tag is .Source | .Track && d.nodes[n.i].doc == DOCUMENT { d.news.push(n) }
     }
     if d.nodes[parent.i].tag == .Picture { d.choose_again(n) }
-    if d.nodes[n.i].tag == .Option || d.nodes[parent.i].tag is .Select | .Optgroup {
-        d.choose_anew(n)
-        d.choose_inserted(n)
-    }
+    if d.nodes[n.i].tag == .Option || d.nodes[parent.i].tag is .Select | .Optgroup { d.choose_inserted(n) }
     if d.nodes[n.i].tag == .Selectedcontent {
         let select = d.mirrored_by(n)
         if select.is_some() && !d.mirrored.contains(select.i) { d.mirrored.insert(select.i, select) }
@@ -1337,7 +1383,10 @@ priv fn Dom.link(mut d: Dom, parent: NodeId, n: NodeId, next: NodeId) {
     if d.nodes[parent.i].shadow.is_some() { d.note_slot(d.slot_of(n)) }
     if moves_slots { d.note_slots(d.root(parent), before) }
     if d.nodes[parent.i].tag == .Slot { d.note_fallback(parent) }
-    d.touch(parent, .Children)
+    if d.only_words {
+        d.touch_boxes(n)
+        d.mark_styles(n, .All, .Moving)
+    } else { d.touch(parent, .Children) }
     // A script doesn't run because of something that only moved there.
     if !(d.moving && d.is_script(parent)) { d.note_inside(parent) }
 }
@@ -1377,7 +1426,7 @@ priv fn Dom.unlink(mut d: Dom, n: NodeId) {
     }
     if d.nodes[parent.i].shadow.is_some() { d.note_slot(d.slot_of(n)) }
     if d.nodes[parent.i].tag == .Picture { d.choose_again(n) }
-    if d.nodes[n.i].tag == .Option || d.nodes[parent.i].tag is .Select | .Optgroup { d.choose_anew(n) }
+    let left = if d.nodes[n.i].tag == .Option || d.nodes[parent.i].tag is .Select | .Optgroup { d.choose_left(n) } else { NONE }
     d.mirror_later(parent)
     let moves_slots = d.has_slots && d.is_shadow(d.root(parent)) && d.holds_slot(n)
     let before = if moves_slots { d.shown_by_slots(d.root(parent)) } else { [] }
@@ -1388,6 +1437,7 @@ priv fn Dom.unlink(mut d: Dom, n: NodeId) {
     d.nodes[n.i].parent = NONE
     d.nodes[n.i].prev = NONE
     d.nodes[n.i].next = NONE
+    if left.is_some() { d.settle(left) }
     d.let_go(n)
     if d.focus.is_some() && d.is_around(n, d.focus) { d.focus = NONE }
     if d.focus_next.is_some() && d.is_around(n, d.focus_next) { d.focus_next = NONE }
@@ -1397,6 +1447,7 @@ priv fn Dom.unlink(mut d: Dom, n: NodeId) {
     if d.active.is_some() && d.is_around(n, d.active) { d.active = NONE }
     if d.pressed.is_some() && d.is_around(n, d.pressed) { d.pressed = NONE }
     d.tree_version += 1
+    if !d.is_element(n) { d.words_moved += 1 }
     if d.brings_ties(n) { d.ties += 1 }
     if d.nodes[parent.i].flags & CONNECTED != 0 {
         if std.mem.replace(mut d.parted, .None) is .Some(all) {
@@ -1408,7 +1459,7 @@ priv fn Dom.unlink(mut d: Dom, n: NodeId) {
     } else if d.is_tag(n, .Track) && d.nodes[n.i].doc == DOCUMENT { d.news.push(n) }
     if moves_slots { d.note_slots(d.root(parent), before) }
     if d.nodes[parent.i].tag == .Slot { d.note_fallback(parent) }
-    d.touch(parent, .Children)
+    if !d.only_words { d.touch(parent, .Children) }
     // They may be the first, the last or the next one now.
     for x in [prev, next] { if x.is_some() { d.touch_styles(x, .Own) } }
     d.note_inside(parent)
@@ -1506,7 +1557,7 @@ pub fn Dom.mark_connected(mut d: Dom, n: NodeId, on: bool) {
 @inline(always)
 pub fn Dom.is_news(d: Dom, n: NodeId) -> bool {
     match d.nodes[n.i].tag {
-        .Script | .Style | .Link | .Img | .Iframe | .Frame | .Video | .Audio | .Source | .Track | .Object | .Embed | .Base | .Meta | .Marquee => true
+        .Script | .Style | .Link | .Img | .Iframe | .Frame | .Video | .Audio | .Source | .Track | .Object | .Embed | .Base | .Meta | .Marquee | .Progress => true
         .Input => d.input_type(n) == .Image
         // SVG has some of its own.
         .Other => d.nodes[n.i].space == .Svg && d.words.text(d.nodes[n.i].name) is "style" | "script" | "image" | "use" | "feImage"
@@ -1576,6 +1627,8 @@ pub fn Dom.set_attr_in(mut d: Dom, n: NodeId, space: Word, name: str, move value
 /// Gives a node one more attribute, when nobody has to know of it.
 pub fn Dom.add_attr(mut d: Dom, n: NodeId, move a: Attr) {
     d.nodes[n.i].named |= attr_bit(a.name)
+    // By itself a list begins with room for four, 256 bytes, and most elements have one.
+    d.nodes[n.i].attrs.reserve(1)
     d.nodes[n.i].attrs.push(move a)
 }
 
@@ -1632,6 +1685,7 @@ pub fn Dom.put_attr_node(mut d: Dom, n: NodeId, attr: NodeId) {
 }
 
 priv fn Dom.attr_changed(mut d: Dom, n: NodeId, name: str, space: Word, move old: Option<str>) {
+    let around: Dirty = if d.matters_around(n, name, old) { .Inside } else { .Moving }
     if name is "class" | "id" | "name" | "for" | "form" | "href" | "type" { d.named_version += 1 }
     if name is "id" | "form" | "disabled" { d.ties += 1 }
     if space != NO_WORD {
@@ -1654,8 +1708,10 @@ priv fn Dom.attr_changed(mut d: Dom, n: NodeId, name: str, space: Word, move old
     } else if name == "name" {
         // Forms look here first whether anything has the name that a script asks for.
         let word = d.words.loose_word(d.attr_or_empty(n, "name"))
-        if d.nodes[n.i].tag.goes_by_name() || d.nodes[n.i].tag == .Input { d.index_word(n, word) }
+        if d.nodes[n.i].space == .Html { d.index_word(n, word) }
         if d.is_frame(n) { d.frames_changed = true }
+    } else if name == "sandbox" {
+        if d.is_frame(n) && d.is_connected(n) && !d.reboxed.contains(n) { d.reboxed.push(n) }
     } else if name == "form" {
         d.names_forms = true
     } else if name == "disabled" && d.is_tag(n, .Link) {
@@ -1667,15 +1723,31 @@ priv fn Dom.attr_changed(mut d: Dom, n: NodeId, name: str, space: Word, move old
     if d.has_slots && space == NO_WORD && name is "slot" | "name" { d.rename_slot(n, name, old ?? "") }
     if d.nodes[n.i].tag == .Input && space == NO_WORD {
         if name == "type" { d.retype(n, type_named(old ?? "")) }
+        // A slider that new limits move stays there when they go again.
+        if name is "min" | "max" | "step" && d.input_type(n) == .Range && d.controls[d.nodes[n.i].control].value_set {
+            let c = d.nodes[n.i].control
+            d.controls[c].value = d.clean_value(n, d.controls[c].value.clone())
+        }
         if name == "checked" { d.settle_radio(n) } else if name is "name" | "type" | "form" { d.join_radios(n) }
         if name is "checked" | "required" { d.stir_group(n) }
         if name == "name" && d.is_checked(n) { d.stir_named(old ?? "") }
         if name == "type" && d.is_checked(n) { d.stir_named(d.attr_or_empty(n, "name").clone()) }
     }
-    if name == "multiple" && d.is_tag(n, .Select) && old.is_some() && !d.has_attr(n, name) { d.keep_first(n) }
+    if d.is_tag(n, .Select) {
+        // Either one is chosen, or each option says that for itself.
+        if name == "multiple" && old.is_some() != d.has_attr(n, name) { if old.is_some() { d.keep_first(n) } else { d.keep_shown(n) } }
+        if name == "size" {
+            d.forget_none(n)
+            d.settle(n)
+        }
+    }
     // Which option a list shows is up to all of them.
     if name is "selected" | "disabled" && d.nodes[n.i].tag is .Option | .Optgroup {
         let list = d.list_around(n)
+        if name == "disabled" && list.is_some() {
+            d.forget_none(list)
+            d.settle(list)
+        } else if name == "selected" && old.is_some() != d.has_attr(n, name) && d.is_tag(n, .Option) { d.choose_by_page(n) }
         if list.is_some() { d.touch_styles(list, .All) }
     }
     if !d.mirrored.is_empty() && name is "selected" | "disabled" | "size" | "multiple" {
@@ -1711,8 +1783,28 @@ priv fn Dom.attr_changed(mut d: Dom, n: NodeId, name: str, space: Word, move old
     } else if is_unasked && name == "style" {
         d.nodes[n.i].flags |= RESAID
         d.touch_styles(n, .Moving)
-    } else { d.touch_styles(n, .Own) }
+    } else { d.mark_styles(n, .Own, around) }
 }
+
+/// Whether anything around an element can go by what changed about one of its attributes.
+priv fn Dom.matters_around(d: Dom, n: NodeId, name: str, old: Option<str>) -> bool {
+    // `:valid` for a form and `dir=auto` go by some others, and all of a `<symbol>` is looked at again when something in it changes.
+    if d.nodes[n.i].space != .Html || !(name is "class" | "id" | "style" || name.starts_with("data-") || name.starts_with("aria-")) { return true }
+    if d.asked_inside.is_empty() { return false }
+    if d.quirks || d.asks_inside(name) { return true }
+    if !(name is "class" | "id") { return false }
+    let (was, now) = (if old is .Some(x) { x.clone() } else { "" }, d.attr_or_empty(n, name))
+    d.lacks_asked(was, now) || d.lacks_asked(now, was)
+}
+
+/// Whether a word that such a rule asks for is in `a` and not in `b`.
+priv fn Dom.lacks_asked(d: Dom, a: str, b: str) -> bool {
+    let others = b.split_whitespace()
+    for x in a.split_whitespace() { if d.asks_inside(x) && !others.any({ y => y == x }) { return true } }
+    false
+}
+
+priv fn Dom.asks_inside(d: Dom, text: str) -> bool { d.words.find(text) is .Some(w) && d.asked_inside.contains(w.id) }
 
 /// Whether an attribute says something by itself, to the layout, to style sheets or to checks of fields. All others are only for rules
 /// that ask for them, and for scripts, which write a lot of them.
@@ -1752,14 +1844,28 @@ priv fn Dom.note_attr(mut d: Dom, n: NodeId, whole: str, space: Word, move old: 
     if d.watching { d.changes.push(.Attribute { node: n, name: move name, space, old: move old }) }
 }
 
-/// Makes `by_id`, `only_one` and `few_named` find `n`.
+/// Makes `by_id`, `with_id`, `only_one` and `few_named` find `n`.
 pub fn Dom.index_id(mut d: Dom, n: NodeId) {
     d.index_word(n, d.nodes[n.i].id)
-    if d.nodes[n.i].tag.goes_by_name() || d.nodes[n.i].tag == .Input { d.index_word(n, d.words.loose_word(d.attr_or_empty(n, "name"))) }
+    if d.nodes[n.i].space == .Html { d.index_word(n, d.words.loose_word(d.attr_or_empty(n, "name"))) }
 }
 
 /// With more elements than this in one class, or half of that once some are gone, looking at each in the document is as quick.
 const FEW_OF_CLASS: u64 = 32
+
+/// How many names of fields that scripts asked for stay at the most.
+const MOST_PAST_NAMES: u64 = 10_000
+
+/// Notes that a script got `n` from a form by this name.
+// shortcut: a page that asks for more than so many forgets the old ones, keep them apart for each form once one misses them
+pub fn Dom.note_name(mut d: Dom, form: NodeId, name: Word, n: NodeId) {
+    if d.past_names.len() >= MOST_PAST_NAMES {
+        let all = std.mem.take(mut d.past_names)
+        all.retain { _, x => d.nodes[x.0.i].turn == x.1 }
+        if all.len() <= MOST_PAST_NAMES / 2 { d.past_names = move all }
+    }
+    d.past_names.insert((form, name), (n, d.nodes[n.i].turn))
+}
 
 /// Forgets the ids, classes and names that no element has any more, once there are many. Nobody may have one of them in hand.
 // shortcut: in quirks mode they stay, since `css.Selectors.fold` goes by their numbers, until a page in quirks mode runs for days
@@ -1771,6 +1877,7 @@ pub fn Dom.forget_words(mut d: Dom) {
         for w in d.nodes[i].classes { used[w.id] = true }
         for k in 0..d.nodes[i].attrs.len() { if d.nodes[i].attrs[k].name == "name" && d.words.find(d.nodes[i].attrs[k].value) is .Some(w) { used[w.id] = true } }
     }
+    d.past_names.for_each { at, _ => used[at.1.id] = true }
     for id in d.words.drop_loose(used) {
         let _ = d.ids.remove(id)
         let _ = d.few_of.remove(id)
@@ -1816,21 +1923,42 @@ pub fn Dom.set_text(mut d: Dom, n: NodeId, move text: str) {
 }
 
 pub fn Dom.change_text(mut d: Dom, n: NodeId, move text: str) {
-    let same = d.nodes[n.i].text == text
+    let (same, p) = (d.nodes[n.i].text == text, d.nodes[n.i].parent)
+    // Rules like `:empty` ask whether there is any.
+    let only_words = p.is_none() || !text.is_empty() && !d.nodes[n.i].text.is_empty() && !d.minds_words(p)
     let old = std.mem.replace(mut d.nodes[n.i].text, move text)
     if d.watching { d.changes.push(.Text { node: n, old: move old }) }
     if same { return }
     d.content_version += 1
-    d.touch(n, .Own)
-    // For `:empty`.
-    if d.nodes[n.i].parent.is_some() { d.touch(d.nodes[n.i].parent, .Own) }
-    if d.nodes[n.i].parent.is_some() { d.note_inside(d.nodes[n.i].parent) }
+    d.touch_boxes(n)
+    d.mark_styles(n, .Own, if only_words { .Moving } else { .Inside })
+    if only_words { return }
+    d.touch(p, .Own)
+    d.note_inside(p)
+}
+
+/// Whether somebody goes by what the text in `n` says: styles by that of a sheet or a control, what takes its direction from its letters, and whoever shows a drawing.
+priv fn Dom.minds_words(d: Dom, n: NodeId) -> bool {
+    let (at, minds) = (n, d.is_news(n) || d.nodes[n.i].space == .Svg)
+    while at.is_some() && !minds {
+        minds = d.goes_by_text(at) || d.nodes[at.i].tag is .Textarea | .Option
+        at = if d.nodes[at.i].parent.is_some() { d.nodes[at.i].parent } else { d.nodes[at.i].host }
+    }
+    minds
+}
+
+/// Whether the text in an element says which direction it has.
+pub fn Dom.goes_by_text(d: Dom, n: NodeId) -> bool {
+    d.nodes[n.i].tag == .Bdi || d.nodes[n.i].named & attr_bit("dir") != 0 && std.text.eq_ignore_ascii_case(d.attr_or_empty(n, "dir"), "auto")
 }
 
 /// Replaces everything inside `n` with `text`: setting `textContent`.
 pub fn Dom.replace_children_with_text(mut d: Dom, n: NodeId, move text: str) {
+    let all = d.children(n)
+    d.only_words = !text.is_empty() && all.any({ x => d.kind(x) == .Text && !d.nodes[x.i].text.is_empty() }) && all.all({ x => d.kind(x) is .Text | .Comment }) && !d.minds_words(n)
     let t = if text.is_empty() { NONE } else { d.new_text(move text) }
     d.replace(n, NONE, t)
+    d.only_words = false
 }
 
 /// The control state of `n`, made if needed.

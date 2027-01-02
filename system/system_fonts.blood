@@ -14,8 +14,10 @@ struct SystemFonts {
     asks: Vec<(u32, u32, page.FontName)> = []
     /// Files of which pages have fonts without what their letters look like: `font.lean`. Each one's place in here is its number for them.
     lean: Vec<str> = []
-    /// `TWINS` count.
+    /// Ubuntu's files are there: `TWINS` count, and `helpers` have its order.
     has_twins: bool = false
+    /// `chosen_fonts`
+    chosen: Vec<(str, str)> = []
 }
 
 @derive(bind.Pack)
@@ -118,22 +120,39 @@ const TWINS: [(str, str); 5] = [
 const TWINS_FILE: str = "/etc/fonts/conf.d/30-cjk-aliases.conf"
 
 /// Which files are read first when nothing is known yet, by how their names begin, and which ones right after them: the families that our window and nearly every page want, and those that many
-/// pages name, each as a whole. The first time the disk takes seconds for all of them.
-const FIRST_FILES: [str; 2] = if std.os.windows() { ["segoeui,seguibl,seguili,seguisb,seguisli,times,arial,consola", "georgia,verdana,tahoma,trebuc,cour,calibri,cambria,seguisym,seguiemj,comic,impact"] } else { ["", ""] }
+/// pages name, each as a whole. The first time the disk takes seconds for all of them. `ヒラ` is Hiragino, in which a Mac shows Japanese.
+const FIRST_FILES: [str; 2] = if std.os.windows() { ["segoeui,seguivar,seguibl,seguili,seguisb,seguisli,times,arial,consola", "georgia,verdana,tahoma,trebuc,cour,calibri,cambria,seguisym,seguiemj,comic,impact"] }
+    else if std.os.macos() { ["sfns,times,helvetica,arial,menlo", "georgia,verdana,tahoma,trebuc,courier,avenir,lucidagrande,ヒラ,apple color emoji,comic,impact"] } else { ["", ""] }
+
+/// The font of the system there, in all versions.
+const OF_MAC: str = "/System/Library/Fonts/SFNS.ttf"
 
 /// Fonts for formulas, first in line first. Any other one with "math" in its name counts too.
 const MATH_FONTS: [str; 5] = ["latin modern math", "stix two math", "cambria math", "libertinus math", "tex gyre termes math"]
 
 /// Who shows characters that the page's own fonts lack, first in line first.
 const HELPERS: str = if std.os.windows() {
-    "times new roman,segoe ui symbol,microsoft yahei,yu gothic,malgun gothic,microsoft jhenghei,nirmala ui,tahoma,leelawadee ui,myanmar text,sylfaen,ebrima,gadugi,microsoft himalaya,mongolian baiti,microsoft yi baiti,cambria math,ms pgothic,lucida sans unicode,segoe ui,simsun-extb,segoe ui historic,segoe ui emoji"
+    // As Chrome takes them on Windows Server 2022, 2025 and Windows 11: the table is in system_fonts_tests.blood. YaHei stands before all others that have 中.
+    "times new roman,nirmala ui,mv boli,tahoma,javanese text,leelawadee ui,cambria math,segoe ui symbol,myanmar text,sylfaen,ebrima,gadugi,microsoft yahei,yu gothic,malgun gothic,microsoft jhenghei,microsoft himalaya,mongolian baiti,microsoft yi baiti,ms pgothic,lucida sans unicode,microsoft new tai lue,microsoft sans serif,segoe ui,simsun,simsun-extb,segoe ui historic,segoe ui emoji"
 } else if std.os.macos() {
-    // As Chrome beside Helvetica. Signs are in the first few.
-    "helvetica,lucida grande,hiragino sans,zapf dingbats,menlo,apple symbols,geeza pro,thonburi,hiragino sans gb,apple sd gothic neo,heiti sc,heiti tc,kohinoor devanagari,kohinoor bangla,kohinoor gujarati,kohinoor telugu,muktamahee,noto sans kannada,tamil sangam mn,malayalam sangam mn,noto sans oriya,sinhala sangam mn,khmer sangam mn,lao sangam mn,noto sans myanmar,noto sans armenian,kailasa,stix two math,arial,system font,apple color emoji,stixgeneral,arial unicode ms"
+    // As macOS 15, 26 and 27 themselves beside Helvetica, and Chrome with them (.work/exp/tools/mac6-probe/glyphs10.m). Signs are in the first few. `hiragino kaku gothic pron` has only the two cuts
+    // that macOS takes for these, the lighter one for letters that aren't bold.
+    "helvetica,lucida grande,hiragino kaku gothic pron,hiragino sans,zapf dingbats,hiragino sans gb,apple sd gothic neo,menlo,apple symbols,geeza pro,thonburi,heiti sc,heiti tc,kohinoor devanagari,kohinoor bangla,kohinoor gujarati,kohinoor telugu,muktamahee,noto sans kannada,tamil sangam mn,malayalam sangam mn,noto sans oriya,sinhala sangam mn,khmer sangam mn,lao sangam mn,noto sans myanmar,noto sans armenian,kailasa,stix two math,arial,system font,apple color emoji,stixgeneral,arial unicode ms"
 } else {
-    // Those that Noto has for one script each come before DejaVu, which has Arabic, Georgian and others, too.
-    "noto sans,noto sans *,noto sans math,dejavu sans,liberation sans,nimbus sans,noto sans cjk sc,noto sans cjk jp,source han sans,wenquanyi zen hei,wenquanyi micro hei,droid sans fallback,ipagothic,freesans,noto sans symbols,noto sans symbols2"
+    // As Chrome takes them on Debian 12 and 13, Ubuntu 24.04 and 26.04 and Arch: the table is in system_fonts_tests.blood. Those with letters of one width have arrows and frames.
+    "noto sans,dejavu sans,adwaita mono,dejavu serif,dejavu sans mono,noto kufi arabic,noto sans mono,nimbus sans,noto sans cjk jp,noto sans math,noto sans *,liberation sans,noto sans cjk sc,source han sans,wenquanyi zen hei,wenquanyi micro hei,droid sans fallback,ipagothic,freesans,noto sans symbols,noto sans symbols2"
 }
+
+/// Which font of Windows Chrome takes for these, where another one that has them, too, comes before it in `HELPERS`.
+const APART: [(u32, u32, str); 8] = [
+    (0x1780, 0x17FF, "leelawadee ui"), (0x20D0, 0x20FF, "segoe ui symbol"), (0x2200, 0x22FF, "cambria math"), (0x2400, 0x2424, "lucida sans unicode"), (0x2460, 0x24FE, "ms pgothic"), (0x2500, 0x2595, "lucida sans unicode"),
+    (0x2600, 0x27BF, "segoe ui symbol"), (0x2B00, 0x2BFF, "segoe ui symbol"),
+]
+/// And which one macOS takes beside Helvetica, unless that or Lucida Grande has them. The first that fits counts.
+const APART_ON_MACS: [(u32, u32, str); 11] = [
+    (0x2195, 0x2195, "apple sd gothic neo"), (0x2200, 0x22FF, "apple symbols"), (0x25D7, 0x25D7, "menlo"), (0x2610, 0x2612, "apple symbols"), (0x261B, 0x261B, "menlo"), (0x2706, 0x2709, "menlo"),
+    (0x2700, 0x27BF, "zapf dingbats"), (0x27C0, 0x27FF, "apple symbols"), (0x2934, 0x2935, "hiragino sans"), (0x2936, 0x2965, "apple sd gothic neo"), (0x2900, 0x2AFF, "apple symbols"),
+]
 
 /// What one page may get in total.
 const MAX_FONTS: u64 = 256 * 1024 * 1024
@@ -144,17 +163,22 @@ priv const MOST_OUTLINES: u64 = 32 * 1024 * 1024
 /// Files with as much can have fonts that `font.lean` is for.
 priv const LARGE_FONT: u64 = 3 * 1024 * 1024
 
+/// A file of settings can have so many bytes.
+priv const MAX_SETTINGS: u64 = 256 * 1024
+
 /// Sends a page the font it wants, or nothing when there is none. If need be, once we know.
 fn Browser.give_font(mut b: Browser, number: u32, id: u32, name: page.FontName) needs { Machine } {
     let i = b.page(number) ?? return
-    let name: page.FontName = match name { .Family { name, weight, italic } => .Family { name: cut(name, 200), weight, italic }, .Character { c, weight, italic, language } => .Character { c, weight, italic, language }, .Exact { name, has_other } => .Exact { name: cut(name, 200), has_other } }
+    let name: page.FontName = match name { .Family { name, weight, italic } => .Family { name: cut(name, 200), weight, italic }, .Character { c, weight, italic, language, plain } => .Character { c, weight, italic, language, plain }, .Exact { name, has_other } => .Exact { name: cut(name, 200), has_other } }
     if std.os.target() is .Windows { if !b.fonts.is_ready && b.fonts.named.is_empty() { b.fonts.named = [spaceless(x) for x in fonts_on_windows()] } }
     if !b.fonts.is_ready && !b.fonts.knows(name) {
         b.pages[i].font_asks += 1
         if b.pages[i].font_asks > MAX_FONT_ASKS { b.pages[i].send(.Font { id, data: [], like: .None, lacks: .None }) } else { b.fonts.asks.push((number, id, name)) }
         return
     }
-    let place = b.fonts.place(name)
+    let (place, also) = b.fonts.place(name)
+    // One that isn't read yet may be better for those.
+    if !b.fonts.is_ready { also.clear() }
     let (data, like, lacks): (Vec<u8>, Option<u32>, Option<u32>) = ([], .None, .None)
     if place is .Some(k) {
         // One file can have several fonts, and have more than one name.
@@ -174,7 +198,7 @@ fn Browser.give_font(mut b: Browser, number: u32, id: u32, name: page.FontName) 
         }
     }
     b.pages[i].fonts += data.len()
-    b.pages[i].send(.Font { id, data, like, lacks })
+    b.pages[i].send(.Font { id, data, like, lacks, also })
 }
 
 /// Sends a page what the letters look like that it shows, of a font that it has without that. It may read all of such a file, as it could have had any font by its name.
@@ -192,8 +216,9 @@ fn Browser.give_letters(mut b: Browser, number: u32, id: u32, file: u32, parts: 
 
 /// Takes the list from the other thread, if it's there. After an update a second one comes that is as good as all.
 fn Browser.take_fonts(mut b: Browser) needs { Machine } {
-    while move b.installed.try_recv() is .Ok((files, is_all)) {
+    while move b.installed.try_recv() is .Ok((files, chosen, is_all)) {
         b.fonts.files = in_parts(move files)
+        b.fonts.chosen = move chosen
         b.fonts.is_ready = is_all
         b.fonts.has_twins = std.os.linux() && (try std.sys.Fs.stat(TWINS_FILE)).is_ok()
         // They have other numbers now.
@@ -221,21 +246,27 @@ fn SystemFonts.knows(f: SystemFonts, name: page.FontName) -> bool needs { std.os
         .Family { name, weight, italic } => (std.text.lower(name), weight, italic)
         // Its name in PostScript can be none that Windows lists, so whoever has nothing else to show waits until all are read.
         .Exact { name, has_other } => return name == "" || has_other && f.lacks(name) || f.called(std.text.lower(name)).is_some()
-        .Character { c, language, .. } => return language == 0 && f.has_helper(c)
+        .Character { c, language, plain, .. } => return language == 0 && f.has_helper(c, font.is_picture(c) && !plain)
     }
     let (s, is_gone) = (STAND_INS.find_index({ x => x.0 == name }), name != "math" && f.lacks(name) && font.families_for(name).is_empty())
     if s is .Some(k) && (is_gone || k < 6) && !(name == "system-ui" && f.desktop_family() != "") { name = STAND_INS[k].1.split(",")[0].clone() } else if is_gone { return true }
     f.nearest(name, weight, italic).is_some()
 }
 
-/// Whether the first of `HELPERS` that has a character is read, so that no other font could come before it: `character`. A picture comes from a font with colours, and all else from others.
-priv fn SystemFonts.has_helper(f: SystemFonts, c: u32) -> bool needs { std.os.Libc } {
-    for name in HELPERS.split(",") {
-        if name.contains("emoji") != font.is_picture(c) || f.lacks(name) { continue }
+/// `HELPERS` in the order of this computer: with Ubuntu's files what Noto has for one script and for formulas comes first, and elsewhere what has a sign apart.
+priv fn SystemFonts.helpers(f: SystemFonts, c: u32) -> Vec<str> {
+    let own = font_apart(c)
+    (if f.has_twins { "noto sans,noto sans *,noto sans math,$HELPERS" } else if own == "" { HELPERS } else if std.os.macos() { "helvetica,lucida grande,$own,$HELPERS" } else { "$own,$HELPERS" }).split(",")
+}
+
+/// Whether the first of `helpers` that has a character is read, so that no other font could come before it: `character`. A picture comes from a font with colours, and all else from others.
+priv fn SystemFonts.has_helper(f: SystemFonts, c: u32, picture: bool) -> bool needs { std.os.Libc } {
+    for name in f.helpers(c) {
+        if name.contains("emoji") != picture || f.lacks(name) { continue }
         let (is_read, has) = (false, false)
         for x in f.files { for y in x.faces { if y.family == name {
             is_read = true
-            has = has || y.blocks.contains(c >> 8) && x.covers(y.index, c)
+            has = has || y.blocks.contains(c >> 8) && x.chars_around(y.index, c).contains(c)
         } } }
         if has || !is_read { return has }
     }
@@ -258,12 +289,12 @@ priv fn spaceless(name: str) -> str {
     std.text.from_utf8_lossy([b for b in bytes if b >= 0x80 || std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b)])
 }
 
-/// The number of the file with a font that a page asks for.
-priv fn SystemFonts.place(f: SystemFonts, name: page.FontName) -> Option<u64> needs { std.os.Libc } {
+/// The number of the file with a font that a page asks for, and `page.In.Font.also`.
+priv fn SystemFonts.place(f: SystemFonts, name: page.FontName) -> (Option<u64>, Vec<u32>) needs { std.os.Libc } {
     match name {
-        .Family { name, weight, italic } => if std.text.lower(name) == "math" { f.for_formulas() } else { f.family(std.text.lower(name), weight, italic) }
-        .Character { c, weight, italic, language } => f.character(c, weight, italic, language)
-        .Exact { name, .. } => f.called(std.text.lower(name))
+        .Family { name, weight, italic } => (if std.text.lower(name) == "math" { f.for_formulas() } else { f.family(std.text.lower(name), weight, italic) }, [])
+        .Character { c, weight, italic, language, plain } => f.character(c, weight, italic, language, font.is_picture(c) && !plain)
+        .Exact { name, .. } => (f.called(std.text.lower(name)), [])
     }
 }
 
@@ -272,12 +303,33 @@ priv fn SystemFonts.called(f: SystemFonts, name: str) -> Option<u64> { f.files.f
 
 /// `system-ui` is the font of the desktop from now on, if that is installed. `text`: its name, and maybe more words behind that, or "" if it didn't say one. Kept
 /// for the next start: right after somebody signs in the desktop answers late.
-// shortcut: pages that are there keep what they have, tell them once somebody changes it often
 pub fn Browser.use_font(mut b: Browser, text: str) needs { Machine } {
-    if text == "" || std.mem.replace(mut b.fonts.of_desktop, std.text.lower(text)) == std.text.lower(text) || b.profile.folder == "" { return }
-    b.keep("${b.profile.folder}/font", std.bytes.of_str(text))
+    let was = b.fonts.family("system-ui", 400, false)
+    if text == "" || std.mem.replace(mut b.fonts.of_desktop, std.text.lower(text)) == std.text.lower(text) { return }
+    if b.fonts.family("system-ui", 400, false) != was {
+        for p in mut b.pages {
+            // It asks by the same numbers again, and these bring another file now.
+            p.font_files.clear()
+            p.send(.OtherFont)
+        }
+    }
+    // The text of panels can have another size.
+    b.refresh_sheets()
+    if b.profile.folder != "" { b.keep("${b.profile.folder}/font", std.bytes.of_str(text)) }
 }
 
+/// How large the text of our own window is, 1 for 13 px: as in other programs, by the points that the desktop names with its font.
+pub fn Browser.text_by(b: Browser) -> f32 { points_by(b.fonts.of_desktop) }
+
+priv fn points_by(font: str) -> f32 {
+    let parts = font.split(",")
+    let said = if parts.len() > 1 { parts[1].clone() } else if std.bytes.rfind_byte(font, ' ') is .Some(at) { font[at..].clone() } else { "" }
+    let points = std.num.parse_f64(said.trim()) ?? 0.0
+    // Qt has more to say of a font, and writes in whole pixels: tools/letters.py.
+    let size = if parts.len() > 2 { (points / 0.75).round() } else { points / 0.75 }
+    // Rows are made for 13 px, and hold a third more. Below 6 points it is no size.
+    if points >= 6.0 { (size / 13.0).max(0.9).min(1.35).to_f32() } else { 1.0 }
+}
 /// The family that the desktop names: the longest beginning that is one.
 priv fn SystemFonts.desktop_family(f: SystemFonts) -> str {
     let name = f.of_desktop.split(",")[0].trim()
@@ -287,12 +339,19 @@ priv fn SystemFonts.desktop_family(f: SystemFonts) -> str {
     name
 }
 
+/// The same font under the name that `STAND_INS` has, as Fontconfig says.
+priv fn other_name(name: str) -> str {
+    if std.os.linux() { match name { "arimo" => "arial", "cousine" => "courier new", "sans serif" => "sans", _ => name.clone() } } else { name.clone() }
+}
+
 /// The best file of a family, by its number.
-priv fn SystemFonts.family(f: SystemFonts, name: str, weight: u16, italic: bool) -> Option<u64> {
+fn SystemFonts.family(f: SystemFonts, name: str, weight: u16, italic: bool) -> Option<u64> {
+    for (generic, other) in f.chosen { if generic == name && f.nearest(other, weight, italic) is .Some(i) { return .Some(i) } }
     if name == "system-ui" && f.nearest(f.desktop_family(), weight, italic) is .Some(i) { return .Some(i) }
     if f.nearest(name, weight, italic) is .Some(i) { return .Some(i) }
     if f.has_twins && TWINS.find_index({ x => x.1.split(",").contains(name) }) is .Some(k) { return f.family(TWINS[k].0, weight, italic) }
     for other in font.families_for(name) { if f.nearest(other, weight, italic) is .Some(i) { return .Some(i) } }
+    if other_name(name) != name { return f.family(other_name(name), weight, italic) }
     let s = STAND_INS.find_index({ x => x.0 == name }) ?? return .None
     for other in STAND_INS[s].1.split(",") { if f.nearest(other, weight, italic) is .Some(i) { return .Some(i) } }
     // Generic names always mean something.
@@ -338,12 +397,13 @@ priv fn SystemFonts.best(f: SystemFonts, rate: InstalledFace -> Option<u32>) -> 
     found
 }
 
-/// A file with a font that shows a character, in the shape it has in a language if that is known.
-fn SystemFonts.character(f: SystemFonts, c: u32, weight: u16, italic: bool, language: u32) -> Option<u64> needs { std.os.Libc } {
+/// A file with a font that shows a character, in the shape it has in a language if that is known, and which of those around it that one is for as well.
+/// `picture`: in colours.
+fn SystemFonts.character(f: SystemFonts, c: u32, weight: u16, italic: bool, language: u32, picture: bool) -> (Option<u64>, Vec<u32>) needs { std.os.Libc } {
     let block = c >> 8
-    let picture = font.is_picture(c)
-    let helpers = HELPERS.split(",")
-    let candidates: Vec<(u32, u64, u32)> = []
+    // Letters of scripts that Noto has fonts of their own for.
+    let (helpers, around) = (f.helpers(c), std.os.linux() && c >= 0x530 && c < 0x1D00)
+    let candidates: Vec<(u32, str, u64, u32)> = []
     for i in 0..f.files.len() {
         for k in 0..f.files[i].faces.len() {
             let x = f.files[i].faces[k]
@@ -351,15 +411,45 @@ fn SystemFonts.character(f: SystemFonts, c: u32, weight: u16, italic: bool, lang
             if !x.blocks.contains(block) || x.family == ".lastresort" { continue }
             let place = helpers.find_index({ h => h == x.family }) ?? helpers.find_index({ h => h.ends_with("*") && x.family.starts_with(h[..h.len() - 1]) && !x.family.contains(" cjk ") }) ?? helpers.len()
             let rank = (font.speaks(x.family, language) ?? 20 + place).to_u32()
-            if x.monospace { rank += 10 }
+            if std.os.linux() && place < helpers.len() {
+                // 𝐀 is in the bold DejaVu Serif and not in the other one, and then others come first. Only with DejaVu Sans they don't.
+                if place > 1 && x.weight > 500 { rank += 20 }
+            } else if x.monospace && !(std.os.macos() && place < helpers.len()) { rank += 10 }
+            // A font for formulas has some Arabic letters, each alone, and no text can be read like that.
+            if around && x.family.contains("math") { rank += 1000 }
             // A sign that isn't meant as a picture only is one if no other font has it.
             if x.family.contains("emoji") { rank = if picture { 0 } else { 1000 } } else if picture { rank += 1 }
-            candidates.push((rank * 100_000 + font.distance_installed(x.weight, x.italic, weight, italic, x.width), i, x.index))
+            candidates.push((rank * 100_000 + font.distance_installed(x.weight, x.italic, weight, italic, x.width), f.files[i].path.clone(), i, x.index))
         }
     }
     js.sort(mut candidates)
-    for (_, i, k) in candidates { if f.files[i].covers(k, c) { return .Some(i) } }
-    .None
+    let (taken, next): (Vec<u32>, u64) = ([], 0)
+    while next < candidates.len() {
+        // Noto's fonts for one script have some letters of others, too: ؟ is in that for Adlam and ப in that for Grantha. Of fonts that are as near as each other the one with most of
+        // those around it goes first: it has the others of its text. To count in all others as well took 20 ms for the languages of one article of Wikipedia.
+        let level: Vec<(u64, u64, Vec<u32>)> = []
+        let far = candidates[next].0
+        while next < candidates.len() && candidates[next].0 == far && (around || level.is_empty()) {
+            let own = f.files[candidates[next].2].chars_around(candidates[next].3, c)
+            level.push((if around { 128 - own.len() } else { 0 }, next, own))
+            next += 1
+        }
+        js.sort(mut level)
+        for (_, n, own) in move level {
+            if own.contains(c) { return (.Some(candidates[n].2), [x for x in own if font.is_picture(x) == picture && !taken.contains(x) && font_apart(x) == font_apart(c)]) }
+            taken.append_move(own)
+        }
+    }
+    (.None, [])
+}
+
+/// The font of Windows or macOS for this sign by `APART`. On Windows all signs that can be pictures as well, such as ↗ and ▶, are in Segoe UI Symbol.
+priv fn font_apart(c: u32) -> str {
+    if std.os.linux() { return "" }
+    if std.os.windows() && c >= 0x2190 && c < 0x2E80 && font.can_be_picture(c) { return "segoe ui symbol" }
+    let all: [(u32, u32, str)] = if std.os.macos() { APART_ON_MACS } else { APART }
+    for (from, to, name) in all { if c >= from && c <= to { return name.clone() } }
+    ""
 }
 
 /// What a page gets of it, and whether that is less than all: `font.lean`.
@@ -374,11 +464,76 @@ priv fn FontFile.read(x: FontFile) -> (Vec<u8>, bool) needs { std.sys.Fs, std.os
     (std.sys.Fs.read(x.path) ?? [], false)
 }
 
-priv fn FontFile.covers(x: FontFile, index: u32, c: u32) -> bool needs { std.os.Libc } {
-    let map = std.os.mmap_ro(x.path) catch { std.os.Errno { .. } => return false }
-    let has = font.covers(map.view_of(), index, c)
+priv fn FontFile.chars_around(x: FontFile, index: u32, c: u32) -> Vec<u32> needs { std.os.Libc } {
+    let map = std.os.mmap_ro(x.path) catch { std.os.Errno { .. } => return [] }
+    let has = font.chars_around(map.view_of(), index, c)
     map.close() ?? ()
     has
+}
+
+/// The fonts that Fontconfig's files give to generic names, each with its name, first in line first. What the user wrote there counts for all of them, as their
+/// other programs go by it. Of the files of the system only `monospace` does, as in Chrome: for the others they name wider fonts than pages count on.
+fn chosen_fonts(folder: str, system: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let own = files_in("$folder/conf.d")
+    own.push("$folder/fonts.conf")
+    own.push("$system/local.conf")
+    for path in own { chosen_in(path, ["monospace", "sans-serif", "serif", "system-ui"], mut out) }
+    for path in files_in("$system/conf.d") { chosen_in(path, ["monospace"], mut out) }
+    out
+}
+
+/// Of these the first one for each name that is installed and has Latin letters: nobody asks for another. Fedora names the font for Arabic for `monospace` before the one that
+/// code is in. Fontconfig itself goes by the language first: px-mono.html in .work/exp/site
+fn with_letters(chosen: Vec<(str, str)>, files: Vec<FontFile>) -> Vec<(str, str)> needs { std.os.Libc } {
+    let out: Vec<(str, str)> = []
+    for (generic, name) in chosen {
+        if out.any({ x => x.0 == generic }) { continue }
+        let i = files.find_index({ x => x.faces.any({ y => y.family == name || y.old_family == name }) }) ?? continue
+        // One of a single width has them, and isn't opened.
+        if files[i].faces[0].monospace || files[i].chars_around(files[i].faces[0].index, 'a').contains('a') { out.push((generic.clone(), name.clone())) }
+    }
+    out
+}
+
+/// The files with settings in a folder, in their order.
+priv fn files_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let names = [e.name.clone() for e in std.sys.Fs.list(folder) ?? [] if e.name.ends_with(".conf")]
+    names.sort()
+    ["$folder/$x" for x in names]
+}
+
+/// Adds what one of them says: `<alias><family>serif</family><prefer><family>Lora</family></prefer></alias>`, or the longer
+/// `<match><test name="family"><string>serif</string></test><edit name="family" mode="prepend"><string>Lora</string></edit></match>`.
+priv fn chosen_in(path: str, generic: [str], mut out: Vec<(str, str)>) needs { std.sys.Fs } {
+    let text = std.text.from_utf8_lossy((std.sys.Fs.read_regular_bounded(path, MAX_SETTINGS) ?? return).into_vec())
+    let (names, fonts): (Vec<str>, Vec<str>) = ([], [])
+    let (puts, counts, is_aside, is_comment) = (false, false, false, false)
+    for piece in text.split("<") {
+        is_comment = (is_comment || piece.starts_with("!--")) && !piece.contains("-->")
+        let end = piece.find(">") ?? continue
+        if is_comment || piece.contains("-->") { continue }
+        let tag = piece[..end]
+        let words = std.text.lower(piece[end + 1..].trim())
+        match tag[..tag.find(" ") ?? tag.len()] {
+            "alias" | "match" => {
+                names = []
+                fonts = []
+                counts = !tag.contains("target=\"font\"")
+            }
+            // Something for one language alone, or for all fonts but one.
+            "test" => counts = counts && tag.contains("name=\"family\"") && !tag.contains("compare=\"not") && !tag.contains("compare=\"contains")
+            "prefer" => puts = true
+            "edit" => puts = tag.contains("name=\"family\"") && (tag.contains("\"prepend") || tag.contains("\"assign"))
+            "/prefer" | "/edit" => puts = false
+            // What comes behind the font with that name.
+            "accept" | "default" => is_aside = true
+            "/accept" | "/default" => is_aside = false
+            "family" | "string" => if puts { fonts.push(words) } else if !is_aside { names.push(words) }
+            "/alias" | "/match" => if counts { for x in fonts { for g in generic { if names.contains(g) { out.push((g.clone(), x.clone())) } } } }
+            _ => ()
+        }
+    }
 }
 
 /// Where fonts are.
@@ -408,6 +563,8 @@ fn installed_fonts(folders: [str], cache: str, tell: (Vec<FontFile>, bool) -> ()
     }
     let known: Map<str, u64> = Map.new()
     for i in 0..old.list.len() { known.insert(old.list[i].path.clone(), i) }
+    // Without its own font the window of a Mac would show its words in another one until the disk has given all of the first files.
+    if old.list.is_empty() && std.os.macos() && (try std.sys.Fs.stat(OF_MAC)) is .Ok(s) { tell([FontFile { path: OF_MAC.clone(), size: s.len, modified: s.modified.ns, faces: faces_of(OF_MAC) }], false) }
     let before = std.sys.Clock.wall().ns - SECOND.to_i64()
     let (seen, files, news): (Vec<(str, i64)>, Vec<FontFile>, [Vec<u64>; 3]) = ([(f.clone(), changed_at(f, before)) for f in folders], [], [[], [], []])
     for folder in folders {
@@ -562,6 +719,19 @@ test "system-ui is the font of the desktop, if that is there" {
         f.of_desktop = std.text.lower(text)
         assert f.family("system-ui", 400, false) == .Some(family) && f.family("sans", 400, false) == .Some(0)
     }
+}
+
+test "our own window has text as large as other programs" {
+    for (font, want) in [("ubuntu sans medium 11", 1467u32), ("noto sans,10,-1,5,400,0", 1300), ("noto sans,11,-1,5,400,0", 1500), ("ubuntu,  10", 1333), ("noto sans 10", 1333), ("cantarell 9.75", 1300), ("sans 24", 1755), ("sans 6", 1170), ("sans,-1,17,5", 1300), ("source sans 3", 1300), ("cantarell", 1300), ("", 1300)] {
+        assert (points_by(font) * 1300.0).round().to_u32() == want
+    }
+}
+
+test "fonts that pages call by another name" {
+    if !std.os.linux() { return }
+    let f = fonts_called(["noto sans", "liberation sans", "liberation mono", "liberation serif"])
+    for (name, want) in [("arimo", 1u64), ("cousine", 2), ("sans serif", 0)] { assert f.family(name, 400, false) == .Some(want) }
+    assert fonts_called(["arial", "arimo", "liberation sans"]).family("arimo", 400, false) == .Some(1)
 }
 
 test "text without a font that is there" {

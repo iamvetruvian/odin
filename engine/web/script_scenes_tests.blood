@@ -452,6 +452,10 @@ test "what is selected reads as it shows: lines end once, and hidden labels end 
 = "ab\n\nc"
 > text('<p>a</p><p><br></p><p>b<br></p><div><svg width=5 height=5></svg></div>c')
 = "a\n\n\n\nb\n\nc"
+> [text('x<table><tr><td><img width=5 height=5><td>b<tr><td><img width=5 height=5><td>c</table>y'), text('<table><tr><td>a<td><br><td>c<tr><td>d<td><td></table>e')].join()
+= "x\n\tb\n\tc\ny","a\t\nc\nd\t\t\ne"
+> by('h').innerHTML = '<table><tr><td></td><td>a<td>b<tr><td>c<td>d<td>e</table>'; const cells = by('h').querySelectorAll('td'); getSelection().setBaseAndExtent(cells[0], 0, cells[5].firstChild, 1); JSON.stringify(getSelection() + '')
+= "\ta\tb\nc\td\te"
 > const from = (html, i) => { by('h').innerHTML = html; getSelection().setBaseAndExtent(by('h').querySelector('b').nextSibling, i, by('h'), by('h').childNodes.length); return JSON.stringify(getSelection() + '') }; [from('a <b>b</b> c', 0), from('<b>b</b> c d', 2), from('<b hidden>b</b> c', 0)].join()
 = " c"," d","c"
 > [text('<button><div>Save</div></button> text'), text('<img width=5 height=5><div>x</div>'), text('<p><br></p><p>x</p>')].join()
@@ -627,6 +631,21 @@ test "scripts move the caret by letters, words, lines and paragraphs" {
 > s.collapse(by('e').firstChild, 0); go('extend forward word', 'extend forward word', 'extend forward documentboundary', 'extend backward documentboundary') + ' ' + s.toString().length
 = six 3, seven 5, seven 5, six 0 0
 "##) == ""
+    // In a field with the caret it is about the text there.
+    assert play(r##"
+<textarea id=t>one two
+one two</textarea>
+> const t = by('t'), s = getSelection(), go = (...all) => all.map(x => { s.modify(...x.split(' ')); return t.selectionStart + '-' + t.selectionEnd }).join(' ')
+  t.focus(); t.setSelectionRange(0, 0); go('move forward character', 'extend forward word', 'move forward line', 'extend backward lineboundary')
+= 1-1 1-3 11-11 8-11
+"##) == ""
+    // Out of a table with nothing beside it, as the keys do: editors ask whether that works.
+    assert play(r##"
+<div id=e contenteditable><p>one</p><table><tr><td>a<td>b</table></div>
+> const s = getSelection(), at = () => (s.focusNode.data ?? s.focusNode.id) + ' ' + s.focusOffset, go = (how, ...all) => { s.collapse(document.querySelector('td + td').firstChild, 1); return all.map(x => { s.modify(how, ...x.split(' ')); return at() }).join(', ') }
+  by('e').focus(); [go('move', 'forward line', 'forward line', 'backward line'), go('move', 'forward character', 'backward character'), go('extend', 'forward line', 'backward character')].join('; ')
+= e 2, e 2, one 3; e 2, b 1; e 2, b 1
+"##) == ""
 }
 
 test "the arrow keys keep their column in lines that are out of sight, and a screen further goes to the end of the text" {
@@ -642,7 +661,7 @@ key ArrowDown ArrowDown ArrowDown ArrowDown ArrowDown ArrowDown ArrowDown ArrowU
 > by('t').setSelectionRange(2, 2)
 key PageDown PageDown PageDown PageDown PageDown PageDown PageDown PageUp PageUp PageUp PageUp PageUp PageUp PageUp
 > at.splice(0).join()
-= 87,173,263,353,443,530,530,425,335,245,155,70,0,0
+= 87,173,263,353,443,530,530,440,350,260,170,84,0,0
 > by('e').focus(); s.collapse(by('e').firstChild.firstChild, 5)
 key ArrowDown ArrowDown ArrowDown ArrowDown ArrowDown ArrowDown ArrowDown
 > at.splice(0).join()
@@ -705,6 +724,8 @@ compose ni 2
 = compositionstart i, compositionupdate i, beforeinput i, input i
 compose nih 3
 = compositionupdate i, beforeinput i, input i
+compose nih 3
+=
 > now()
 = anih,4,4
 commit 你好
@@ -752,6 +773,24 @@ key Control+z
 > by('e').innerHTML
 = one <b>two</b>
 "##) == ""
+}
+
+test "a draft that had no room in a field takes nothing else away when it goes" {
+    assert play(r##"
+<input id=i value=abc maxlength=3>
+> by('i').focus(); by('i').setSelectionRange(3, 3)
+compose n 1
+compose  0
+> by('i').value
+= abc
+"##) == ""
+}
+
+test "a draft with a line feed, and one after it that is only a space" {
+    let p = page_with("<span id=e contenteditable>ab</span>")
+    let _ = ran(mut p, "const e = document.getElementById('e'); e.focus(); getSelection().collapse(e.firstChild, 2)")
+    for text in ["\n", " "] { let _ = heard_after(mut p, .Compose { text: text.clone(), at: 1, done: false }) }
+    assert ran(mut p, "e.textContent") == "ab\u{A0}"
 }
 
 test "a page in design mode takes what is typed without any focus" {
@@ -901,6 +940,21 @@ paste x\ny ; <p>x</p><p>y</p>
 "##) == ""
 }
 
+test "commands say what they did by the names that Chrome has for it" {
+    assert play(r##"
+<div id=e contenteditable></div>
+> const did = (name, value) => { by('e').innerHTML = 'one'; getSelection().selectAllChildren(by('e')); let got = 'nothing'; by('e').oninput = x => got = '[' + x.inputType + ']' + x.data; document.execCommand(name, false, value); return got }
+> [did('bold'), did('indent'), did('createLink', 'https://a.example/'), did('unlink'), did('insertText', 'x')].join()
+= [formatBold]null,[formatIndent]null,[insertLink]https://a.example/,[]null,[insertText]x
+> [did('foreColor', 'red'), did('fontName', 'x'), did('fontSize', 5), did('formatBlock', 'h1'), did('insertHTML', 'x'), did('insertImage', 'data:,'), did('insertHorizontalRule')].join('|')
+= []null|[]null|[]null|[]null|[]null|[]null|[]null
+> document.body.append(document.createElement('br')); document.body.lastChild.contentEditable = true; getSelection().collapse(document.body.lastChild, 0); document.execCommand('createLink', false, 'x'); 'goes on'
+= goes on
+> by('e').innerHTML = '<p style="white-space: pre">漢<b hidden>x\n</b></p>'; getSelection().collapse(by('e').querySelector('b').firstChild, 2); document.execCommand('delete'); '[' + by('e').innerText.trim() + ']'
+= []
+"##) == ""
+}
+
 test "what is copied is what shows: nothing hidden, but shadow trees, words for pictures and what stands in fields" {
     // The texts are those of Chrome.
     assert play(r##"
@@ -919,9 +973,24 @@ out
 = hithere  _LOW
 out
 = copy hi:)there \ntyped\n \ny\n low ; <p>hi<img alt=":)">there <input value="typed"> <select><option>x</option><option selected="">y</option></select>&nbsp;<span class="up" style="text-transform: uppercase;">low</span></p>
+> copy('<p>a <video controls src="data:,"><source src="b.mp4">no films</video>b<!-- a note --><picture><source media="(min-width: 90000px)" srcset="/b.png 2x, c.png"><img alt=x srcset="data:,1 9x"></picture></p>')
+= a b
+out
+= copy a bx ; <p>a <video controls="" src="data:,"></video>b<picture><source media="(min-width: 90000px)" srcset="https://shop.example/b.png 2x, https://shop.example/c.png"><img alt="x" srcset="data:,1 9x"></picture></p>
 > customElements.define('x-m', class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '<div popover><slot></slot></div><button><slot name=b></slot></button>' } })
   by('h').innerHTML = '<x-m><i>closed</i><b slot=b>menu</b></x-m>text'; const now = () => by('h').innerText + ',' + (getSelection().selectAllChildren(by('h')), String(getSelection())); const was = now(); by('h').firstChild.shadowRoot.firstChild.showPopover(); was + ' ' + now()
 = menutext,menutext closedmenutext,closedmenutext
+"##) == ""
+}
+
+test "what a component shows no more isn't copied, and rules that it had for that are not asked" {
+    assert play(r##"
+<div id=w><section><p>ab</p></section>cd</div>
+> const host = by('w').firstChild, root = host.attachShadow({ mode: 'open' }); root.innerHTML = '<style>::slotted(p) { color: red }</style><slot></slot>'
+  const shown = host.innerText; root.innerHTML = ''; host.offsetHeight; getSelection().selectAllChildren(by('w')); document.execCommand('copy'); shown
+= ab
+out
+= something else, copy cd ; <section></section>cd
 "##) == ""
 }
 
@@ -960,6 +1029,19 @@ paste one two
 "##) == ""
 }
 
+test "an empty line, or a table without a word, leaves on the clipboard what is there, and a line across doesn't" {
+    assert play(r##"
+<p id=a>words</p><p id=b><br></p><div id=c><table><tr><td></table></div><div id=d><hr></div>
+> const copy = id => { getSelection().selectAllChildren(by(id)); document.execCommand('copy') }
+  copy('b'); copy('a'); copy('b'); copy('c')
+out
+= copy words ; words
+> copy('d')
+out
+= copy  ; <hr>
+"##) == ""
+}
+
 test "scripts copy with a field that they make for it" {
     assert play(r##"
 <button id=k>kkk</button>
@@ -995,10 +1077,22 @@ out
 = complaint Please fill out this field.
 > by('f').checkValidity() + ' ' + by('f').reportValidity() + ' ' + said()
 = false false invalid a, invalid e, invalid a, invalid e
+> by('a').style.display = 'none'; by('f').requestSubmit(); said()
+= invalid a, invalid e, focus e
 > by('f').noValidate = true; by('f').requestSubmit(); said()
 = submit f
 > by('f').submit(); said()
 =
+"##) == ""
+}
+
+test "an element of the page's own that isn't right has the focus where it said" {
+    assert play(r##"
+<form id=f><x-y id=x></x-y></form>
+> customElements.define('x-y', class extends HTMLElement { static formAssociated = true; inner = this.attachInternals(); root = this.attachShadow({ mode: 'open' }) })
+> by('x').root.innerHTML = '<input><input id=second>'; by('x').inner.setValidity({ customError: true }, 'no', by('x').root.lastChild); by('f').requestSubmit()
+> document.activeElement.id + ' ' + by('x').root.activeElement?.id
+= x second
 "##) == ""
 }
 
@@ -1305,7 +1399,7 @@ key Escape
 = true
 > by('s').value = 'x'; by('s').readOnly = true
 key Escape
-= cancel d
+= cancel d, change s
 > by('d').open
 = false
 "##) == ""
@@ -1339,6 +1433,16 @@ test "a style sheet names the namespaces of elements and attributes" {
 = |3
 > it.prepend(document.createElementNS('urn:it', 'div')); [hits('*|div:first-of-type'), hits(':is(.c #a)', html), hits(':is(*|*.c #a)', html), hits('*|*:is(*|*.c #a)', html)].join()
 = 034,,,2
+"##) == ""
+}
+
+test "attributes finds a name however it is written where getNamedItem does, and lists it in small letters" {
+    assert play(r##"
+<div id=x removeSelector=y></div>
+> const m = by('x').attributes; [m.removeSelector.value, m.REMOVESELECTOR.value, m.nope, Object.getOwnPropertyNames(m)].join()
+= y,y,,0,1,id,removeselector
+> by('x').setAttributeNS('urn:x', 'Big', 1); const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); s.setAttribute('viewBox', 2); [m.Big, s.attributes.viewBox.value, s.attributes.viewbox].join()
+= ,2,
 "##) == ""
 }
 
@@ -1411,12 +1515,39 @@ test "the corner of an image follows scrolling but not transforms" {
 }
 
 test "innerText has the spaces that show at the ends of an element, and nothing that has no slot" {
+    // Beside a float and an absolute box: .work/exp/tmp/lang/frames/innertext2.js.
     assert play(r##"
 <div style="width: 300px">x<b>1 </b>y<b> 2</b><b> </b>z <b>3 </b></div><p><b> 4 </b><br></p><x-h id=h>light</x-h>
 > by('h').attachShadow({ mode: 'open' }).innerHTML = '<i>3 days ago</i>'; const all = JSON.stringify([...document.querySelectorAll('b, x-h')].map(e => e.innerText)); by('h').shadowRoot.innerHTML = '<slot></slot>'; all + by('h').innerText
 = ["1 "," 2"," ","3","4",""]light
 > const r = document.querySelector('br'); [r.offsetTop, r.offsetLeft, r.offsetHeight, r.offsetParent.nodeName, r.getBoundingClientRect().height > 0].join()
 = 0,0,0,BODY,true
+> document.body.innerHTML = '<style>i { position: absolute }</style><div>x <b>more <i>about</i></b> y</div><div>x<b> <i>about</i>more</b></div><div>x<b><i>about</i> more</b></div><div>x <b>more <i></i></b></div>'
+> JSON.stringify([...document.querySelectorAll('b')].map(e => e.innerText))
+= ["more \nabout"," \nabout\nmore","about\n more","more"]
+"##) == ""
+}
+
+test "innerText has what slots were given as it shows there, and not what stands in them meanwhile" {
+    assert play(r##"
+<x-h id=h>given  <b slot=a>bold</b></x-h>
+> const s = by('h').attachShadow({ mode: 'open' }); s.innerHTML = '<p style="text-transform: uppercase; white-space: pre">x <slot>meanwhile</slot></p><p><slot name=a><i>later</i></slot><slot name=b>none</slot></p>'
+> [by('h').innerText, ...[...s.querySelectorAll('p, i')].map(e => e.innerText)].join('|')
+= GIVEN  bold|X |none|later
+"##) == ""
+}
+
+test "Ctrl+A takes along what a page puts beside its body, too" {
+    assert play(r##"
+<p>first</p><p id=e contenteditable>last</p>
+> const d = document.createElement('div'); d.textContent = 'beside'; document.documentElement.append(d)
+key Control+a
+> String(getSelection()).split(/\n+/).join(' ')
+= first last beside
+> by('e').focus()
+key Control+a
+> String(getSelection())
+= last
 "##) == ""
 }
 

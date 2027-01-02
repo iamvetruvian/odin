@@ -48,6 +48,8 @@ pub enum Order {
     Press(u32)
     PutAway(u32)
     Raise(u32)
+    /// It comes before our other windows, and macOS says whether we come before other programs.
+    Lead(u32)
     /// A page in it asks something while the user is in another program: its button in the task bar flashes until they come, and its icon in the Dock hops once.
     Calls(u32)
     Move { id: u32, left: f32, top: f32, width: f32, height: f32 }
@@ -86,7 +88,8 @@ pub enum Order {
     /// Asks for `News.Secret`: the key that the Keychain has for saved passwords. If there is none yet, it gets this one.
     WantSecret(Vec<u8>)
     /// Only on Windows: the menu that the system has for windows, and how high and wide each of the three buttons is that we draw ourselves at the
-    /// right end of the bar: to minimize the window, to make it large, and to close it. The system has something to add to them.
+    /// right end of the bar: to minimize the window, to make it large, and to close it. The system has something to add to them. A Mac hears by `high` whether
+    /// there is room for its own ones in a window that fills the screen.
     Menu { id: u32, x: f32, y: f32 }
     Bar { id: u32, high: f32, wide: f32 }
     /// On macOS: shows or hides the standard traffic light window buttons.
@@ -120,8 +123,9 @@ pub enum Order {
     Says { ask: u32, all: Vec<(str, Fact)> }
     /// What was said of things in this window so far may no longer be so.
     Stale(u32)
-    /// Something happened to one of them, in the words of the system. Or this text is to be read out: "polite" when there is time for it, "assertive" at once.
-    Happens { id: u32, of: Place, what: str, text: str }
+    /// Something happened to one of them, in the words of the system, and so is what else there is to say of that: `with`. Or this text is to be read out: "polite" when there is time for it,
+    /// "assertive" at once.
+    Happens { id: u32, of: Place, what: str, text: str, with: Vec<(str, Fact)> }
     /// These items of a page are gone, or all of it if none is named, or with page 0 all that there are.
     Gone { id: u32, page: u32, items: Vec<u64> }
     /// The user drags this out of the window, whose mouse button is still down: `News.Gave`. A picture goes along with the mouse, from this spot on, with so
@@ -143,6 +147,10 @@ pub enum Order {
     Pads(bool)
     /// The answer to `News.Lists`: what stands in that menu right now, besides what always does.
     Entries { ask: u32, all: Vec<Entry> }
+    /// `News.Quit` is here, though pages may take a moment to say whether they object. A browser that hangs doesn't say even this.
+    Heard
+    /// `News.Quit` doesn't end this browser, or not yet: somebody has to be asked first, or to hear why.
+    Stays
 }
 
 /// Which sides of the paper a printer uses: as it is set up, or both, and over which edge one turns them.
@@ -352,7 +360,7 @@ pub enum News {
     /// place of so many characters before the caret.
     Draft { id: u32, text: str, at: u32 }
     Text { id: u32, text: str, back: u32 }
-    /// The user picked this in the menu bar.
+    /// The user picked this in the menu bar. Or `woke`, from Windows: the computer slept for a minute or longer.
     Pick(str)
     /// A menu of that is about to open, by its name, and waits for `Order.Entries`.
     Lists { ask: u32, menu: str }
@@ -514,6 +522,8 @@ pub struct Key {
     pub typed: str = ""
     pub draft: Option<(str, u32)> = .None
     pub taken: bool = false
+    /// It finished a word with this key, on a Mac, and gave the key back, as those for Korean and Vietnamese do.
+    pub goes_on: bool = false
 }
 
 // --- Cameras and microphones ----------------------------------------------------------------------

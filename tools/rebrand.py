@@ -135,13 +135,14 @@ def build_rules(cfg: dict[str, str]) -> list[tuple[re.Pattern[str], str]]:
         (r'\bentry: "hemo\.main"', f'entry: "{cli}.main"'),
         (r'"hemo_\*"', f'"{cli}_*"'),
         (r"_hemo_env\b", f"_{cli}_env"),
+        (r"\\nhemo\.([A-Za-z_])", rf"\\n{cli}.\1"),
         (r"\bhemo\.([A-Za-z_])", rf"{cli}.\1"),
         (r"\bhemo_([a-z0-9_]+)\b", rf"{cli}_\1"),
         # 8. Environment variables & X11 atoms.
         (r"\bHEMO_([A-Z0-9_]+)\b", rf"{env}_\1"),
         # 9. macOS ObjC classes, selectors & keys.
         (r"\bHemo(View|Head|Sense|Share|Thing|Servant)\b", rf"{display}\1"),
-        (r"\bhemo(Beat|Bars|Offer|Pads|Looks|Turned|Pick|Wish|Check|Show|Late|Nowhere|Served):", rf"{cli}\1:"),
+        (r"\bhemo(Beat|Bars|Offer|Pads|Looks|Turned|Pick|Wish|Check|Show|Late|Nowhere|Served|Fill):", rf"{cli}\1:"),
         (r"\bhemoCover\b", f"{cli}Cover"),
         # 10. Harness lint baseline keys.
         (r"\|hemo\.", f"|{cli}."),

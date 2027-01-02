@@ -17,6 +17,7 @@ PERSISTENCE_FILES = (
     "profile/own_keys.blood",
     "profile/cards.blood",
     "profile/past.blood",
+    "profile/unfinished.blood",
     "net/cookies.blood",
     "devtools/prefs.blood",
 )
@@ -30,9 +31,9 @@ REBUILDABLE_ALLOWLIST: set[str] = {
 UNPACK_RE = re.compile(r"\bunpack<(.+?)>\(")
 PACK_TYPE_RE = re.compile(r"\bpack\(\s*([A-Z][A-Za-z0-9_]*)\s*\{")
 IS_READ_RE = re.compile(r"\bis_read<(.+?)>\(")
-PAST_CHECK_RE = re.compile(r"\b(PastTabs|SecondTabs|FirstTabs)\b")
+PAST_CHECK_RE = re.compile(r"\b(PastTabs|FourthTabs|ThirdTabs|SecondTabs|FirstTabs)\b")
 SHORTCUT_RE = re.compile(r"//\s*shortcut:\s*(.+)")
-FORMAT_CONST_RE = re.compile(r"const\s+(CACHE_FORMAT|DB_FORMAT|FILE_FORMAT|SERVICE_FORMAT|PAST_FORMAT|COOKIE_FILE|GUEST_FILE|DEVTOOLS_FORMAT)\s*:\s*\w+\s*=\s*(\d+)")
+FORMAT_CONST_RE = re.compile(r"const\s+(CACHE_FORMAT|DB_FORMAT|FILE_FORMAT|SERVICE_FORMAT|PAST_FORMAT|DOWNLOAD_FORMAT|COOKIE_FILE|GUEST_FILE|DEVTOOLS_FORMAT)\s*:\s*\w+\s*=\s*(\d+)")
 
 
 def check_persistence_tree(repo_root: pathlib.Path) -> tuple[bool, list[str], list[BugRecord], dict[str, int]]:
@@ -47,8 +48,14 @@ def check_persistence_tree(repo_root: pathlib.Path) -> tuple[bool, list[str], li
     covered: set[str] = {m.group(1).strip() for m in IS_READ_RE.finditer(kept_text)}
     covered |= {m.group(1).strip() for m in PAST_CHECK_RE.finditer(pins_text)}
     if "past_in(" in pins_text and "0102" in pins_text and "0202" in pins_text:
-        # pins_tests.blood verifies v1/v2/v3 PastTabs hex payloads directly through past_in().
-        covered |= {"FirstTabs", "SecondTabs", "PastTabs"}
+        # pins_tests.blood verifies v1/v2/v3/v4/v5 PastTabs hex payloads directly through past_in().
+        covered |= {"FirstTabs", "SecondTabs"}
+        if "0302" in pins_text:
+            covered.add("ThirdTabs")
+        if "0402" in pins_text:
+            covered.add("FourthTabs")
+        if "0502" in pins_text or "PastTabs {" in pins_text:
+            covered.add("PastTabs")
     # net/cookies.blood packs Vec<(Cookie, i64)> and Vec<(Cookie, i64, str)> directly without pack()/unpack().
     # Verify both are present in kept_tests.blood explicitly.
     details: list[str] = []
@@ -113,6 +120,13 @@ def check_persistence_tree(repo_root: pathlib.Path) -> tuple[bool, list[str], li
             missing.append("DEVTOOLS_FORMAT is declared in devtools/prefs.blood but missing assertion in profile/kept_tests.blood")
         elif formats["DEVTOOLS_FORMAT"] != dt_fmt_match.group(1):
             missing.append(f"Format constant mismatch: DEVTOOLS_FORMAT declared={formats['DEVTOOLS_FORMAT']} kept_tests={dt_fmt_match.group(1)}")
+
+    if "DOWNLOAD_FORMAT" in formats:
+        dl_fmt_match = re.search(r"\bDOWNLOAD_FORMAT\s*==\s*(\d+)", kept_text)
+        if not dl_fmt_match:
+            missing.append("DOWNLOAD_FORMAT is declared in profile/unfinished.blood but missing assertion in profile/kept_tests.blood")
+        elif formats["DOWNLOAD_FORMAT"] != dl_fmt_match.group(1):
+            missing.append(f"Format constant mismatch: DOWNLOAD_FORMAT declared={formats['DOWNLOAD_FORMAT']} kept_tests={dl_fmt_match.group(1)}")
 
     details.extend(missing)
 

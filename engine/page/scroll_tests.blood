@@ -232,7 +232,7 @@ test "a page comes back to its place, also when a picture above that comes late"
     let source = "<body style='margin: 0'><img src=/a.svg style='display: block'><div style='height: 3000px'>"
     let picture = "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='400'/>"
     for moves in [false, true] {
-        let l = lab_of([("https://a.example/", source.clone()), ("https://a.example/a.svg", picture.clone())], Opening { scroll_y: 500.0, ..Opening.blank() })
+        let l = lab_of([("https://a.example/", source.clone()), ("https://a.example/a.svg", picture.clone())], Opening { scroll: (0.0, 500.0), ..Opening.blank() })
         l.holds = true
         l.run(1000.0)
         assert l.eval("scrollY") == "500" && l.waiting.len() == 1
@@ -243,6 +243,21 @@ test "a page comes back to its place, also when a picture above that comes late"
         l.run(1000.0)
         // What somebody scrolled to themselves stays in sight.
         assert l.eval("scrollY + ' ' + document.images[0].height") == if moves { "\"1100 400\"" } else { "\"500 400\"" }
+    }
+}
+
+test "under a driver each turn of the wheel gets all of its way, whatever comes below the mouse meanwhile" {
+    // The box could only scroll to the side, or takes the turns that come once it is there.
+    for inner in ["width: 3000px; height: 10px", "height: 9000px"] {
+        let html = "<style>body { margin: 0; height: 9000px } #top { height: 60px } #box { height: 3000px; overflow: auto }</style><div id=top></div><div id=box><p style='margin: 0; $inner'></div>"
+        let l = lab_of([("https://a.example/", html)], Opening { driven: .Some(""), ..Opening.blank() })
+        l.run(1000.0)
+        for _ in 0..10 {
+            l.roll(140.0, 0)
+            l.run(7.0)
+        }
+        l.run(1000.0)
+        assert "$inner ${l.eval("scrollY + box.scrollTop")}" == "$inner 1400"
     }
 }
 
@@ -309,6 +324,13 @@ test "the keys can scroll to rows added since the wheel turned" {
     assert l.at(1000.0) > 300.0
     l.press("End")
     assert l.at(1000.0) == 1500.0
+}
+
+test "what a script scrolls smoothly never stands still before it is there" {
+    let l = played("<div id=s style='height: 300px; overflow: auto'><div style='height: 7560px'></div></div>")
+    let _ = l.eval("var all = []; const look = () => { all.push(s.scrollTop); if (all.length < 200) requestAnimationFrame(look) }; s.scrollTo({ top: 7260, behavior: 'smooth' }); look(); 0")
+    l.run(4000.0)
+    assert l.eval("all[all.findIndex((x, i) => i > 3 && x === all[i - 1])]") == "7260"
 }
 
 test "scripts and styles can want it smooth" {
@@ -415,13 +437,22 @@ test "what a body says about overflow holds the wheel only where the root says n
 }
 
 test "the wheel stays with the box that it began in" {
-    let l = played("<!doctype html><body style='margin: 0; height: 9000px'><div id=box style='overflow: auto; height: 100px'><p style='margin: 0; height: 250px'></div>")
+    let source = "<!doctype html><body style='margin: 0; height: 9000px'><div id=box style='overflow: auto; height: 100px'><p style='margin: 0; height: 250px'></div>"
+    let l = played(source)
     for _ in 0..3u32 {
         l.roll(120.0)
         l.run(100.0)
     }
     // At its end it isn't the turn of the page before the wheel stood still.
     assert l.at(300.0) == 0.0 && l.eval("box.scrollTop") == "150"
+    // It is for a test suite, which turns a new wheel each time.
+    let suite = played(source)
+    suite.p.opening.driven = .Some("{}")
+    for _ in 0..3u32 {
+        suite.roll(120.0)
+        suite.run(100.0)
+    }
+    assert suite.at(300.0) == 120.0 && suite.eval("box.scrollTop") == "150"
     l.now += 600.0
     l.roll(120.0)
     assert l.at(400.0) == 120.0
@@ -569,6 +600,8 @@ test "what comes into view keeps its scroll-margin and the scroll-padding around
     assert l.eval("['start', 'center', 'end', 'nearest'].map(block => { scrollTo(0, 0); t.scrollIntoView({ block }); return scrollY }).join()") == "\"1910,${2027 - h / 2},${2144 - h},${2144 - h}\""
     assert l.eval("scrollTo(0, 0); location.hash = 't'; scrollY") == "1910"
     assert l.eval("t.scrollIntoView({ block: 'needed' }).catch(e => e.name)") == "\"TypeError\""
+    // Less than nothing is nothing.
+    assert l.eval("document.documentElement.style.scrollPadding = 'calc(10% - 900px)'; t.scrollIntoView(); const y = scrollY; document.documentElement.style.scrollPadding = ''; y") == "1980"
     // What is around a box only has to show what shows in there, and the margin for which there is no room in it.
     assert l.eval("scrollTo(0, 0); tall.scrollIntoView({ block: 'nearest' }); scrollY + ' ' + s.scrollTop") == "\"${5233 - h} 300\""
     assert l.eval("scrollTo(0, 0); s.scrollTop = 0; tall.scrollIntoView({ block: 'nearest', container: 'nearest' }); scrollY + ' ' + s.scrollTop") == "\"0 300\""
@@ -608,7 +641,8 @@ test "what gets the focus comes to the middle when nobody saw it" {
     let at = "const at = (e, y) => { document.activeElement.blur(); scrollTo(0, y); e.focus(); return scrollY };"
     // One that shows in part comes just far enough, and of texts only the caret counts.
     assert l.eval("$at [at(b, 0), at(b, 8000), at(b, 2050), at(t, 0), at(t, 2990)].join()") == "\"${2050 - half},${2050 - half},2000,${3010 - half},2990\""
-    assert l.eval("[at(e, 0), at(e, 0)].join()") == "\"${6010 - half},0\""
+    // An editor shows its caret, or what is selected in it, also when it had the focus before: .work/exp/site/js/focus2.html.
+    assert l.eval("[at(e, 0), at(e, 0), getSelection().selectAllChildren(e), at(e, 0)].join()") == "\"${6010 - half},${6010 - half},,${6010 - half}\""
     let _ = l.eval("document.activeElement.blur(); scrollTo(0, 0); getSelection().removeAllRanges()")
     let _ = l.ask(.Press { key: "Tab" })
     assert l.eval("document.activeElement.id + scrollY") == "\"b${2050 - half}\""
@@ -657,6 +691,26 @@ test "what one reads stays where it is when something above it changes" {
     for inside in ["<i id=x>x</i>", "<b style='display: none'><p id=x></p></b>", "<section style='overflow: hidden; height: 20px'><p id=x></p></section>", "<p id=x></p>"] {
         let l = played("<!doctype html><style>body { margin: 0; font: 16px/20px monospace } p { margin: 0; height: 100px }</style><div id=late style='height: 100px'>$inside</div>${"<p></p>".repeat(40)}")
         assert "$inside ${l.eval("scrollTo(0, 1950); late.style.height = '300px'; x.style.position = 'absolute'; scrollY")}" == "$inside ${if inside.starts_with("<p") { "1950" } else { "2150" }}"
+    }
+    for (kind, many, want) in [("hidden", 40u64, "1000"), ("auto; height: 3000px", 40, "1000"), ("hidden", 2, "912"), ("clip", 40, "1000")] {
+        let l = played("<!doctype html><style>body { margin: 0 } p { margin: 0; height: 100px }</style><div style='overflow: $kind'><div id=late style='height: 88px'></div>${"<p></p>".repeat(many)}</div>${"<p></p>".repeat(40)}")
+        assert "$kind $many ${l.eval("scrollTo(0, 1000); late.offsetTop; late.style.position = 'fixed'; scrollY")}" == "$kind $many $want"
+    }
+    // A header that gets fixed and another kind of box at once, and back again, as at Clas Ohlson. Chrome's answers.
+    for (was, now, want) in [
+        ("block", "block", "1000 1000"), ("block", "inline-block", "1000 1000"), ("block", "flex", "912 1000"), ("block", "flow-root", "912 1000"), ("flex", "flex", "1000 1000"),
+        ("flex", "inline-flex", "1000 1000"), ("flex", "grid", "912 1000"), ("grid", "block", "912 1000"), ("table", "flow-root", "912 1000"), ("list-item", "block", "912 1000"),
+    ] {
+        let l = played("<!doctype html><style>body { margin: 0 } p { margin: 0; height: 100px } #late { height: 88px; display: $was } .up { position: fixed; display: $now !important }</style><div id=late></div>${"<p></p>".repeat(40)}")
+        assert "$was $now ${l.eval("scrollTo(0, 1000); late.offsetTop; late.className = 'up'; const up = scrollY; late.className = ''; up + ' ' + scrollY")}" == "$was $now \"$want\""
+    }
+    // What leaves its place in such a header. `display: contents` has no box at all.
+    for (id, was, now, want) in [
+        ("late", "block", "block", "1000 1000"), ("late", "block", "flex", "912 1000"), ("mid", "block", "flow-root", "912 1000"), ("late", "block", "flex; position: fixed", "912 1000"),
+        ("mid", "block", "block; position: absolute", "1000 1000"), ("late", "contents", "block", "912 1000"), ("late", "flex", "grid", "912 1000"),
+    ] {
+        let l = played("<!doctype html><style>body { margin: 0 } p { margin: 0; height: 100px } #in { height: 88px } #$id { display: $was } .up #$id { display: $now } .up #in { position: absolute }</style><div id=late><div id=mid><div id=in></div></div></div>${"<p></p>".repeat(40)}")
+        assert "$id $was $now ${l.eval("scrollTo(0, 1000); late.offsetTop; document.body.className = 'up'; const up = scrollY; document.body.className = ''; up + ' ' + scrollY")}" == "$id $was $now \"$want\""
     }
     // Much hangs out of what is lower, and text can stand in the page itself, or in a box that scrolls.
     let (late, rows) = ("<div id=late></div>", "<p></p>".repeat(40))
@@ -745,6 +799,34 @@ test "what is held in its place stays the same until somebody scrolls or the foc
     ] { assert "$steps ${l.eval("tried($steps)")}" == "$steps \"$want\"" }
 }
 
+test "only what scrolls around the one that gets or loses the focus looks for something else to hold" {
+    let l = played(r##"
+        <!doctype html><style>* { margin: 0; padding: 0; border: 0 } p { height: 100px; overflow: hidden } button { display: block; height: 20px } div { overflow: auto } #root { overflow: visible } #s { height: 420px } #t, #u { height: 170px }</style>
+        <div id=root></div>
+        <script>
+        const some = n => '<p></p>'.repeat(n), part = (k, more) => `${some(10)}<p id=${k}cut></p><p><button id=${k}></button></p>${more}${some(20)}`, quiet = { preventScroll: true }
+        const tried = (from, then) => {
+            root.innerHTML = part('inPage', `<div id=s>${part('inS', `<div id=t>${part('inT', '')}</div>`)}</div><div id=u>${part('inU', '')}</div>`)
+            if (from) document.getElementById(from).focus(quiet)
+            const all = { inPage: document.scrollingElement, inS: s, inT: t, inU: u }
+            for (const e of Object.values(all)) e.scrollTop = 1050
+            const high = h => { for (const k in all) document.getElementById(k + 'cut').style.height = h; return Object.values(all).map(e => e.scrollTop) }
+            const was = high('0px')
+            then()
+            const now = high('')
+            document.activeElement.blur()
+            return Object.keys(all).filter((k, i) => now[i] != was[i]).join(' ')
+        }
+        </script>
+        "##)
+    // All of it is what Chrome says.
+    for (from, steps, want) in [
+        ("", "", ""), ("", "inPage.focus(quiet)", "inPage"), ("", "inS.focus(quiet)", "inPage inS"), ("", "inT.focus(quiet)", "inPage inS inT"), ("", "inU.focus(quiet)", "inPage inU"),
+        ("inPage", "inPage.blur()", "inPage"), ("inS", "inS.blur()", "inPage inS"), ("inT", "inT.blur()", "inPage inS inT"), ("inS", "inS.remove()", "inPage inS"),
+        ("inS", "inPage.focus(quiet)", "inPage inS"), ("inT", "inU.focus(quiet)", "inPage inS inT inU"), ("", "inT.style.position = 'fixed'; inT.focus(quiet)", "inPage inS inT"),
+    ] { assert "$from $steps ${l.eval("tried('$from', () => { $steps })")}" == "$from $steps \"$want\"" }
+}
+
 test "what one reads is still there when a tab comes back in which something above it changed meanwhile" {
     let l = played("<!doctype html><style>body { margin: 0 } p { margin: 0; height: 100px }</style><div id=late></div>${"<p></p>".repeat(40)}<script>setTimeout(() => late.style.height = '300px', 10_000)</script>")
     let _ = l.eval("scrollTo(0, 1950)")
@@ -804,6 +886,23 @@ test "a script that scrolls smoothly gets to the place that it named, or to the 
     }
 }
 
+test "Home leads to the start, whatever comes in above meanwhile, and what a script moves beside that stays" {
+    let l = played("""
+        <!doctype html><style>body { margin: 0; width: 5000px } p { margin: 0; height: 100px }</style><div id=late></div>${"<p></p>".repeat(100)}<script>
+        onkeydown = e => { if (e.key === 'l') late.style.height = '360px'; if (e.key === 'd') scrollBy(0, 500) }; scrollTo(0, 5000)
+        </script>
+        """)
+    l.run(100.0)
+    l.press("Home")
+    l.run(60.0)
+    l.press("l")
+    assert l.at(20.0) > 360.0 && l.at(3000.0) == 0.0
+    l.press("ArrowRight")
+    l.run(30.0)
+    l.press("d")
+    assert l.at(3000.0) == 500.0 && l.eval("scrollX") == "40"
+}
+
 test "what still moves when a tab goes out of sight gets to its place once that comes back, however late" {
     for by_wheel in [true, false] {
         let l = played("<!doctype html><body style='margin: 0; height: 9000px'>")
@@ -857,6 +956,23 @@ test "what the mouse selects goes on beyond the view" {
     l.run(500.0)
     l.hold(.Up, 410.0, 130.0)
     assert l.eval("t.scrollTop > 100 && t.selectionEnd - t.selectionStart > 20") == "true"
+}
+
+test "a selection pulled beside or below a text ends there, and not in lines that a box hides at that height" {
+    let code = std.text.join(["line $i of a long piece of code<br>" for i in 0..10], "")
+    // The width of the text is less than that of the box, so what is hidden would be closer.
+    for (how, x, y, want) in [
+        ("auto", 750.0f32, 70.0f32, "below5"), ("auto", 50.0, 90.0, "last0"), ("auto", 750.0, 400.0, "last4"), ("hidden", 750.0, 70.0, "below5"), ("clip", 750.0, 400.0, "last4"), ("auto", 101.0, 50.0, "line 1 of a long piece of code0"), ("auto; height: 50px", 750.0, 75.0, "below5"),
+        ("visible", 750.0, 70.0, "line 2 of a long piece of code30"),
+    ] {
+        let l = played("<!DOCTYPE html><body style='margin: 0 100px; font: 20px/20px monospace'><div>first</div><div style='height: 40px; overflow: $how'>$code</div><div>below</div><div>last</div>")
+        l.hold(.Down, 105.0, 10.0)
+        l.hold(.Move, x, y)
+        l.run(50.0)
+        l.hold(.Up, x, y)
+        l.run(50.0)
+        assert "$how $x $y ${l.eval("getSelection().focusNode.data + getSelection().focusOffset")}" == "$how $x $y \"$want\""
+    }
 }
 
 test "scripts hear what a box snaps to, and before it is there where it goes" {
@@ -1145,4 +1261,91 @@ test "Tab brings a link in a marquee into view and keeps it there until the focu
     assert web.has_marquee(l.p) && l.eval("left(b) !== x", 1.0) == "true"
     let _ = l.eval("m.replaceChildren(b); b.focus()", 100.0)
     assert !web.has_marquee(l.p) && l.eval("left(b) === 0", 1.0) == "true"
+}
+
+test "a line that is too long for its field ends where the cross or the arrows begin, and shows its start or the caret when the focus comes" {
+    let digits = "1234567890".repeat(4)
+    let l = played("""
+        <!doctype html><style>* { margin: 0 } input, button { display: block; box-sizing: border-box; width: 120px; height: 30px; padding: 0 8px; border: 0 }</style>
+        <button id=b></button><input id=t value=$digits><input id=s type=search value=$digits><input id=n type=number value=$digits><input id=r type=search dir=rtl value=$digits>
+        <script>const most = e => e.scrollWidth - e.clientWidth</script>
+        """)
+    // Measured with tools/lang-hv-fieldroom.js: these parts count in all of them.
+    assert l.eval("[most(s) - most(t) > 5, most(n) - most(t) > 5, most(r) === most(s)].join()") == "\"true,true,true\""
+    for id in ["s", "n"] {
+        let _ = l.eval("$id.focus()")
+        l.press("End")
+        assert "$id ${l.eval("Math.round(most($id) - $id.scrollLeft)")}" == "$id 0"
+    }
+    // Tab selects all and shows the start. A caret that didn't show comes to the middle, and a selection stays where it is: tools/lang-hv-fieldfocus.js.
+    let _ = l.eval("b.focus()")
+    l.press("Tab")
+    assert l.eval("[t.scrollLeft, t.selectionStart, t.selectionEnd].join()") == "\"0,0,40\""
+    assert l.eval("t.blur(); t.setSelectionRange(20, 20); t.focus(); Math.abs(t.scrollLeft - most(t) / 2) < 2") == "true"
+    assert l.eval("t.blur(); t.setSelectionRange(20, 30); t.focus(); t.scrollLeft") == "0"
+    // A touchpad moves it to the side.
+    l.p.hear(.Wheel { x: 50.0, y: 45.0, dx: 40.0, dy: 0.0, mods: 0 }, l.now)
+    l.run(500.0)
+    assert l.eval("[t.scrollLeft, scrollX].join()") == "\"40,0\""
+}
+
+test "what is selected goes on from 20 pixels before the edge, in the page and in a field, and a click there moves nothing" {
+    let l = played("<!doctype html><style>* { margin: 0 } p { font: 16px/20px sans-serif } input { position: fixed; left: 200px; top: 0; width: 100px; border: 0; padding: 0 }</style>${"<p>one of many lines</p>".repeat(200)}<input id=t value='words that go on and on in a small field'>")
+    let mouse = Mouse { kind: .Down, x: 30.0, y: 590.0, button: 0, buttons: 1, clicks: 1, mods: 0 }
+    l.p.hear(.Mouse(mouse), l.now)
+    l.p.hear(.Mouse(Mouse { kind: .Move, y: 591.0, ..mouse }), l.now)
+    l.run(200.0)
+    assert l.eval("getSelection() + scrollY") == "\"0\""
+    l.p.hear(.Mouse(Mouse { kind: .Move, x: 90.0, ..mouse }), l.now)
+    l.run(500.0)
+    // Ten pixels before the end it goes by 11 for each picture: tools/lang-hv-pulledge.js.
+    let at = l.at(0.0)
+    l.p.hear(.Mouse(Mouse { kind: .Move, x: 90.0, y: 570.0, ..mouse }), l.now)
+    assert at > 250.0 && at < 350.0 && l.at(500.0) - at < 30.0
+    l.p.hear(.Mouse(Mouse { kind: .Up, x: 90.0, y: 570.0, buttons: 0, ..mouse }), l.now)
+    l.p.hear(.Mouse(Mouse { x: 210.0, y: 8.0, ..mouse }), l.now)
+    l.p.hear(.Mouse(Mouse { kind: .Move, x: 310.0, y: 8.0, ..mouse }), l.now)
+    l.run(1000.0)
+    assert l.eval("[t.scrollLeft === t.scrollWidth - t.clientWidth, t.selectionEnd === t.value.length].join()") == "\"true,true\""
+}
+
+test "a text area shows its caret where an editor does, and one with lines that go on for ever also behind a space" {
+    let style = "display: block; box-sizing: border-box; width: 190px; height: 122px; padding: 20px; border: 1px solid; font: 16px/24px sans-serif; overflow: auto; white-space: pre-wrap"
+    let lines = "a line\n".repeat(11)
+    let l = played("<!doctype html><textarea id=a style='$style'>${lines}end</textarea><div id=b contenteditable style='$style'>${lines}end</div><div id=c contenteditable style='$style; white-space: pre'>words that go on and on</div>")
+    let all: Vec<Vec<f64>> = []
+    for id in ["a", "b"] {
+        let _ = l.eval("$id.focus()")
+        let _ = l.ask(.Press { key: "Control+Home" })
+        let steps: Vec<f64> = []
+        for key in ["PageDown", "ArrowUp", "ArrowUp", "ArrowUp", "ArrowUp", "ArrowUp", "ArrowUp", "Control+End", "Enter", "Control+Home"] {
+            let _ = l.ask(.Press { key: key.clone() })
+            steps.push(std.num.parse_f64(l.eval("$id.scrollTop")) ?? -1.0)
+        }
+        all.push(steps)
+    }
+    for i in 0..10u64 { assert (all[0][i] - all[1][i]).abs() <= 1.0 }
+    assert all[0][7] > all[0][0]
+    let _ = l.eval("c.focus()")
+    for key in ["End", "Space"] { let _ = l.ask(.Press { key: key.clone() }) }
+    assert l.eval("c.scrollLeft > 0 && c.scrollWidth - c.clientWidth - c.scrollLeft < 21") == "true"
+}
+
+test "a page that glides goes on when something gets the focus that shows already" {
+    // Chrome stops only for what still has to come into view, and for scrollTo: tools/lang-hv-glidefocus.js.
+    let l = played("""
+        <!doctype html><style>body { margin: 0; height: 4000px } input { position: absolute; top: 1600px }</style><input id=x>
+        <script>
+        const does = { g: () => { x.blur(); scrollTo(0, 0); scrollTo({ top: 1500, behavior: 'smooth' }) }, f: () => x.focus(), n: () => x.scrollIntoView({ block: 'nearest' }), s: () => scrollTo(0, scrollY) }
+        onkeydown = e => { e.preventDefault(); does[e.key]() }
+        </script>
+        """)
+    for key in ["f", "n", "s"] {
+        l.press("g")
+        let at = l.at(16.0)
+        for _ in 0..100u32 { if at < 1200.0 { at = l.at(16.0) } }
+        l.press(key)
+        let end = l.at(2000.0)
+        assert at >= 1200.0 && at < 1450.0 && if key == "s" { end < 1500.0 } else { end == 1500.0 }
+    }
 }

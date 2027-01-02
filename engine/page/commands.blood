@@ -214,7 +214,7 @@ fn Page.tell_busy(mut p: Page) {
 /// Whether it is about all that is on the page, wherever the user is. After an action, too, the agent reads what is new.
 priv fn Command.reads_page(c: Command) -> bool {
     match c {
-        .Eval { .. } | .Html { .. } | .Profile | .Drive { .. } => false
+        .Eval { .. } | .Html { .. } | .Profile | .Selected => false
         .Wait { condition, .. } => condition is .Visible(_) | .Hidden(_) | .Text(_)
         .Screenshot { target, full, .. } => full || target != ""
         _ => true
@@ -224,9 +224,10 @@ priv fn Command.reads_page(c: Command) -> bool {
 priv fn Page.start_command(mut p: Page) {
     p.agent.doing = .Runs
     p.agent.reads = p.agent.reads || p.agent.command.reads_page()
-    p.update_layout()
+    // Whoever only waits looks once the page shows, as in `check_condition`.
+    if !(p.agent.command is .Wait { .. }) || p.holds_picture().is_none() { p.update_layout() }
     web.find_stages(mut p)
-    let is_for_focus = p.agent.command is .Press { .. } | .Key { .. } || p.agent.command is .Type { target, .. } && target == ""
+    let is_for_focus = p.agent.command is .Press { .. } | .Key { .. } | .Selected || p.agent.command is .Type { target, .. } && target == ""
     let by_user = p.agent.command is .Pdf { by_user: true, .. }
     if (is_for_focus || by_user) && p.frame_in(p.dom.focus) is .Some(id) { return p.reply(.InFrame(id)) }
     // As in Chrome: it isn't enough that the focus is in there.
@@ -244,6 +245,10 @@ priv fn Page.start_command(mut p: Page) {
             p.reply(.Shows(sight))
         }
         .Profile => p.reply(.Text(p.profile_text()))
+        .Selected => {
+            let (text, field) = web.selected_here(mut p)
+            p.reply(.Text(if field.is_some() && p.dom.is_private(field) { "" } else { text }))
+        }
         .Find { target, field } => {
             let r = try web.look_up(mut p, target.clone(), field)
             let _ = web.take_note(mut p)
@@ -294,6 +299,11 @@ priv fn Page.start_command(mut p: Page) {
             if p.agent.command is .Screenshot { full: true, .. } | .Pdf { .. } {
                 p.loader.shows_all = true
                 p.load_images()
+            }
+            // Test suites get what other browsers show: what is there by then.
+            if p.agent.command is .Screenshot { target, full: false, shot: .None, .. } && target != "" {
+                let target = target.clone()
+                if (try web.find_target(mut p, target, false)) is .Ok(n) { p.load_lazy_in(n) }
             }
             p.agent.quiet = p.now
             p.agent.met = Set.new()
@@ -492,7 +502,7 @@ priv fn Page.has_settled(mut p: Page, most: f64, patient: bool = false) -> bool 
     // Whoever moved something before the action, or goes on for longer, never stops.
     let is_due = p.agent.doing == .Settles && !p.agent.was_moving && p.now < p.agent.began + SOON && p.is_moving()
     for t in p.timers { is_due = is_due || p.agent.awaits(t, patient) }
-    let still = calm && !p.web.glides.move_on() && !web.is_mid_turn(p) && p.tasks.is_empty() && p.inbox.is_empty() && !is_due && !p.web.api.idle.any({ x => x.depth < 5 })
+    let still = calm && !p.web.glides.move_on() && !web.is_mid_turn(p) && p.tasks.is_empty() && p.answers.is_empty() && p.inbox.is_empty() && !is_due && !p.web.api.idle.any({ x => x.depth < 5 })
     let version = (p.dom.tree_version, p.dom.content_version)
     if !still || p.agent.version != version {
         p.agent.version = version
@@ -523,10 +533,10 @@ fn Page.note_asked(mut p: Page) {
 /// Whether nothing that comes back for this could change what is on the page, or somebody else knows when it is there: `Page.requests`, `Loader`, `Fonts`, `Api.awaited`.
 priv fn Out.is_only_told(m: Out) -> bool {
     m is .From(_) | .Fetch(_) | .Abort(_) | .HoldBody { .. } | .Font { .. } | .Letters { .. } | .History { .. } | .KeepState { .. } | .Title(_) | .Icon(_) | .Link(_) | .Hint(_) | .Cursor { .. } | .Console(_) | .Traced { .. } | .Event { .. }
-        || m is .Shift { .. } | .Frame { .. } | .Coast(_) | .Beyond { .. } | .Below(_) | .Runs(_) | .Painted | .Drawn { .. } | .SetCookie(_) | .Store { .. } | .Minds { .. } | .Typed(_)
+        || m is .Shift { .. } | .Frame { .. } | .Coast(_) | .Beyond { .. } | .Below(_) | .Runs(_) | .Painted | .Drawn { .. } | .SetCookie(_) | .Store { .. } | .Minds { .. } | .Typed(_) | .Wrote
         || m is .Fields { .. }
         || m is .DbTake { .. } | .DbGive(_) | .DbChange { .. } | .DbOpened { .. } | .Selected(_) | .Reached(_) | .Scrolled { .. } | .Pong | .Caret(_) | .Aims(_) | .Took { .. } | .Policies(_) | .ReferrerPolicy(_)
-        || m is .Name(_) | .Awake(_) | .Spell { .. } | .Reply { .. } | .Tools { .. } | .Preconnect(_)
+        || m is .Name(_) | .Awake(_) | .Spell { .. } | .Reply { .. } | .Tools { .. } | .Preconnect(_) | .Hears { .. }
 }
 
 /// Whether a page rests only after this timer. That goes by its length and by what set it, and not by when it is due, or what an answer has in
@@ -587,15 +597,15 @@ priv fn Page.check_condition(mut p: Page) -> bool {
             return true
         }
         let (target, full, shot) = (target.clone(), full, shot.clone())
-        let r = try p.screenshot(target, full, now, shot ?? Shot { most: (std.f32.MAX, std.f32.MAX) }, shot.is_none())
+        let r = try p.screenshot(target, full, now, shot ?? Shot { most: (std.f32.MAX, std.f32.MAX) })
         p.children.whole = false
         p.reply(match r { .Ok(bytes) => .Data(bytes.clone()), .Err(e) => .Failed(p.message_of(e.value)) })
         return true
     }
     if p.agent.command is .Pdf { size, landscape, sheets, bare, paper, .. } {
-        // Once its frames are painted it has rested already.
+        // Once its frames are painted it has rested already. A test suite waits by itself for what it needs, as with Firefox.
         let is_first = p.now >= p.children.held
-        if is_first && !p.has_settled(REST) { return false }
+        if is_first && p.opening.driven.is_none() && !p.has_settled(REST) { return false }
         let .Some(r) = p.pdf(size.clone(), landscape, paper.clone(), p.now < p.agent.began + REST, sheets.clone(), bare) else { return false }
         if r is .Data(_) | .Failed(_) { p.tell_window("afterprint") }
         p.reply(r)
@@ -663,8 +673,8 @@ priv fn Page.may_change(p: Page) -> bool { p.loader.leaving.is_some() || !p.time
 
 /// Work that can still fill an empty page before the answer is due. A moving picture alone doesn't count.
 priv fn Page.expects_more(p: Page, until: f64) -> bool {
-    !p.loader.is_quiet() || !p.requests.is_empty() || !p.tasks.is_empty() || !p.web.api.sockets.is_empty() || p.web.api.awaited != 0
-        || web.wants_frame(p) || web.idle_from(p) <= until || (web.next_due(p) ?? std.f64.INFINITY) <= until || p.loader.refresh is .Some((at, _)) && at <= until
+    !p.loader.is_quiet() || !p.requests.is_empty() || !p.tasks.is_empty() || !p.answers.is_empty() || !p.web.api.sockets.is_empty() || p.web.api.awaited != 0
+        || web.wants_frame(p) || web.idle_from(p).is_finite() || (web.next_due(p) ?? std.f64.INFINITY) <= until || p.loader.refresh is .Some((at, _)) && at <= until
 }
 
 priv fn Page.condition_holds(mut p: Page) -> bool {
@@ -768,9 +778,9 @@ fn Page.make_ready(mut p: Page) {
     for (n, _) in web.show_canvases(mut p) { p.note_node(n) }
 }
 
-/// A picture of the view, of an element, or of the whole page. `cut`: only what of that is in view, or on the page. `is_ours`: it isn't for a test suite, which
-/// compares it with one of another browser.
-fn Page.screenshot(mut p: Page, target: str, full: bool, cut: bool, shot: Shot, is_ours: bool) -> Vec<u8> fails { js.Throw } {
+/// A picture of the view, of an element, or of the whole page. `cut`: only what of that is in view, or on the page. That is for a test suite, which compares it
+/// with one of another browser.
+fn Page.screenshot(mut p: Page, target: str, full: bool, cut: bool, shot: Shot) -> Vec<u8> fails { js.Throw } {
     p.look_closer()
     p.make_ready()
     let scale = p.view.scale
@@ -793,7 +803,8 @@ fn Page.screenshot(mut p: Page, target: str, full: bool, cut: bool, shot: Shot, 
         area = area.intersect(room)
     }
     if !(area.w >= 1.0 && area.h >= 1.0) { fail js.type_error(mut p, "$target has no size, so there is nothing to see.") }
-    let (wide, high) = ((area.w * scale - 0.01).ceil(), (area.h * scale - 0.01).ceil())
+    // A row that isn't whole is left out there, as in Firefox: https://w3c.github.io/webdriver/#dfn-draw-a-bounding-box-from-the-framebuffer
+    let (wide, high) = if cut { ((area.w * scale + 0.01).floor(), (area.h * scale + 0.01).floor()) } else { ((area.w * scale - 0.01).ceil(), (area.h * scale - 0.01).ceil()) }
     let part = (shot.most.0 / wide).min(shot.most.1 / high)
     if part < 1.0 {
         scale *= part
@@ -810,7 +821,7 @@ fn Page.screenshot(mut p: Page, target: str, full: bool, cut: bool, shot: Shot, 
         p.dom.controls[c].scroll_y = 0.0
     }
     // One that blinks would be in some pictures and not in others.
-    let further = if full && is_ours { p.tree.beyond_view() } else { 0.0 }
+    let further = if full && !cut { p.tree.beyond_view() } else { 0.0 }
     if further > 0.0 { p.tree.lower(p.dom, p.css, further) }
     p.draw(mut canvas, area.x, area.y, scale, p.caret_is_still(), true)
     if further > 0.0 { p.tree.lower(p.dom, p.css, -further) }
@@ -853,6 +864,10 @@ pub struct Finder {
     /// The place that is selected, from 0, and what we selected there.
     at: u64
     chose: Option<dom.Span> = .None
+    /// If it is in a field: that one, from where to where in what it shows, and what had the focus. Nothing is selected there before Find closes.
+    field: Option<(dom.NodeId, u32, u32, dom.NodeId)> = .None
+    /// Where somebody was when they began, if they saw that, or the last place that they went to: other words are looked for from there on.
+    here: Option<dom.Point> = .None
     /// Where all of them are, and the versions of the page and the fonts that this is about.
     found: layout.Found
     seen: (u64, u64)
@@ -862,28 +877,35 @@ fn Finder.new() -> Finder { Finder { text: "", at: 0, found: layout.Found { plac
 
 /// Marks the places with a text, selects one of them, and scrolls there.
 fn Page.find(mut p: Page, text: str, step: FindStep) {
-    let was = p.finder.at
-    let chose = std.mem.replace(mut p.finder.chose, .None)
+    let (was, begins) = (p.finder.at, p.finder.text == "")
+    let (chose, field) = (std.mem.replace(mut p.finder.chose, .None), std.mem.replace(mut p.finder.field, .None))
     p.finder.text = text.clone()
-    p.finder.at = 0
+    // On closing Find the selection stays, so F3 can go on from there.
+    p.finder.at = if text == "" && step == .View { was } else { 0 }
     p.finder.seen = (std.u64.MAX, 0)
     p.look_for()
     p.screen.changed = true
+    if begins { p.finder.here = web.place_in_view(p) }
     let count = p.finder.found.places.len()
-    if count == 0 || step == .Look {
+    let inside: Option<u32> = if step == .View && text != "" { p.frame_in(p.dom.focus) } else { .None }
+    if inside is .Some(id) { p.out.push(.FindIn(id)) }
+    if count == 0 || step == .Look || inside.is_some() {
         // The user is elsewhere now, or it is over: then the last place stays selected.
         if chose is .Some(s) && web.selected(p) == chose {
             if text != "" { web.choose_range(mut p, js.NO_OBJECT, false) }
             else if step == .View && s.from != s.to {
-                let link = web.link_of_span(p, s)
-                if link.is_none() {
+                // If F3 goes on in a frame, clear just this selection.
+                p.finder.chose = .Some(s)
+                let holder = web.holder_of_span(p, s)
+                if holder.is_none() {
                     // Tab goes on from the match, even between two links in the same paragraph.
                     p.dom.start = p.dom.element_before(s.from.node)
                     p.dom.start_gone = true
                 }
-                web.move_focus(mut p, link)
+                web.move_focus(mut p, holder)
             }
         }
+        if field is .Some((n, from, to, focus)) && text == "" && step == .View && p.dom.focus == focus { web.enter_field(mut p, n, from, to) }
         p.out.push(.Found { count: count.to_u32(), at: 0, y: 0.0 })
         return
     }
@@ -894,7 +916,14 @@ fn Page.find(mut p: Page, text: str, step: FindStep) {
         .Last => count - 1
         .View => {
             let i: u64 = 0
-            while i < count && p.rect_of_find(i).y < top { i += 1 }
+            if p.finder.here is .Some(here) && p.dom.is_connected(here.node) {
+                // They are in the order of the page, so few of them need a look.
+                let end = count
+                while i < end {
+                    let k = (i + end) / 2
+                    if p.dom.is_earlier(p.start_of_find(k), here) { i = k + 1 } else { end = k }
+                }
+            } else { while i < count && p.rect_of_find(i).y < top { i += 1 } }
             i % count
         }
         _ => 0
@@ -909,9 +938,15 @@ fn Page.find(mut p: Page, text: str, step: FindStep) {
         }
         p.finder.at = std.num.min(p.finder.at, count - 1)
     }
+    if step != .View { p.finder.here = .Some(p.start_of_find(p.finder.at)) }
     let (from, to) = p.finder.found.places[p.finder.at]
-    web.select_span(mut p, p.point_at(from), p.point_at(to))
-    p.finder.chose = web.selected(p)
+    if p.dom.is_text_field(from.node) {
+        if chose.is_some() && web.selected(p) == chose { web.choose_range(mut p, js.NO_OBJECT, false) }
+        p.finder.field = .Some((from.node, from.at, to.at, p.dom.focus))
+    } else {
+        web.select_span(mut p, p.point_at(from), p.point_at(to))
+        p.finder.chose = web.selected(p)
+    }
     let r = p.rect_of_find(p.finder.at)
     web.show_part(mut p, from.node, r)
     r = p.rect_of_find(p.finder.at)
@@ -921,14 +956,13 @@ fn Page.find(mut p: Page, text: str, step: FindStep) {
 
 /// With the keyboard still in Find the reader cannot hear the selection in the page.
 priv fn Page.line_of_find(p: Page, at: layout.Place) -> str {
-    if p.dom.kind(at.node) != .Text { return "" }
-    for line in p.tree.lines {
-        let part = line.runs
-        let runs = p.tree.runs.view_of()[part.from.to_u64()..(part.from + part.len).to_u64()]
-        if !runs.any({ r => r.node == at.node && r.from <= at.at && at.at < r.to }) { continue }
-        let out = ""
-        for r in runs {
-            if p.dom.kind(r.node) == .Text && p.css.styles[r.style].visibility == .Visible { out.push(r.text) }
+    if p.dom.kind(at.node) != .Text && !p.dom.is_text_field(at.node) { return "" }
+    // Some of all the `lines` are nobody's, once a script has changed the page.
+    let run = p.tree.runs.find_index({ r => r.parent.is_some() && r.node == at.node && r.from <= at.at && at.at < r.to })
+    if run is .Some(i) && p.tree.line_of(i.to_u32()) is .Some((_, line)) {
+        let (part, out) = (p.tree.lines[line].runs, "")
+        for r in p.tree.runs.view_of()[part.from.to_u64()..(part.from + part.len).to_u64()] {
+            if (p.dom.kind(r.node) == .Text || r.node == at.node) && p.css.styles[r.style].visibility == .Visible { out.push(r.text) }
             if out.len() >= 10_000 { break }
         }
         return one_line(cut(move out, 10_000))
@@ -948,8 +982,15 @@ fn Page.look_for(mut p: Page) {
 
 priv fn Page.rect_of_find(mut p: Page, i: u64) -> paint.Rect {
     let (from, to) = p.finder.found.places[i]
+    if p.dom.is_text_field(from.node) { return web.part_of_field(p, from.node, from.at, to.at).2 }
     let rects = web.span_rects(mut p, dom.Span { from: p.point_at(from), to: p.point_at(to) })
     if rects.is_empty() { paint.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } } else { rects[0] }
+}
+
+/// Where one of them begins, as somebody would select it.
+priv fn Page.start_of_find(p: Page, i: u64) -> dom.Point {
+    let at = p.finder.found.places[i].0
+    if p.dom.is_text_field(at.node) { dom.Point { node: at.node, at: web.part_of_field(p, at.node, at.at, at.at).0 } } else { p.point_at(at) }
 }
 
 /// A place of layout, which counts bytes, as one of the document.

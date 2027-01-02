@@ -22,8 +22,9 @@ pub struct Profile {
     places_changed: bool = false
     trails: Vec<Trail> = []
     cards: Vec<Card> = []
-    /// The lines of `bookmarks`, and the folders in it that are shut at the side of the window.
+    /// The lines of `bookmarks`, how often they are on their way to the disk, and the folders in it that are shut at the side of the window.
     stars: Vec<str> = []
+    stars_on_way: u32 = 0
     shut: Vec<str> = []
     spaces: Vec<Space> = [Space {}]
     /// Words that aren't misspelled, whatever the dictionaries say.
@@ -49,12 +50,19 @@ pub struct Profile {
     /// `settings.blood`
     lists_places: bool = true
     recent_limit: u64 = DEFAULT_RECENT_LIMIT
-    /// Custom download location ("" = OS default), ask-before-save flag, and last Save-As directory.
+    /// Custom download location ("" = OS default), ask-before-save flag, and last Save-As directory (replaces upstream `saves_in`).
     download_dir: str = ""
     ask_download: bool = false
     save_dir: str = ""
     /// `proxies.blood`
     proxies: ProxyConfig = ProxyConfig {}
+    home_button: bool = false
+    home_address: str = ""
+    ask_save: bool = false
+    /// The tabs of the last time open by themselves at the start.
+    reopens: bool = false
+    /// The graphics card unpacks films and paints WebGL, where it can.
+    uses_card: bool = false
 }
 
 /// An address in the history.
@@ -125,6 +133,11 @@ fn Profile.open(name: str, private_of: str) -> Profile needs { std.sys.Fs, std.s
     p.ask_download = trimmed_in(p.own, "ask-download") == "on"
     p.save_dir = trimmed_in(p.own, "save-dir")
     p.proxies = proxies_in(p.own)
+    p.read_home()
+    p.ask_save = (std.sys.Fs.read_text("${p.own}/ask-save") ?? "").trim() == "on"
+    p.reopens = (std.sys.Fs.read_text("${p.own}/reopens") ?? "").trim() == "on"
+    // On Linux that is new, and so it waits until somebody wants it.
+    p.uses_card = match (std.sys.Fs.read_text("${p.own}/card") ?? "").trim() { "on" => true, "off" => false, _ => !std.os.linux() }
     p.quiet = quiet_in(p.own)
     if p.own != "" { p.caret = match (std.sys.Fs.read_text("${p.own}/caret") ?? "").trim() { "on" => .Some(true), "off" => .Some(false), _ => .None } }
     if name == "" { return p }
@@ -169,7 +182,8 @@ fn Profile.strict_hosts(mut p: Profile) -> Vec<net.Strict> needs { std.sys.Fs } 
     p.read_from("https-only", { data => (try unpack<Vec<net.Strict>>(data)).ok() }) ?? []
 }
 
-fn profile_folder(name: str) -> str needs { std.sys.Env } { "${own_folder("XDG_DATA_HOME", ".local/share", "Library/Application Support", "/Profiles")}/${file_name(name)}" }
+/// A name that begins with a NUL, which no command line can have, is a folder that a test suite chose.
+fn profile_folder(name: str) -> str needs { std.sys.Env } { if name.starts_with("\0") { "${name[1..]}/odin" } else { "${own_folder("XDG_DATA_HOME", ".local/share", "Library/Application Support", "/Profiles")}/${file_name(name)}" } }
 
 /// Keeps a profile for this browser alone, as two would write over what the other one keeps: it holds a file in there, which the system lets go of when the
 /// process ends in any way. The answer is for `let_go`, and -1 where the disk knows no such thing. Nothing: another browser has the profile, and still did
@@ -376,18 +390,20 @@ fn Profile.forget_since(mut p: Profile, since: i64) -> Set<str> needs { std.sys.
 /// never what the server sent: a file that brings the interface down must not do that again at every start.
 fn Profile.takes_icon(p: Profile, address: str, icon: str, alone: bool = false) -> Option<str> needs { std.sys.Fs } {
     let site = if alone { address.clone() } else { site_of(address) }
-    if p.folder == "" || !site.starts_with("http") || !icon.starts_with("data:image/png;base64,") || icon.len() > MAX_SITE_ICON || p.icon(site) == icon { return .None }
+    if p.folder == "" || !site.starts_with("http") || !is_drawn_icon(icon) || p.icon(site) == icon { return .None }
     .Some(p.icon_file(site))
 }
+
+fn is_drawn_icon(icon: str) -> bool { icon.len() <= MAX_SITE_ICON && icon.starts_with("data:image/png;base64,") }
 
 fn Profile.icon(p: Profile, site: str) -> str needs { std.sys.Fs } {
     if p.own == "" { return "" }
     let icon = std.sys.Fs.read_text(p.icon_file(site)) ?? return ""
-    if icon.len() > MAX_SITE_ICON || !icon.starts_with("data:image/png;base64,") { return "" }
+    if !is_drawn_icon(icon) { return "" }
     icon
 }
 
-priv fn Profile.icon_file(p: Profile, site: str) -> str { "${p.own}/icons/${file_name(site)}" }
+fn Profile.icon_file(p: Profile, site: str) -> str { "${p.own}/icons/${file_name(site)}" }
 
 /// The origin of an address, or the address itself if it has none.
 fn site_of(address: str) -> str {
@@ -420,21 +436,23 @@ priv fn Profile.storage_file(p: Profile, origin: str) -> str { "${p.folder_for(o
 
 /// One of its files is there now, or isn't, for this reason. Then it comes again, but not before there is room for the first one.
 fn Profile.wrote(mut p: Profile, file: str, why: str) {
+    if file == "${p.own}/bookmarks" { p.stars_on_way = p.stars_on_way.saturating_sub(1) }
     if why != "" || file == "${p.folder}/cookies" || p.failed != "" && p.leave_alone.contains("${p.folder}/cookies") { p.failed = why.clone() }
     if why == "" { return }
     p.places_changed = true
     for origin in p.local.keys() { if p.storage_file(origin) == file { let _ = p.changed.insert(origin.clone()) } }
 }
 
-/// How well a place fits what was typed; 0 for not at all.
-fn Place.score(x: Place, words: [str], now: i64) -> u64 {
+/// How well a place fits what was typed; 0 for not at all. Whoever types "alesund" means Ålesund, and whoever types "ö" doesn't mean each o.
+fn Place.score(x: Place, words: [str], now: i64, plain: js.Normalizer) -> u64 {
     let address = std.text.lower(x.url)
     let title = std.text.lower(x.title)
+    let without = if title.is_ascii() { "" } else { plain.bare(title) }
     let from = if (try address.find("://")) is .Ok(i) { i + 3 } else { 0 }
     if address[from..].starts_with("www.") { from += 4 }
     let (bare, sum): (view str, u64) = (address[from..], 1)
     for w in words {
-        if bare.starts_with(w) { sum += 400 } else if title.starts_with(w) { sum += 200 } else if address.contains(w) || title.contains(w) { sum += 50 } else { return 0 }
+        if bare.starts_with(w) { sum += 400 } else if title.starts_with(w) || without.starts_with(w) { sum += 200 } else if address.contains(w) || title.contains(w) || without.contains(w) { sum += 50 } else { return 0 }
     }
     let days = std.num.max((now - x.last) / 86400, 0).to_u64()
     sum + std.num.min(x.visits.to_u64(), 50) * 4 + 100 / (days + 1)
@@ -458,23 +476,50 @@ fn Profile.suggest(p: Profile, text: str, most: u64) -> Vec<Suggestion> needs { 
         return out
     }
     let now = wall_seconds()
-    let out = p.starred(words, now, 0, most / 2 + 1, false)
-    let found: Vec<(u64, u64)> = []
+    let (found, plain): (Vec<(u64, u64)>, js.Normalizer) = ([], js.Normalizer.new())
+    let (out, stars): (Vec<Suggestion>, u64) = ([], most / 2 + 1)
+    let all = p.starred(words, now, 0, std.u64.MAX, false, true)
+    for x in all { if out.len() < stars && fits(x.url, x.title, words, plain) { p.offer(mut out, x, words, plain) } }
     for i in 0..p.places.len() {
-        let score = p.places[i].score(words, now)
+        let score = p.places[i].score(words, now, plain)
         if score > 0 { found.push((score, i)) }
     }
     js.sort_by(mut found, { a, b => b.0.cmp(a.0) })
     for (_, i) in found {
-        if out.len() == most { break }
-        if p.is_starred(p.places[i].url) { continue }
+        if out.len() >= most { break }
         let site = site_of(p.places[i].url)
+        let named = p.stars_of(p.places[i].url)
+        if !named.is_empty() {
+            // One whose own name fits has its place above already, or there are too many. But whoever called it "Diary" finds it as "Calendar", too, which is what its page says.
+            for x in named {
+                if fits(x.url, x.title, words, plain) { continue }
+                p.offer(mut out, Suggestion { title: if x.title == "" { p.places[i].title.clone() } else { x.title.clone() }, ..x.clone() }, words, plain)
+            }
+            continue
+        }
         // One page with something else behind its address, such as a search, comes once.
         if out.any({ o => o.title == p.places[i].title && bare(o.url, true) == bare(p.places[i].url, true) }) { continue }
         out.push(Suggestion { url: p.places[i].url.clone(), title: p.places[i].title.clone(), tab: 0, icon: p.icon(site) })
     }
+    // Whoever remembers the folder finds what is in it, behind all else.
+    for by_name in [true, false] { for x in all { if out.len() < most && fits(x.url, x.title, words, plain) == by_name { p.offer(mut out, x, words, plain) } } }
+    out.truncate(most)
     out
 }
+
+/// Takes in a bookmark that fits, by the name that does. Whoever has its page at the side as well, maybe by another name, goes there, and into each space that has it. So a page comes once.
+priv fn Profile.offer(p: Profile, mut out: Vec<Suggestion>, x: Suggestion, words: [str], plain: js.Normalizer) needs { std.sys.Fs } {
+    let (side, all) = (p.side_roots(), p.stars_of(x.url))
+    let rows: Vec<Suggestion> = if side.contains(root_in(x.folder)) { [x.clone()] } else { [s.clone() for s in all if side.contains(root_in(s.folder))] }
+    if rows.is_empty() { all.truncate(1); rows = all }
+    for s in rows {
+        let i = out.find_index({ o => o.url == s.url && o.folder == s.folder }) ?? out.len()
+        if i == out.len() { out.push(Suggestion { icon: p.icon(site_of(s.url)), ..s.clone() }) }
+        if !fits("", out[i].title, words, plain) && fits("", x.title, words, plain) { out[i].title = x.title.clone() }
+    }
+}
+
+priv fn fits(address: str, name: str, words: [str], plain: js.Normalizer) -> bool { (Place { url: address.clone(), title: name.clone(), visits: 0, last: 0 }).score(words, 0, plain) > 0 }
 
 /// What is missing of the host that somebody begins to type, and its address: the site where they were most often, if that was more than
 /// once, or if it has a star.
@@ -505,8 +550,8 @@ fn Profile.complete(p: Profile, typed: str) -> Option<(str, str)> {
 /// What the history has for a text, the last visit first: at most `most` places, after `from` others.
 fn Profile.visits(p: Profile, text: str, from: u64, most: u64) -> Vec<Suggestion> needs { std.sys.Fs } {
     let words = std.text.lower(text).split_whitespace()
-    let found: Vec<(i64, u64)> = []
-    for i in 0..p.places.len() { if p.places[i].score(words, 0) > 0 { found.push((p.places[i].last, i)) } }
+    let (found, plain): (Vec<(i64, u64)>, js.Normalizer) = ([], js.Normalizer.new())
+    for i in 0..p.places.len() { if p.places[i].score(words, 0, plain) > 0 { found.push((p.places[i].last, i)) } }
     // Those of one second in the order in which they came.
     js.sort_by(mut found, { a, b => if a.0 == b.0 { b.1.cmp(a.1) } else { b.0.cmp(a.0) } })
     let out: Vec<Suggestion> = []
@@ -531,6 +576,10 @@ test "where the user often goes, and the pictures of those sites" {
         let usual = p.suggest("", 9)
         assert [x.url.clone() for x in usual] == ["https://b.example/", "https://a.example/2"] && usual[0].icon == "" && usual[1].icon == icon
         assert p.suggest("example", 9).len() == 3 && p.suggest("example", 2).len() == 2
+        // Letters are found without their accents, but whoever types one means it.
+        for (address, title) in [("https://c.example/", "Ålesund i dag"), ("https://d.example/", "Tromsø"), ("https://e.example/", "Olof"), ("https://f.example/", "Crème brûlée, Việt Nam")] { p.visited(address, title) }
+        for (typed, count) in [("alesund", 1u64), ("ÅLESUND", 1), ("tromso", 1), ("tromsø", 1), ("ø", 1), ("o", 2), ("creme brulee viet", 1)] { assert "$typed ${p.visits(typed, 0, 9).len()} ${p.suggest(typed, 9).len()}" == "$typed $count $count" }
+        for address in ["https://c.example/", "https://d.example/", "https://e.example/", "https://f.example/"] { let _ = p.forget(address) }
         assert p.forget("https://a.example/2").is_none()
         let usual = p.suggest("", 9)
         assert usual.len() == 2 && usual[1].url == "https://a.example/1" && usual[1].icon == icon

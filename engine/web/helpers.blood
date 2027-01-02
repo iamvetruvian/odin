@@ -38,6 +38,12 @@ pub enum Helper {
     IsLoose
     /// `(function, ...args)`: calls it as a task of its own.
     Later
+    /// `(function)`: the same for what leads elsewhere, so `load` waits for it.
+    Depart
+    /// `(function)`: the same before the others, but behind frames, timers that are due and what the user does.
+    Ahead
+    /// `(function)`: the same as the next one, before all that waits.
+    Next
     /// `(function)`: calls it once the script that runs is done, before anything else.
     Soon
     /// `(function, milliseconds)`: calls it then, and answers with a number for `$.clearTimer`.
@@ -91,6 +97,8 @@ pub enum Helper {
     IsNode
     /// `(value)`
     IsElement
+    /// `(value)`: whether events can go there, on this page or another one.
+    IsTarget
     /// `(object, other)`: takes the prototype of `object` away and gives it all properties of the other that it
     /// doesn't have, except `length`. Answers with it.
     TakeAll
@@ -178,6 +186,12 @@ priv fn help(mut p: page.Page, f: Helper, a: js.Args) -> js.Value fails { js.Thr
             let args = p.vm.args(a)
             p.later(.Call { f: x, this: js.UNDEFINED, args: args.slice(1, args.len()) })
         }
+        .Depart => {
+            p.loader.departs = true
+            p.later(.Call { f: x, this: js.UNDEFINED, args: [] })
+        }
+        .Ahead => p.answers.push_back(.Call { f: x, this: js.UNDEFINED, args: [] })
+        .Next => p.first.push_back(.Call { f: x, this: js.UNDEFINED, args: [] })
         .Soon => js.queue_job(mut p.vm, x, [])
         .Timer => {
             let ms = js.to_number(mut p, p.vm.arg(a, 1))?
@@ -190,7 +204,7 @@ priv fn help(mut p: page.Page, f: Helper, a: js.Args) -> js.Value fails { js.Thr
         .Idle => {
             // One that asks again while they have their turn waits for the next time.
             let is_again = p.vm.now < p.web.api.idle_end
-            p.web.api.idle.push(Idle { from: p.web.api.idle_end.max(p.vm.now), call: x, depth: if is_again { p.web.api.idle_depth + 1 } else { 0 } })
+            p.web.api.idle.push(Idle { from: p.web.api.idle_end.max(p.vm.now), asked: if p.screen.step == .Rest { p.vm.now } else { p.screen.ticked }, call: x, depth: if is_again { p.web.api.idle_depth + 1 } else { 0 } })
         }
         .NextDue => { return js.Value.num(p.busy_from()) }
         .Now => { return js.Value.num(since_start(p)) }
@@ -268,6 +282,7 @@ priv fn help(mut p: page.Page, f: Helper, a: js.Args) -> js.Value fails { js.Thr
         .ProblemOf => { return text_value(mut p, p.dom.controls[p.dom.nodes[node_of(p, x).i].control].error.clone()) }
         .IsNode => { return js.Value.bool(node_of(p, x).is_some()) }
         .IsElement => { return js.Value.bool(p.dom.is_element(node_of(p, x))) }
+        .IsTarget => { return js.Value.bool(is_target(p, x)) }
         .TakeAll => {
             let (to, from) = (x.obj_or_none(), p.vm.arg(a, 1).obj_or_none())
             p.vm.replace_proto(to, js.NO_OBJECT)

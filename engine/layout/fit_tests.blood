@@ -103,6 +103,9 @@ test "the last letter of a word that may be cut anywhere goes along with an edge
             assert "$how $edge ${line_texts("width: 40px; $how", "<b style='$edge'>abcdef</b>")}" == "$how $edge $want"
         }
     }
+    // The same where a hyphen has no room, unless the line may end earlier.
+    for (text, lines) in [("aaaa&shy;bbb", "aaa|abbb"), ("aaa&shy;abb", "aaa\u{2010}|abb"), ("a aa&shy;bbb", "a|aa\u{2010}|bbb"), ("aaaa&shy;", "aaaa")] { assert "$text ${line_texts("width: 40px; overflow-wrap: anywhere", text)}" == "$text $lines" }
+    assert line_texts("width: 40px", "aaaa&shy;bbb") == "aaaa\u{2010}|bbb"
     // A single letter stays with it, and a word that may end earlier does.
     assert line_texts("width: 40px; overflow-wrap: anywhere", "<b style='padding-right: 35px'>a</b>") == "a" && line_texts("width: 40px; overflow-wrap: anywhere", "<b style='padding-right: 10px'>a bc</b>") == "a|bc"
 }
@@ -139,6 +142,13 @@ test "a no-break space keeps a box beside it where one of the two doesn't wrap" 
     }
 }
 
+test "a line ends behind a hyphen between a word and a number, but not where an element comes before the hyphen" {
+    // As in Chrome.
+    for (text, lines) in [("ab-1", "ab-|1"), ("<b>ab</b>-1", "ab-1"), ("ab<b>-1</b>", "ab-1"), ("ab<!-- -->-1", "ab-1"), ("<b>12</b>-1", "12-1"), ("<b>ab</b>-c", "ab-|c"), ("ab-<b>1</b>", "ab-|1"), ("<b>ab-</b>1", "ab-|1")] {
+        assert "$text ${line_texts("width: 0", text)}" == "$text $lines"
+    }
+}
+
 test "a soft hyphen looks like the element that it is in" {
     let (_, _, t) = styled_page("<div style='width: 0'>ex<b style='font-size: 40px'>&shy;</b>ample</div>", PAGE_VIEW)
     assert t.runs[1].text == "\u{2010}" && t.runs[1].width.round() == 20.0 && t.lines[0].height > 40.0 && t.runs[2].text == "ample"
@@ -170,6 +180,36 @@ test "of a text that `line-clamp` cuts off only the lines that show are balanced
     }
 }
 
+// As Chrome has them.
+test "balanced lines go by the edges of elements at their starts, and end nowhere right behind text that doesn't wrap" {
+    for (width, text, lines) in [
+        ("100px", "<span style='padding-right: 30px'>a bb cc d e</span>", "a bb|cc d e"), ("100px", "a b ccc d ee fff", "a b ccc|d ee fff"),
+        ("100px", "a <span style='white-space: nowrap'>b ccc</span> d ee fff", "a b ccc d|ee fff"),
+    ] { assert "$text ${line_texts("text-wrap: balance; width: $width", text)}" == "$text $lines" }
+}
+
+// As Chrome has them.
+test "lines with an element that has its edges on each of them are only made as narrow as they get, and never pretty" {
+    let clone = "box-decoration-break: clone"
+    for (how, width, text, lines) in [
+        ("balance", "120px", "ee <span style='$clone; padding: 0 10px'>aaaa bb cc dd</span> eee f", "ee aaaa|bb cc dd|eee f"),
+        ("balance", "90px", "aaa bb <span style='$clone'>c dddd</span> ee f ggg h iiii", "aaa bb c|dddd ee|f ggg h|iiii"), ("balance", "90px", "aaa bb c dddd ee f ggg h iiii", "aaa bb|c dddd|ee f ggg|h iiii"),
+        ("pretty", "110px", "<span style='$clone'>aaa bbb ccc ddd eee fff g</span>", "aaa bbb ccc|ddd eee fff|g"), ("pretty", "110px", "aaa bbb ccc ddd eee fff g", "aaa bbb ccc|ddd eee|fff g"),
+    ] { assert "$text ${line_texts("text-wrap: $how; width: $width", text)}" == "$text $lines" }
+}
+
+// As Chrome has them.
+test "a box and text that doesn't wrap have room where the edges of their element pull back what comes next, but text that wraps has none" {
+    let (pull, box) = ("margin-right: -20px", "<u style='display: inline-block; width: 30px; height: 9px'></u>")
+    for (text, lines) in [
+        ("aa bb<b style='$pull; white-space: nowrap'>cc dd</b>", "aa bbcc dd"), ("aa bb<b style='white-space: nowrap'><i style='$pull'>cc dd</i></b>", "aa bbcc dd"), ("aa <b style='$pull'>cc dd</b>", "aa cc|dd"),
+        ("aa bb<b style='margin-right: -5px; white-space: nowrap'><i style='padding-right: 10px'>cc dd</i></b>", "aa bbcc dd"),
+        ("aa <b style='$pull'>$box</b>", "aa "), ("aa <b style='$pull'>$box</b> bb", "aa  bb"), ("aa <b style='margin-right: 20px'>$box</b>", "aa "),
+    ] { assert "$text ${line_texts("float: left", text)}" == "$text $lines" }
+    // Where that isn't far enough, they go to the next line.
+    assert line_texts("width: 55px", "aa <b style='$pull; white-space: nowrap'>cccc</b>") == "aa cccc" && line_texts("width: 45px", "aa <b style='$pull; white-space: nowrap'>cccc</b>") == "aa|cccc"
+}
+
 test "a wide space at the end of the last line hangs, too" {
     assert starts_in("text-align: right", "ああ　") == "ああ　 380" && starts_in("text-align: right; white-space: pre-wrap", "ああ　") == "ああ　 370"
 }
@@ -183,6 +223,15 @@ test "wide spaces take room like letters, but one of East Asia hangs at the end 
             for (white, more, width) in [("normal", "", 30i32), ("normal", " ", 30), ("pre-wrap", "", 30), ("pre-wrap", " ", if how == "max-content" { 40i32 } else { 30 })] {
                 assert "$how $white ${across("<div id=a style='float: left; width: $how; white-space: $white'>aa$space$more</div>")}" == "$how $white a 0 $width"
             }
+        }
+    }
+}
+
+// As Chrome measures it (DejaVu Sans). In 0.8.1 the first letter of the page stood in for the tab, and that ended the page if it was further into its text than this one is long.
+test "a tab hangs behind the longest word, whatever the page begins with" {
+    for first in ["", "<p>aa bb</p>", "<p dir=rtl>\u{5D5}\u{5DD} \u{5D5}\u{5DD}\u{5D5}\u{5DD}</p>"] {
+        for (text, width) in [("\t", "0"), ("a\t", "10"), ("aa\tb", "20"), ("a\t\t", "10"), ("\taa", "20")] {
+            assert "$first $text ${across("$first<div id=a style='float: left; width: min-content; white-space: pre-wrap'>$text</div>")}" == "$first $text a 0 $width"
         }
     }
 }
@@ -314,12 +363,45 @@ test "what is placed on its own before a block in an inline element stands above
     }
 }
 
+test "the last line of `line-clamp` is cut as if it began at the edge, wherever `text-align` puts it" {
+    // Ten letters and a half fit, and the dots are as wide as one: Chrome lets them reach over the edge.
+    for align in ["left", "center", "right", "justify"] { for letters in ["aaaaaaaaa", "aaaaaaaaaa"] {
+        assert "$align $letters ${line_texts("width: 105px; text-align: $align; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1; overflow: hidden", "$letters bbbbbbbbbb")}" == "$align $letters aaaaaaaaa…|bbbbbbbbbb"
+    } }
+    // A 64th of a pixel too much is too much.
+    for (width, text) in [("100px", "aaaaaaaaa…"), ("99.98px", "aaaaaaaa…")] {
+        assert "$width ${line_texts("width: $width; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1; overflow: hidden", "aaaaaaaaa bbbbbbbbbb")}" == "$width $text|bbbbbbbbbb"
+        assert line_texts("width: $width; overflow: hidden; text-overflow: ellipsis; white-space: nowrap", "aaaaaaaaaaaa") == text
+    }
+}
+
+test "scripts hear of what shows of a text that is cut off and of the dots, besides all of it" {
+    let small = "style='font-size: 10px'"
+    let (cut, clamp) = ("width: 60px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis", "width: 60px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1; overflow: hidden")
+    for (style, inside, want) in [
+        ("$cut", "<b id=a $small>aaaaaaaaaaaaaaaaaaaa</b>", "0,9 100x12 | 0,9 50x12 | 50,0 10x23"), ("$cut; direction: rtl", "<b id=a $small dir=ltr>aaaaaaaaaaaaaaaaaaaa</b>", "-40,9 100x12 | 10,9 50x12 | 0,0 10x23"),
+        // One that fits, one that isn't cut itself, and one with a frame have none of that, nor has one around such an element.
+        ("$cut", "<b id=a $small>aaaa</b>", "0,9 20x12"), ("$cut", "<b id=a $small>aaaa</b>aaaaaaaaaa", "0,9 20x12"), ("$cut", "<b id=a style='font-size: 10px; padding: 1px'>aaaaaaaaaaaaaaaaaaaa</b>", "0,8 102x14"), ("$cut", "<b id=a><i $small>aaaaaaaaaaaaaaaaaaaa</i></b>", "0,0 100x23"),
+        // Text behind another element in it, too.
+        ("$cut", "<b id=a>a<i>aaaaaaaa</i>aa</b>", "0,0 10x23 | 10,0 40x23 | 50,0 10x23 | 10,0 80x23 | 90,0 20x23"),
+        // A line that fits as it is only gets the dots.
+        ("$clamp", "<b id=a $small>aaaaaaaa aaaaaa</b>", "0,9 40x12 | 40,0 10x23 | 0,32 30x12"), ("$clamp", "<b id=a $small>aaaaaaaaaaa aaaaaa</b>", "0,9 55x12 | 0,9 50x12 | 50,0 10x23 | 0,32 30x12"),
+        // The hyphen is in the element that says where it can be, and dots come behind it.
+        ("width: 60px", "<b id=a>aaaaa&shy;</b>aaaaa", "0,0 60x23"), ("$clamp", "<b id=a>aaaa&shy;aaaa</b>", "0,0 50x23 | 50,0 10x23 | 0,23 40x23"),
+    ] {
+        let (d, c, t) = styled_page("<div style='$style'>$inside</div>", PAGE_VIEW)
+        assert "$style $inside ${std.text.join(["${shown(r.x)},${shown(r.y)} ${shown(r.w)}x${shown(r.h)}" for r in t.client_rects(d, c, d.by_id("a", dom.DOCUMENT))], " | ")}" == "$style $inside $want"
+    }
+}
+
 test "scripts hear of the lines around blocks in an inline element, even with nothing on them" {
     let block = "<u style='display: block; height: 10px'></u>"
     for (style, inside, want) in [
         ("", "$block", "0,0 0x0 | 0,0 400x10 | 0,10 0x0"), ("", "x$block", "0,0 10x23 | 0,23 400x10 | 0,33 0x0"), ("", "${block}x", "0,0 0x0 | 0,0 400x10 | 0,10 10x23"), ("", "<i>$block</i>", "0,0 0x0 | 0,0 400x10 | 0,10 0x0"),
         ("text-align: center", "$block", "200,0 0x0 | 0,0 400x10 | 200,10 0x0"), ("direction: rtl", "$block", "400,0 0x0 | 0,0 400x10 | 400,10 0x0"), ("direction: rtl; text-align: end", "$block", "0,0 0x0 | 0,0 400x10 | 0,10 0x0"),
         ("", "", "0,0 0x0"), ("", "<i style='position: absolute'></i>", "0,0 0x0"),
+        // As in Chrome those that show nothing have the places of what is in them, in its order.
+        ("", "<i></i>x", "0,0 0x23 | 0,0 10x23"), ("", "x<i></i>", "0,0 10x23 | 10,0 0x23"),
     ] {
         let (d, c, t) = styled_page("<div style='$style'><b id=a>$inside</b></div>", PAGE_VIEW)
         assert "$style $inside ${std.text.join(["${shown(r.x)},${shown(r.y)} ${shown(r.w)}x${shown(r.h)}" for r in t.client_rects(d, c, d.by_id("a", dom.DOCUMENT))], " | ")}" == "$style $inside $want"

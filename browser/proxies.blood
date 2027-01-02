@@ -359,7 +359,7 @@ fn Browser.apply_proxy(mut b: Browser) needs { Machine } {
     if move older is .Some(x) { x.stop() }
 }
 
-pub fn Browser.proxy_has_active(b: Browser) -> bool { b.net.has_proxy() }
+pub fn Browser.proxy_has_active(b: Browser) -> bool { b.net.has_proxy(0) }
 
 pub fn Browser.set_proxy_mode(mut b: Browser, mode: str, id: u32, fallback: str) needs { Machine } {
     if fallback is "direct" | "system" { b.profile.proxies.fallback = if fallback == "system" { .System } else { .Direct } }

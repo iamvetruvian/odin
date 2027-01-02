@@ -28,9 +28,11 @@ Modular, offline-first, memory-safe, monotonic-ratcheting verification harness f
 | **C** | `python3 harness/verify.py --tier C --write-bugs` | Nightly deep (adds microbenchmarks, extended seed sweeps, sanitizers, `std.Tape` fuzzers, 12-site replay) |
 | **D** | `python3 harness/verify.py --tier D --write-bugs` | Release gate (higher fuzz budget & expanded crawl) |
 
-## Memory-Safety Flags
+## Memory-Safety & CI-Only Policy
 
-On hosts with 15–16 GiB RAM running desktop apps, compiling Blood test chunks that reach `page.Page.new()` can use ~10–12 GiB in Blood `0.0.25`'s `dispatch` query stage. All `blood` invocations automatically use:
+> **Strict rule for constrained local hosts:** Never run ANY tests or `blood` commands locally on this host (`blood check`, `blood lint`, `blood test`, `blood build`, `blood bench`, `harness.self_tests`, or `./odin`). Use static checks locally (`rebrand.py --check-idempotent`, `rebrand_check.py`, `s03_kept_guard`, `s13_brand_audit`, `s14_devtools --tier A`, YAML/partition/`ast.parse` checks) and run all builds, checks, and tests exclusively in GitHub Actions CI after pushing to `main`.
+
+On hosts with 15–16 GiB RAM (such as GitHub-hosted CI runners), compiling Blood test chunks that reach `page.Page.new()` can use ~10–12 GiB in Blood `0.0.26`'s `dispatch` query stage. When running in CI or capable environments, all `blood` invocations automatically use:
 
 - `--max-mem 5G` (via `systemd-run --user --scope -p MemoryMax=5G -p MemoryHigh=4096M -p MemorySwapMax=1G`, configurable via `ODIN_HARNESS_MAX_MEM` or `'none'`)
 - `--jobs 1` (`BLOOD_JOBS=1`, configurable via `ODIN_HARNESS_JOBS`)
@@ -55,9 +57,79 @@ python3 harness/tools/fetch_corpora.py html5lib-tests   # or: test262 wasm-spec 
 
 Fetched repos live in `.harness-cache/corpora/` (gitignored) and are auto-discovered by `s08_conformance`.
 
+## GitHub Actions CI Optimizations & Wiring New Tests
+
+`.github/workflows/ci.yml` encodes five optimizations that keep full parallel CI green on 16 GiB GitHub-hosted runners. Apply them whenever new tests, folders, or shards are wired into CI.
+
+### 1. Runner Disk, Swap Sizing & `room.sh` (`check`, `test`, `build-dev`)
+
+All three Blood-compiling jobs share the same swap setup before `actions/cache@v4`:
+
+- Delete unused pre-installed runner SDKs (`/usr/local/lib/android`, `/usr/share/dotnet`, `/opt/ghc`, `/opt/hostedtoolcache/CodeQL`, `/usr/local/share/boost`, `/usr/local/.ghcup`) first so `/mnt` has ample free space.
+- Reserve `8192 MB` free on `/mnt`, skip swap allocation if `< 3072 MB` remains, cap `/mnt/room` at `16G`, and set `vm.swappiness=10`.
+- `blood check` additionally runs under `shell: bash .github/room.sh {0}` (`MemoryMax=13G` cgroup scope) so peak compiler memory swaps rather than freezing the runner VM.
+- Prevents both OOM kills (`exit 137`) on ~10–12+ GiB `page.Page` / `with_lab` cohorts and `/mnt` disk exhaustion (`No space left on device`).
+
+### 2. Avoid Blood `0.0.26` Non-Test File `scope=local` 1-Hop Widening
+
+Passing a non-test production `.blood` file path (for example `engine/page/protocol.blood`, `page.blood`, or `loader.blood`) to `blood test` triggers widening to sibling `*_tests.blood` files plus 1-hop callers across the workspace, and warm cache hits lift the 500-test cap. On `engine-page-inline`, that compiled ~1,600+ tests across `page`, `js`, and `odin` into one `cohort.bin` and starved the 16 GiB runner VM at `59m 01s`. Switching to exact `<namespace>.<test name>` targets dropped it to **`11m 53s` PASS**.
+
+| Target Form | Blood Behavior | When to Use in CI |
+|---|---|---|
+| Directory (`engine/page/devtools`, `browser`, `vulkan`, `plugin`) | Runs tests in that folder (`scope=reaching`) | Default for all non-`engine/page` subsystems and `engine/page/devtools` |
+| Pure `*_tests.blood` list (`engine-page-tests-a`, `engine-page-tests-b`) | Runs only tests in those files (no caller widening) | When splitting a heavy folder |
+| Exact `<namespace>.<test name>` via Python `subprocess.call` (`engine-page-inline`, `engine-page-lab-a`, `engine-page-lab-b`) | Runs only the named tests; handles apostrophes/backticks/spaces safely without moving upstream tests | When a split folder has inline `test "..."` blocks or a single `*_tests.blood` exceeds ~500 tests |
+| Non-test production `.blood` file path | Widens to sibling `*_tests.blood` + 1-hop callers; cache hits lift 500-test cap | **Never use in CI** |
+
+### 3. Post-Sync 18-Shard CI Layout (`477` files, `5,713` tests)
+
+All `67` test-bearing files (`1,341` tests) under `engine/page/` are partitioned into 6 disjoint shards with zero overlap and zero gaps:
+
+| Shard | Selection | Files | Tests | Target Form |
+|---|---|---:|---:|---|
+| `engine-page-tests-a` | `[a-m][^/]*_tests.blood` (excl. `lab_tests.blood`) | 24 | 257 | Pure `*_tests.blood` list |
+| `engine-page-tests-b` | `[^a-m/][^/]*_tests.blood` | 24 | 471 | Pure `*_tests.blood` list |
+| `engine-page-inline` | Non-`*_tests.blood` files outside `devtools/` | 14 | 26 | Exact `page.<name>` targets |
+| `engine-page-lab-a` | `engine/page/lab_tests.blood` (`a`–`m`) | 1 | 314 | Exact `page.<name>` targets |
+| `engine-page-lab-b` | `engine/page/lab_tests.blood` (non-`a`–`m`) | *(same 1)* | 254 | Exact `page.<name>` targets |
+| `engine-page-devtools` | `engine/page/devtools` | 4 | 19 | Directory target |
+
+The remaining `410` test-bearing files (`4,372` tests) use 12 pure directory-target shards (0 non-test file paths passed directly to `blood test`):
+
+| Shard | Directory Targets | Files | Tests |
+|---|---|---:|---:|
+| `engine-web-layout` | `engine/web engine/layout` | 58 | 1,556 |
+| `engine-css-font` | `engine/css engine/font` | 55 | 560 |
+| `engine-js` | `engine/js` | 35 | 341 |
+| `net-fido` | `net fido` | 31 | 196 |
+| `processes-system-sound` | `processes system sound` | 41 | 159 |
+| `browser` | `browser` | 27 | 307 |
+| `profile-adblock-agent-driver` | `profile adblock agent driver` | 45 | 209 |
+| `vulkan` | `vulkan` *(Linux-only)* | 3 | 12 |
+| `plugin` | `plugin` | 6 | 37 |
+| `engine-other` | `engine/{audio,crypto,dom,gl,html,media,paint,pdf,rtc,spell,url,wasm}` | 65 | 486 |
+| `ui-devtools` | `ui devtools` | 3 | 237 |
+| `access-desk-user32-window` | `access desk user32 window` | 41 | 272 |
+
+`cocoa/`, `tools/`, and root `*.blood` currently contain `0` tests. Keep heavy shards roughly `<= 400–500` tests (~10–20 min each); split any shard that regularly climbs past ~20–25 min.
+
+### 4. Concurrency, Timeouts & Caching
+
+- `BLOOD_JOBS: 1` on `test` shards (prevents two concurrent heavy `dispatch` phases from thrashing swap); `BLOOD_JOBS: 2` on `check` and `build-dev`.
+- `timeout-minutes: 60` on `test`, `check`, `build-dev`, and `harness` (absorbs ~2× GitHub-hosted runner speed variance).
+- `--timeout 90` per test and `fail-fast: false` on matrices so one failure never hides others.
+- `actions/cache@v4` caches `~/.cache/blood` keyed by `runner.os`, `runner.arch`, `workspace.blood`, and `.github/blood.sh`.
+
+### 5. Checklist When Wiring New Tests or CI Shards
+
+1. Put new tests in dedicated `*_tests.blood` files (never inline in widely imported production `.blood` files).
+2. Confirm whether an existing directory-target shard already covers the path. Add a new dedicated directory shard for any new top-level directory (`cocoa/`, `tools/`, etc.).
+3. If splitting a shard, use one of the three safe target forms in §2 (never pass non-test `.blood` file paths) and preserve the SDK cleanup + swap block if adding a new Blood job.
+4. Before pushing CI edits, verify statically (without running `blood` locally): `yaml.safe_load` parses cleanly; all `.blood` files on disk matching `^test "` (tracked + untracked) partition with zero overlap and zero gaps; inline Python selectors pass `ast.parse` and resolve against the repo tree; and `python3 tools/rebrand_check.py` exits `0`.
+
 ## Adding New Features, Tests & Strict Baselines
 
-1. **Blood unit/regression test:** Add a `test "..."` block in the owning `*_tests.blood` file (avoid `// shortcut:`, `silent_catch`, `assertless_test`, `conditional_assert`). `s02_blood_unit` picks it up automatically.
+1. **Blood unit/regression test:** Add a `test "..."` block in the owning `*_tests.blood` file (avoid `// shortcut:`, `silent_catch`, `assertless_test`, `conditional_assert`). Always add new tests in dedicated `*_tests.blood` files — never inline in core production `.blood` files — and follow the CI sharding checklist above if adding a new top-level folder or heavy suite. `s02_blood_unit` picks it up automatically.
 2. **Engine microbenchmark:** Add `pub fn bench_<name>(mut b: std.perf.Bencher) -> u64` (no `needs`/`fails`/`requires`/generics) in `engine/<subsys>/<subsys>_bench.blood` and register it in `STANDARD_BENCHES` in `harness/suites/s05_microbench.py`. Run with `--init-baseline`, then `--ratchet` after optimizations.
 3. **Persisted disk format:** Bump the format number, decode old bytes, and add golden hex roundtrip bytes in `kept_tests.blood` / `pins_tests.blood`. `s03_kept_guard` enforces this automatically.
 4. **Conformance case:** Append to `harness/fixtures/conformance/html5lib_core.dat`, `ecmascript_core.json`, `wasm_core.py`, or `wpt_core.html`. Lock in `FAIL -> PASS` fixes with `--suite s08_conformance --ratchet`.

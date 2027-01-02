@@ -10,7 +10,7 @@ You are on a page, and something about it is wrong. Tell Claude Code or Codex to
 
 Without a window the same program works for agents and scripts alone. It tests web apps, runs Playwright and Puppeteer suites, and reads websites. Pages come as short text, and each click or edit says what it changed.
 
-Nothing in it comes from another browser. The HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the software video decoders, the network code and the window are our own, in one program. On Linux for x86-64 it takes 38 MB and links only to glibc.
+Nothing in it comes from another browser. The HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the software video decoders, the network code and the window are our own, in one program. On Linux for x86-64 it takes 43 MB and links only to glibc.
 
 **It is young.** Many sites work, some don't, and nobody has audited its security. Don't do your banking in it yet.
 
@@ -18,7 +18,9 @@ Nothing in it comes from another browser. The HTML and CSS engines, layout, font
 
     curl -fsSL https://raw.githubusercontent.com/iamvetruvian/odin/main/install.sh | sh
 
-This puts the [newest release](https://github.com/iamvetruvian/odin/releases/latest) into `~/.local`, and the same line again updates it. It is for Linux with glibc 2.34, from 2021, or later, on arm64 or on x86-64 with AVX2. To run the AppImage, make it executable first (`chmod +x` followed by its name). Without FUSE use `bin/odin` from the archive instead. To remove the program and launcher, delete `~/.local/bin/odin` and `~/.local/share/applications/odin.desktop`. Bookmarks, cookies, passwords and other data stay in `~/.local/share/odin` and `~/.cache/odin` until you delete those, too.
+This puts the [newest release](https://github.com/iamvetruvian/odin/releases/latest) into `~/.local`, and the same line again updates it. It is for Linux with glibc 2.34, from 2021, or later, on arm64 or on x86-64 with AVX2. To remove the program and launcher, delete `~/.local/bin/odin` and `~/.local/share/applications/odin.desktop`. Bookmarks, cookies, passwords and other data stay in `~/.local/share/odin` and `~/.cache/odin` until you delete those, too.
+
+**AppImage on GNOME:** Right-click the file, choose Properties, scroll down and turn on Executable as Program. Then open it. In a terminal, `chmod +x` followed by the file name makes it executable. Without FUSE use `bin/odin` from the archive instead.
 
 On a Mac with a chip of Apple and macOS 15 or later the same line puts the app into `~/Applications`, and the command into `~/.local/bin`. With Homebrew it is `brew install --cask iamvetruvian/tap/odin`. The window is new there. VoiceOver reads it. For films Odin can use the chip to play H.264, VP9, HEVC and, on Macs that support it, AV1. HDR colours still look flat.
 
@@ -37,12 +39,14 @@ If the terminal doesn't know `odin` yet, use the path the installer printed. On 
 
 ## Share a tab with your agent
 
-Tell your agent about it once. From then on it starts `odin mcp` by itself:
+At a terminal on this computer, run one of these lines once. From then on your agent starts `odin mcp` itself:
 
     claude mcp add --scope user odin -- odin mcp    # Claude Code
-    codex mcp add odin -- odin mcp                  # Codex
+    codex mcp add odin -- odin mcp                  # Codex CLI
 
-Then open a page in Odin, and tell your agent something like "Use odin. I'm on this page, and the total is wrong. Could you look?" Your window asks whether the agent may come in. Once you allow it, both of you are on the same page, signed in as you are:
+In a new chat, `/mcp` shows whether `odin` is there. [Other agents and editors, and what to do if it isn't](docs/agents.md#connect-your-agent).
+
+Open a page in Odin and ask your agent: "Use odin to look at my front tab. Why is the total wrong?" Your window asks whether the agent may come in. Once you allow it, both of you are on the same page, signed in as you are:
 
     = The user has selected "NaN" in e6 <span id="total">
     = The user has the mouse on button "Pay now" e5
@@ -68,14 +72,14 @@ Say "Fill in that form behind my window, and show it to me when I have to sign."
 
 | | Odin | Chrome 158 |
 |---|---:|---:|
-| The program on the disk | 38 MB | 481 MB |
-| Start, read a page, end | 81 ms | 325 ms |
-| Memory with one page open | 43 MiB | 348 MiB |
-| Read a website of 597 pages in 4 tabs | 10.0 s | 24.1 s |
-| Most memory for that | 593 MiB | 1,718 MiB |
-| Speedometer 3.1, more is better | 20.9 | 30.2 |
+| The program on the disk | 43 MB | 481 MB |
+| Start, read a page, end | 60 ms | 357 ms |
+| Memory with one page open | 44 MiB | 347 MiB |
+| Read a website of 597 pages in 4 tabs | 10.5 s | 28.6 s |
+| Most memory for that | 568 MiB | 1,750 MiB |
+| Speedometer 3.1, more is better | 17.0 | 23.4 |
 
-On 30 December 2026 the upstream v0.7.3 baseline and Chrome ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub. Each number is the middle of three runs. Those machines differ, so compare the columns and not one version with another. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT. On all 597 pages of the Python documentation the titles, numbers of links and lengths of the texts agreed.
+On 1 January 2027 the upstream v0.10.0 (and v0.9.1) baseline and Chrome ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub, with an AMD EPYC 9V45. Each of them went first once, and each number is the middle of three runs. v0.10.0 was as fast as v0.9.1 there. Those machines differ, so compare the columns and not this table with an older one. `bench/browsers.mjs` makes one such run on yours. Chrome is ahead where scripts compute for long, since we have no JIT. On all 597 pages of the Python documentation the titles, numbers of links and lengths of the texts agreed.
 
 | For agents | `odin mcp` | Playwright MCP |
 |---|---:|---:|
@@ -96,12 +100,12 @@ The keys here are for Linux and Windows. On a Mac the menu bar shows yours.
 
 <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/window-dark.png">
-    <img src="docs/assets/window-light.png" alt="An empty tab in the Odin window: the logo, the address bar in the middle, and below it five sites that the user often goes to.">
+    <img src="docs/assets/window-light.png" alt="An empty tab in the Odin window on the next day: the logo, the address bar in the middle, and below it Reopen the last 6 tabs, with the names Salt marsh, Coastal walks, Along the harbour wall and 3 more. Then three sites that the user often goes to.">
 </picture>
 
-An empty tab lists your bookmarks and where you often go. After a start it can bring back your last tabs. If others see your screen, turn off "Show bookmarks and where I often go" in the settings. "Bookmarks" in the menu has all of them, and imports those of Safari, Chrome, Firefox and others. The window draws the empty tab and the settings (`Ctrl+,`, or in the menu), so no website can open or read them. PDF files open like pages, with their contents, the page number and buttons to save and print at the top. What you print shows as sheets first. Forms in them can be filled in, printed and saved, so that other programs show what you wrote. Scripts in such a file never run, so sums are yours to work out. Searches go to DuckDuckGo, or wherever you choose in the settings. There you can also have it offer words while you type, which is off at first: the search engine then hears what you type. The disk cache for what websites sent has a budget of 256 MiB and goes with the history. Drag a tab out of the strip to give it a window of its own, or drop it in another window. A private window (`odin --private`) forgets where you went. Downloads, bookmarks and some settings stay. At startup and every few hours, a window asks GitHub for the address of the newest release, without cookies. An empty tab and the menu say if a newer one is out. The settings have a switch for it. Where offered, choose "Update" to fetch it, then "Restart" to go on with your tabs. The button at the front of the address says what a site keeps on your computer, and deletes it. A site that wants to show notifications or to see what you copied has to ask. The same button takes that back, as do the settings, which list all sites with an answer of yours. A router or printer at home with a certificate of its own can be opened anyway, if you say so. Files and text from other programs can be dropped on pages. On Linux the middle button pastes the last selection where enabled. Input methods for Chinese, Japanese and Korean work through IBus or Fcitx. The window speaks both Wayland and X11 by itself. Under Wayland it follows the scale of each screen. `ODIN_X11=1` takes the X server all the same. The strip of tabs is its title bar and has the buttons where the desktop has them, but not where the desktop lays the windows out itself, as sway and i3 do. Where only a proxy leads out, `https_proxy`, `http_proxy`, `all_proxy` and `no_proxy` say which, as for curl: HTTP or SOCKS 5.
+An empty tab lists your bookmarks and where you often go. After a start it can bring back your last tabs, and with "Open my last tabs when Odin starts" in the settings they open by themselves. `Ctrl+Shift+A` lists the open pages of all your windows and finds one by a part of its title or address. If others see your screen, turn off "Show recently visited pages" in the settings (which also hides reopen preview titles). "Bookmarks" in the menu has all of them, and imports those of Safari, Chrome, Firefox and others. The window draws the empty tab and the settings (`Ctrl+,`, or in the menu), so no website can open or read them. PDF files open like pages, with Save and Print at the top. You can jump to a page by number or use the table of contents if there is one. You see the sheets before you print. You can fill in, print and save ordinary PDF forms. Some forms made with Adobe LiveCycle need Acrobat Reader. Scripts in such a file never run, so sums are yours to work out. Searches go to DuckDuckGo, or wherever you choose in the settings. There you can also have it offer words while you type, which is off at first: the search engine then hears what you type. The disk cache for what websites sent has a budget of 256 MiB and goes with the history. Drag a tab out of the strip to give it a window of its own, or drop it in another window. A private window (`odin --private`) forgets where you went. Downloads, bookmarks and some settings stay. At startup and every few hours, a window asks GitHub for the address of the newest release, without cookies. An empty tab and the menu say if a newer one is out. The settings have a switch for it. Where offered, choose "Update" to fetch it, then "Restart" to go on with your tabs. The button at the front of the address says what a site keeps on your computer, and deletes it. A site that wants to show notifications or to see what you copied has to ask. The same button takes that back, as do the settings, which list all sites with an answer of yours. A router or printer at home with a certificate of its own can be opened anyway, if you say so. Files and text from other programs can be dropped on pages. On Linux the middle button pastes the last selection where enabled. Input methods for Chinese, Japanese and Korean work through IBus or Fcitx. The window speaks both Wayland and X11 by itself. Under Wayland it follows the scale of each screen. `ODIN_X11=1` takes the X server all the same. The strip of tabs is its title bar and has the buttons where the desktop has them, but not where the desktop lays the windows out itself, as sway and i3 do. Where only a proxy leads out, `https_proxy`, `http_proxy`, `all_proxy` and `no_proxy` say which, as for curl: HTTP or SOCKS 5.
 
-When your computer runs short of memory, tabs that you haven't looked at for ten minutes can let go of theirs, the oldest first, and load again when you return. A tab stays awake if it plays something, downloads a file, can notify you, is pinned, has an agent in it or holds something you wrote. So does one where you are in a call.
+When your computer runs short of memory, tabs that you haven't looked at for ten minutes can let go of theirs, the oldest first, and load again when you return. A tab stays awake if it plays something, downloads a file, can notify you, is pinned, has an agent in it or holds something you wrote. So does one where you are in a call. "Put to sleep" and "Put other tabs to sleep" in the menu of a tab do that at once, whether memory is short or not.
 
 If the environment names no proxy, Odin follows the settings of Windows, macOS, GNOME or Plasma. On Linux the desktop portal can also choose a proxy by script. If such a script names several ways and the first proxy can't be reached, the next one leads on, and the first is asked again after five minutes. When an HTTP proxy asks you to sign in with a name and a password (Basic), the window names the proxy and remembers your answer only until you quit. The connection to the proxy itself is not encrypted.
 
@@ -111,25 +115,29 @@ On Windows, servers and proxies of your company can hear from Windows who you ar
 
 If you like your tabs at the side, one below the other, `Ctrl+Shift+S` puts them there, and so do the menu and the settings. The page is a sheet beside them then and has the whole height of the window. The same keys put the side away: it comes back over the page while the mouse is at the left edge. Its edge can be pulled to make it wider. Below your tabs it lists the agents that work in this browser, each with what it does right now, and one that needs you says so there. "Above the page" in the settings leads back. In narrow windows the tabs stay above the page.
 
-What you go back to every day can stay at the side. Drag a tab up there, or take "Pin" from its menu: favourites are icons in a row, and pinned tabs a list below them, with folders and with the names that you give them. `Ctrl+W` puts such a tab to rest. Its row stays, a click opens it again, and when it went elsewhere the arrow on the row leads back to its address. Below a thin line are the tabs of today, and "Clear" closes all of those; "Undo" brings them back. Favourites and pinned tabs are bookmarks, in "Favourites" and "Pinned" in the list of bookmarks.
+What you go back to every day can stay at the side. Drag a tab up there, or take "Pin" from its menu: favourites are icons in a row, and pinned tabs a list below them, with folders and with the names that you give them. `Ctrl+W` puts such a tab to rest. Its row stays, a click opens it again, and when it went elsewhere the arrow on the row leads back to its address. Below a thin line are the tabs of today, and "Clear" closes all of those; "Undo" brings them back. In your bookmarks, favourites are in "Favourites". Pinned tabs are in "Pinned" for the first space and in a folder named after each other space.
 
-Work, home and a journey can each have a space: a name, a colour, pinned tabs and tabs of today of its own. The space menu above your tabs shows which one you are in, switches between them and makes new ones, and the trash button beside it removes the current space (with confirmation). You can also press `Ctrl+Alt+Left` or `Ctrl+Alt+Right`, or push the side with two fingers. A tab goes to another space from its menu. A space can keep its sign-ins to itself: websites don't know you there from the others, so you can be in two accounts of the same website at once. You choose that when you make it. Favourites are in all spaces.
+Work, home and a journey can each have a space: a name, a colour, pinned tabs and tabs of today of its own. The space menu above your tabs shows which one you are in, switches between them and makes new ones, and the trash button beside it removes the current space (with confirmation). You can also push the side with two fingers. `Ctrl+Alt+Left` and `Ctrl+Alt+Right` take you from one space to the next. On GNOME use `Ctrl+Alt+PageUp` and `Ctrl+Alt+PageDown` instead. To go straight to a space, press `Ctrl+T`, type its name and choose it from the list. A tab goes to another space from its menu. A space can keep its sign-ins to itself: websites don't know you there from the others, so you can be in two accounts of the same website at once. You choose that when you make it. Favourites are in all spaces.
 
-Two, three or four pages can stand side by side in one window. Drag a tab to the left or the right of the page, take "Side by side with this page" from its menu, or "Open link side by side" from that of a link. They are one row in the list, and come and go together. The one that you click in has a frame and the keyboard, and the line between two of them can be pulled. "Alone again" in the menu of the row takes one out. The tab of an agent can stand there as well: drag its row there, or take "Show beside this page" from its menu, and you read on while you see what it does.
+Two, three or four pages can stand side by side in one window, with the tabs at the side as well as above the page. Drag a tab to the left or the right edge of the page, take "Side by side with this page" from its menu, or "Open link side by side" from that of a link. "Open something side by side", in the menu of the tab that you are in, asks for an address. Their tabs are joined, and come and go together. The one that you click in has a frame and the keyboard, and the line between two of them can be pulled. "Alone again" in the menu of its tab takes one out. The tab of an agent can stand there as well: drag its row there, or take "Show beside this page" from its menu, and you read on while you see what it does.
 
-<img src="docs/assets/beside.webp" alt="The Odin window with two pages side by side: at the left an article of Wikipedia about tide pools, at the right the checkout of a tea shop, which an agent has filled in. At the bottom of the side it asks: All filled in. Please check it, and pay.">
+<img src="docs/assets/beside.webp" alt="The Odin window with two pages side by side: at the left a Field notes article about tide pools, at the right the checkout of a tea shop, which an agent has filled in. At the bottom of the side it asks: All filled in. Please check it, and pay.">
 
-`Ctrl+T` doesn't open an empty tab there. It asks in the middle of the window where to go. As you type it finds open tabs, what is pinned, bookmarks and the history, and available commands by name: "Print", "Dark mode". `Ctrl+L` is the same for the address of the tab that you are in. `Enter` opens what is chosen, and `Escape` leaves everything as it was.
+With the tabs at the side `Ctrl+T` doesn't open an empty tab. It asks in the middle of the window where to go. As you type it finds open tabs, what is pinned, bookmarks and the history, and available commands by name: "Print", "Dark mode". `Ctrl+L` is the same for the address of the tab that you are in. `Enter` opens what is chosen, which is a search for your words at first: `↓` and then `Enter` takes what stands below. `Escape` leaves everything as it was.
 
 Your spaces, favourites, pinned tabs and folders from Arc can come along. An empty tab can offer that where Arc has them, and so does "Import" in the list of bookmarks. On another computer choose "Import", then "From a file" if asked, and give it `StorableSidebar.json` from `~/Library/Application Support/Arc` on your Mac. A new space from a separate profile keeps its sign-ins to itself here, too, but you sign in anew.
 
-`Ctrl+Shift+B` shows a bar of bookmarks below the address, as long as your tabs are above the page, and hides it again. Drag the button in front of an address there, or a link from a page. Folders open as menus, what doesn't fit is behind the `»` at the end, and the right button opens in a new tab, renames, deletes and makes folders. With "Import" in the list of bookmarks the bar of your other browser comes along, with its folders. It is the folder "Bookmark bar" of your bookmarks.
+In an ordinary window with tabs above the page, `Ctrl+Shift+B` shows or hides the bookmark bar below the address. With the tabs at the side the same keys show or hide one row, "Bookmarks", which opens it as a menu. Drag the button in front of an address onto the bar, or a link from a page. Folders open as menus, what doesn't fit is behind the `»` at the end, and the right button opens in a new tab, renames, deletes and makes folders. With "Import" in the list of bookmarks, or "From another browser" in the settings, the bar of your other browser comes along, with its folders. It is the folder "Bookmark bar" of your bookmarks. What wasn't on that bar comes with its folders into "Other bookmarks" at the end of ours.
 
 The star or `Ctrl+D` bookmarks the page at once. Press it again to change the name, choose a folder or remove the bookmark. `Escape` leaves it as it was.
 
-With `Tab` you reach this bar just after the menu button, even when it is empty. `Shift+F10` lets you make a folder or bookmark the page there. Move along the bar with the arrows and open a bookmark or folder with `Enter`.
+With `Tab` you reach this bar just after the menu button, even when it is empty. `Shift+F10` lets you make a folder or bookmark the page there. Move along the bar with the arrows and open a bookmark or folder with `Enter`. Rest the mouse on a folder marked `›` to open it beside the menu, or click or press `→` to open it at once. `←` takes you back one folder.
 
-The window is dark or light as your system is, or as you choose in the settings, and so are websites that have both looks. With "Dark for websites without such a look, too" all others get a dark one as well when the window is dark: light grounds turn dark and text light, blue stays blue, and photos, films and what a website draws itself stay as they are. The button at the front of the address says for a single website that it is always dark, or always light. Websites don't notice, and what you print and what agents see is the page as it was made.
+Drag a bookmark or folder between two rows, onto a folder or back to the bar. Hold it over a folder to open it, also with the tabs at the side. Or press `Shift+F10` on a row in the menu and choose "Move up", "Move down" or "Move to".
+
+Click a folder with the middle button, or with `Ctrl` held down, to open its bookmarks in tabs behind this one. This leaves out the folders in it. For more than 15 tabs Odin asks first.
+
+The window is dark or light as your system is, or as you choose in the settings, and so are websites that have both looks. With "Darken websites without a dark mode" all others get a dark one as well when the window is dark: light grounds turn dark and text light, blue stays blue, and photos, films and what a website draws itself stay as they are. The button at the front of the address says for a single website that it is always dark, or always light. Websites don't notice, and what you print and what agents see is the page as it was made.
 
 A misspelled word gets a red line while you write, in your own languages and that of the page. The right button offers what you may have meant, and "Add to dictionary" makes it right. The dictionaries are those of your system. On Linux that is the package `hunspell-sv` for Swedish, and so on. The keys for play and pause, the button on your headphones and the media controls of your desktop work for what plays in a tab. Your desktop can show its picture and how far it is, and let you go to another place in it. A film you watch keeps the screen on, except for silent loops. "Film in the small window", in the menu of the right button, lets you watch while you do something else. A call can go there by itself when you change tabs. Games in a page hear your controller once you press a button on it. If links in other programs shall open here, the settings can see to that. While the browser is open, each can open in a small window: look at it and close it, or "Move to my tabs" keeps it.
 
@@ -139,7 +147,9 @@ Odin leaves out what websites want from companies that show ads or follow people
 
 When you sign in somewhere, it asks whether to save the password. From then on a click into the field offers it, at exactly that site; nothing fills itself in. Where you sign up, it offers a new password and keeps it. Passwords lie encrypted on your disk, with their key in the keyring of your desktop. The menu lists them and takes in the files of other browsers, and no agent gets at them. Passkeys are kept the same way, behind a PIN that you make up for them, and on Linux security keys on USB work, too. Windows asks for either one itself. Names and addresses that you sent with a form are offered in the next one that asks for them, with all that it would get.
 
-On Windows, Narrator and NVDA read pages, tell you which fields in a form are required and say what's wrong if you leave one empty. When a website asks for your location, they read the question. On reaching it with `F6`, Narrator may say just "group". `Tab` reads out your choices. On a Mac, VoiceOver names the buttons in the window as you go from one to the next with `Tab`.
+### Screen readers and keyboard
+
+On Windows, Narrator and NVDA read pages, tell you which fields in a form are required and say what's wrong if you leave one empty. With Narrator, press `Narrator+Space` in a page once, and the arrow keys read it. When a website asks for your location, they read the question. On reaching it with `F6`, Narrator may say just "group". `Tab` reads out your choices. On a Mac, VoiceOver goes into a page when it opens and follows a link to a heading. It says what you type, delete and select in forms and editors, and names the buttons in the window as you go from one to the next with `Tab`.
 
 On Linux, Orca reads the window and the page. In browse mode `H` finds the next heading, `K` the next link and `T` the next table. Move from cell to cell with `Alt+Shift` and the arrows. For these keys and to hear messages such as "Tickets sent" without leaving your place, save [Odin.py](packaging/Odin.py) and restart Orca:
 
@@ -150,9 +160,13 @@ On GNOME, turn on Zoom in Accessibility. The magnifier follows `Tab` from one pl
 
 `F7` puts a caret in the page. Move it with the arrows, `Home`, `End`, `Page Up` and `Page Down`. Hold `Shift` as you go to select text. `Enter` opens the link at the caret. `F7` again turns it off. The first time it asks, and your profile remembers the choice. If Orca takes the arrows for reading, `Insert+A` puts it in focus mode.
 
-`F6` leads from the page to its address, on to the tabs, and back. While a website waits for an answer, such as whether it may know where you are, or the browser asks to save a password, it leads to the question first. The page goes on meanwhile. Move between the tabs with the left and right arrows, or up and down at the side. `Enter` goes to one, `Shift+F10` opens its menu, and `Escape` goes back.
+`F6` takes you from the page to its address, on to the tabs if they are visible, and back. On a Mac hold `fn` as you press it. While a website waits for an answer, such as whether it may know where you are, or the browser asks to save a password, it leads to the question first. The page goes on meanwhile. Move between the tabs with the left and right arrows, or up and down at the side. `Enter` goes to one, `Shift+F10` opens its menu, and `Escape` goes back.
+
+In Settings under Look, turn on “Home button” and choose an address for `Alt+Home` (`⇧⌘H` on a Mac), or leave it empty for a new tab.
 
 `Ctrl+L` address, `Ctrl+T` new tab, `Ctrl+W` close, `Ctrl+Shift+T` open it again, `Ctrl+N` new window, `Ctrl+Shift+N` private window, `Ctrl+F` find, `Ctrl+D` bookmark, `Ctrl+Shift+O` all bookmarks, `Ctrl+Shift+B` a bar of them, `Ctrl` with `+` and `-` zoom, `Alt+Left` back, `F5` reload, `F11` full screen, `Ctrl+P` print, `Ctrl+S` save, `Ctrl+Alt+S` a picture of the page, `Ctrl+Shift+S` tabs at the side, `Ctrl+O` open a file, `Ctrl+H` history, `Ctrl+J` downloads, `Ctrl+Shift+Delete` clear history and data, `Ctrl+,` settings, `F12` developer tools.
+
+`Ctrl+J` opens Downloads. Use the up and down arrows to choose a file. `Enter` opens a finished file or shows it in its folder. Right-click or press `Shift+F10` to copy its web address or remove it from the list. Removing a finished file from the list leaves it on the disk.
 
 `F12` opens developer tools beside the page or below it: its elements with the CSS rules behind each, a console, and its requests with what went out and came back. "Inspect" in the menu of the right button goes to one element, and `Ctrl+Shift+C` picks one. An agent in the same tab knows what you picked: "make this one wider" is enough.
 
@@ -186,7 +200,7 @@ Commands answer with what an agent, or a person at a terminal, wants to know nex
 - `e1` is a reference, which never means another thing later. Commands also take a name, a text, a CSS selector or a point of a screenshot.
 - Actions go the way of a real mouse and keyboard. A click tells you if something is disabled or covered. For something hidden, asking by name may give `Nothing matches`.
 - Lines with `!` say what went wrong meanwhile: errors in the console, failed requests, a page that scrolls sideways, crashes. `odin audit` finds what the text can't show: things that are covered, cut off, hard to read, too small, broken or without a name. `odin styles e5` says why something looks as it does: its box, and the CSS rules that apply to it with their files and lines.
-- `odin mcp` offers the same over MCP: `claude mcp add --scope user odin -- odin mcp`, or `codex mcp add odin -- odin mcp`.
+- [Connect your agent](docs/agents.md#connect-your-agent) for the same answers over MCP, with or without a window.
 - Selenium and WebdriverIO use `odin driver`. Playwright, from 1.57 on, and Puppeteer start `odin` themselves. Give its path, here `./odin`:
 
       use: { browserName: 'firefox', channel: 'moz-firefox', launchOptions: { executablePath: './odin' } }    // playwright.config.js
@@ -198,9 +212,20 @@ Commands answer with what an agent, or a person at a terminal, wants to know nex
 
 ## Plugins
 
-A plugin is a folder in `~/.config/odin/plugins`, on Windows in `%LOCALAPPDATA%\Odin\plugins`, with a `plugin.json` that says which pages and requests it is about. `page.js` runs in those pages. `main.js` runs on its own and gets `odin`: `odin.command(name, help, f)` adds a command to the command line and to MCP, and `odin.on('request', f)` can block or redirect requests. `plugin/plugins.blood` has the details.
+[Write a plugin in ten minutes](docs/plugins.md): a style, a key, a command or a panel, in up to four small files. Others add it by its address. Before that they read what it may do, which stands in its `plugin.json`.
 
-One to use and to learn from is `plugin/examples/others`: copied there, or with `--plugin`, it adds `odin others`, which says whom pages asked besides their own website.
+[Six to use and to learn from](plugin/examples): notes to write, search and copy, the text of Wikipedia as wide as the window, keys for the speed of a film, letters that click links, words explained by a language model you run on your own computer, and a list of whom pages asked besides their own website. Each link shows what the plugin is for. You see what it may do before you add it. If you have none yet, Settings offers you the first of them under Plugins.
+
+A plugin with a panel gets a button beside the menu, or at the side if your tabs are there. If there isn't room, look in the menu itself. When you open the panel, the plugin learns the address of the website in front of you. `Escape` closes it.
+
+Right-click a button and choose "Hide the button". "Open Notes", for example, is then in the menu, and in the address bar when you type the plugin's name. To bring the button back, go to Settings, Plugins. Open the menu beside the plugin's name ("Change" or "Update…") and tick "Button in the window".
+
+<picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/link-keys-dark.webp">
+    <img src="docs/assets/link-keys-light.webp" alt="Link keys marks three coastal walks with the letters f, j and k. Pressing k opens The lighthouse.">
+</picture>
+
+**One that only you use** can do everything that you can. It is a folder in `~/.config/odin/plugins`, on Windows in `%LOCALAPPDATA%\Odin\plugins`, whose `plugin.json` has no `"api"` and says which `pages` and `requests` it is about. There `page.js` runs in the pages themselves, and `main.js` has `odin.run` for every command of the browser. `plugin/plugins.blood` has the details.
 
 ## How it is built
 
@@ -210,6 +235,8 @@ One to use and to learn from is `plugin/examples/others`: copied there, or with 
 - **The browser process trusts no page.** Cookies, origins, CORS and storage are enforced there, by what it knows itself.
 - **What others keep in a page stays there.** A chat or a film from another website has cookies and storage for this one website only, so nobody can follow you with them from one website to the next.
 - **On a Mac the window is locked in, too.** It is in a process of its own, with much of the system's code around it. That process can't read your files or write any, reach the network, start programs or use the camera. Each camera and microphone that a website uses has a process of its own, which can do nothing else and ends with that, so the light is out then.
+- **Films on the graphics card** have a process of their own, one for each page. It gets the films of that page and nothing else of yours. If it breaks or stops answering, the page plays on by itself. That is so on Macs, and on Windows where the card can do it. On Windows "Use the graphics card for films" in the settings turns it off, and on Linux "Use the graphics card for films and 3D" turns it on.
+- **WebGL on the graphics card** of a Linux computer has a process of its own as well, one for each page, which can open no files and reach nothing else. It reads the shaders of the page and writes them anew, and checks every number before the driver hears of it. If it breaks or stops answering, the page goes on drawing by itself. It only starts once you turned that on in the settings.
 - **The engine can't reach the system either.** The package `engine` has no capabilities, and the compiler checks that.
 - **No JIT**, so no memory is ever both written by a page and run as code.
 - For an `http:` link to a public website the window tries `https:` first. It goes back to `http:` if that fails, but never when the site asked for HTTPS only: the profile remembers that even after a restart.
@@ -217,12 +244,13 @@ One to use and to learn from is `plugin/examples/others`: copied there, or with 
 - Some servers forget to send a certificate between their own and the root. Then the browser asks the address that their certificate names for it, as Chrome does: over plain HTTP and without cookies. What comes only counts if the whole chain holds with it.
 - The interface of the window is itself a page, drawn by the engine.
 - The usual user agent is that of Chrome with `Odin/` and its version in the first brackets: many sites turn away names they don't know, or send them old fonts. `navigator.vendor` and `productSub` are what the HTML standard asks of browsers with such a name.
-- A website learns less about your computer than in Chrome 159, beside which we looked at all of it. It doesn't see which graphics card you have, as the processor draws and WebGL says the same everywhere. It doesn't hear how much memory you have, how fast your network is, where the window stands or whether there is a second screen. Only a page that can share memory between Workers hears how many processors you have, up to 16. As in Chrome it can find out the size of your screen, your time zone, your languages and which of its fonts you have.
+- A website learns less about your computer than in Chrome 159, beside which we looked at all of it. WebGL gives it the same name for the graphics card on every computer, and draws the same there. Only what the card itself draws, on Linux once you turned that on, may tell by its pixels which kind it is. It doesn't hear how much memory you have, how fast your network is, where the window stands or whether there is a second screen. Only a page that can share memory between Workers hears how many processors you have, up to 16. As in Chrome it can find out the size of your screen, your time zone, your languages and which of its fonts you have.
 
 ## What it lacks
 
 - Extensions of other browsers.
-- WebGL on a graphics card: the page process draws it on the CPU.
+- WebGL on the graphics card of a Mac or a Windows computer: the page process draws it on the CPU.
+- Films and WebGL on the graphics card by default on Linux. To try it, turn on "Use the graphics card for films and 3D" in Settings. The switch appears only when your screen is on a card of NVIDIA, AMD or Intel.
 - Films with copy protection.
 - Websites that open a folder of yours or write into your files (`showDirectoryPicker`, `showSaveFilePicker`). A page could do too much with that, so Firefox and Safari leave it out, too. You can choose files and folders for a page to read, and what it makes is a download.
 - In calls: the sound of what you show, AV1, and pictures of you in anything but VP8 and H.264.
@@ -241,15 +269,15 @@ You need Git. On Linux you also need `curl` and Clang 16 or newer. On a Mac run 
     blood build odin.main --lto thin -o ./odin
     ./odin --once open "data:text/html,Hello"
 
-The last line prints `Hello` and exits. Run `./odin` by itself for a window. On 30 December 2026 the build took about 9 minutes and 14 GiB of memory on GitHub's Ubuntu 24.04 with four processors.
+The last line prints `Hello` and exits. Run `./odin` by itself for a window. On 31 December 2026 the build of 0.8.0 took about 13 minutes and 15 GiB of memory on GitHub's Ubuntu 24.04 with four processors.
 
-`tools/pack.py` makes what others download, which also runs on older systems. GitHub does that for tags matching `v*`, and `gh attestation verify FILE -R iamvetruvian/odin` shows that a file comes from there. `AGENTS.md` has the map of the code and the rules for changing it.
+`tools/pack.py` makes what others download. That also runs on older systems, and it is quicker: it brings its built-in scripts compiled, which each page of the build above does for itself, and it was built with a profile of what runs most. GitHub does that for tags matching `v*`, and `gh attestation verify FILE -R iamvetruvian/odin` shows that a file comes from there. `AGENTS.md` has the map of the code and the rules for changing it.
 
-A release for Linux can be built again, to the byte, so you can check that ours came from this source. In a container (`docker run -it -e HOME=/home/runner ubuntu:24.04`) with Blood and Ubuntu's `curl git python3 clang-20 lld-20 libgcc-14-dev squashfs-tools`, these lines build version 0.7.3 and compare it with the list that we published:
+A release for Linux can be built again, to the byte, so you can check that ours came from this source. In a container (`docker run -it -e HOME=/home/runner ubuntu:24.04`) with Blood 0.0.26 and Ubuntu's `curl git python3 clang-20 lld-20 libgcc-14-dev squashfs-tools`, these lines build version 0.0.2 and compare it with the list that we published:
 
-    git clone -b v0.7.3 https://github.com/iamvetruvian/odin && cd Odin && blood pkg fetch
+    git clone -b v0.0.2 https://github.com/iamvetruvian/odin && cd odin && blood pkg fetch
     PATH=/usr/lib/llvm-20/bin:$PATH tools/pack.py out && cd out
-    curl -fsSL https://github.com/iamvetruvian/odin/releases/download/v0.7.3/SHA256SUMS | sha256sum -c --ignore-missing
+    curl -fsSL https://github.com/iamvetruvian/odin/releases/download/v0.0.2/SHA256SUMS | sha256sum -c --ignore-missing
 
 They end with `OK` for the archive and the AppImage of your processor. The packages have to be those of the day of the release: once Ubuntu has newer ones, take an older image and `apt-get --snapshot`.
 

@@ -46,12 +46,35 @@ test "strokes that overlap themselves count once" {
     let there = inked("10,20 40,20", pen(4.0, .Butt, .Miter, []), IDENTITY)
     assert is_near(inked("10,20 40,20 10,20", pen(4.0, .Butt, .Miter, []), IDENTITY), there)
     assert is_near(inked("10,20 40,20 z", pen(4.0, .Butt, .Miter, []), IDENTITY), there)
+    // Also where it only covers half of each pixel.
+    assert is_near(inked("10,20 40,20 z", pen(1.0, .Butt, .Miter, []), IDENTITY), 30.0)
     // A pen wider than the shape leaves no hole.
     assert is_near(inked("30,30 32,30 32,32 30,32 z", pen(8.0, .Butt, .Miter, []), IDENTITY), 100.0)
     // Dots have caps, and nothing else.
     assert is_near(inked("30,30 30,30", pen(8.0, .Round, .Miter, []), IDENTITY), 50.265)
     assert is_near(inked("30,30 z", pen(8.0, .Square, .Miter, []), IDENTITY), 64.0)
     assert inked("30,30 30,30", pen(8.0, .Butt, .Miter, []), IDENTITY) == 0.0 && inked("30,30", pen(8.0, .Round, .Miter, []), IDENTITY) == 0.0
+}
+
+test "a corner looks the same whether a curve ends or begins there" {
+    let (there, back) = (Path.new(), Path.new())
+    there.move_to(10.0, 10.0)
+    there.cubic_to(30.0, 10.0, 50.0, 30.0, 50.0, 50.0)
+    there.line_to(10.0, 50.0)
+    there.close()
+    back.move_to(10.0, 50.0)
+    back.line_to(50.0, 50.0)
+    back.cubic_to(50.0, 30.0, 30.0, 10.0, 10.0, 10.0)
+    back.close()
+    let drawn: Vec<Vec<u32>> = []
+    for p in [there, back] {
+        let c = Canvas.new(64, 64)
+        c.stroke_path(p, pen(1.0, .Butt, .Miter, []), .Color(css.WHITE))
+        drawn.push(c.bitmap.pixels.clone())
+    }
+    // Two sides that meet inside of a pixel cover three quarters of it.
+    for d in drawn { assert ((d[49 * 64 + 49] >> 24).to_f32() - 191.0).abs() < 10.0 }
+    for i in 0..64 * 64 { assert ((drawn[0][i] >> 24).to_f32() - (drawn[1][i] >> 24).to_f32()).abs() <= 6.0 }
 }
 
 test "dashes follow their pattern" {
@@ -66,6 +89,22 @@ test "dashes follow their pattern" {
     let whole = inked(square, pen(4.0, .Butt, .Miter, []), IDENTITY)
     assert is_near(inked(square, pen(4.0, .Butt, .Miter, [500.0, 1.0]), IDENTITY), whole)
     assert is_near(inked(square, Stroke { dash_offset: 5.0, ..pen(4.0, .Butt, .Miter, [10.0, 20.0]) }, IDENTITY), 4.0 * 40.0)
+}
+
+test "a ring whose gap is as long as itself, in round numbers, shows no dot at its end" {
+    // How much shorter than the ring its gap may be before Chrome shows a dot: exp/tmp/lang/frames/dashend3.js. Our rings are up to 0.11 too long.
+    for (radius, scale, chrome) in [(40.0f32, 0.5f32, 1.62f32), (40.0, 1.0, 0.406), (40.0, 3.0, 0.102), (145.0, 0.5, 1.472), (145.0, 2.0, 0.368), (20.0, 1.0, 0.81), (90.0, 1.0, 0.914)] {
+        let long = radius * std.f32.PI * 2.0
+        for (less, shows) in [(-0.1f32, false), (0.0, false), (chrome - 0.15, false), (chrome + 0.15, true)] {
+            // Of the ring, only its end is on this canvas, with a gap from its start on.
+            let c = Canvas.new(16, 16)
+            c.transform(Matrix { a: scale, d: scale, e: 8.0 - radius * scale, f: 8.0, ..IDENTITY })
+            let ring = Path.new()
+            ring.add_ellipse(0.0, 0.0, radius, radius)
+            c.stroke_path(ring, Stroke { dash_offset: long - less, ..pen(8.0, .Round, .Miter, [long - less, long - less]) }, .Color(css.WHITE))
+            assert (c.bitmap.pixels[8 * 16 + 8] != 0) == shows
+        }
+    }
 }
 
 test "no pattern and no number makes a stroke fail" {

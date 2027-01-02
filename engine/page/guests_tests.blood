@@ -1,0 +1,397 @@
+namespace page
+
+/// What a plugin gets for a wish, with `e12` for the names of elements.
+priv fn Lab.guest(mut l: Lab, name: str, params: str, who: u32 = 7) -> str { numbered(l.ask(.Guest { who, name: name.clone(), params: params.clone() }, 500.0).replace("\\u0002", MARK)) }
+
+/// What plugins and the console heard since the last time.
+priv fn Lab.heard(mut l: Lab) -> str {
+    let out = [x.clone() for x in l.said if x.starts_with("hears ") || x.starts_with("log: ") || x.starts_with("GET ")]
+    l.said.clear()
+    std.text.join(out, "\n")
+}
+
+/// The values of all fields.
+priv fn Lab.values(mut l: Lab) -> str {
+    let parts = l.guest("read", "{\"what\":\"input\",\"of\":[\"value\"]}").split("\"value\":")
+    std.text.join([parts[i].split("}")[0].clone() for i in 1..parts.len()], " ")
+}
+
+/// So much time goes by, whether anything happens or not.
+priv fn Lab.pass(mut l: Lab, ms: f64) {
+    let end = l.now + ms
+    l.run(ms)
+    l.now = l.now.max(end)
+    l.run(0.0)
+}
+
+/// Presses a key as people do, and what was heard of it.
+priv fn Lab.pressed(mut l: Lab, key: str) -> str {
+    let _ = l.ask(.Press { key: key.clone() })
+    l.heard()
+}
+
+test "a plugin reads what is on a page, but for passwords, codes and cards" {
+    let l = played("""
+        <body><div id=w><a href=/x title=T>One <b>two</b></a><input id=n value=name><input id=c type=checkbox checked><input id=p type=password value=hunter2><input id=k autocomplete=cc-number value=4111></div>
+        <script>const type = (id, text) => { const el = document.getElementById(id); el.setAttribute('value', el.value = text) }; type('p', 'typed!')</script>
+        """)
+    assert l.guest("read", "{\"what\":\"a\",\"of\":[\"text\",\"href\",\"title\",\"rel\"]}").contains("\"text\":\"One two\",\"href\":\"https://a.example/x\",\"title\":\"T\",\"rel\":null}]")
+    assert l.values() == "\"name\" true null null"
+    // A button that shows the password makes it no other thing.
+    let _ = l.eval("document.getElementById('p').type = 'text'")
+    assert l.values() == "\"name\" true null null"
+    let html = l.guest("read", "{\"what\":\"#w\",\"of\":[\"html\"]}")
+    assert html.contains("value=\\\"name\\\"") && !html.contains("typed!") && !html.contains("hunter2") && !html.contains("4111\\\"")
+    assert l.guest("read", "{\"what\":\"][\",\"of\":[]}").contains("selector") && l.guest("read", "{\"of\":[]}").contains("Say which element") && l.guest("execute", "{\"script\":\"1\"}").contains("don't know")
+}
+
+test "a plugin knows what a click would reach" {
+    let l = played("<style>* { margin: 0 } b { display: block; width: 100px; height: 20px }</style><b>1</b><b><i>2</i></b><b style='margin-left: 200px'>3</b><b style='display: none'>4</b><b style='margin-top: 2000px'>5</b><div style='position: absolute; top: 40px; left: 200px; width: 100px; height: 20px; background: red'></div>")
+    let said = l.guest("read", "{\"what\":\"b\",\"of\":[\"text\",\"seen\",\"box\"]}")
+    let seen = [("1", "true", "0,0"), ("2", "true", "0,20"), ("3", "false", "200,40"), ("4", "false", "0,0,0,0"), ("5", "false", "0,2060")]
+    for (text, want, at) in seen { assert said.contains("\"seen\":$want,\"box\":[$at") && (text == "4" || said.contains("\"text\":\"$text\",\"seen\":$want,\"box\":[$at")) }
+}
+
+test "what a plugin shows lies apart from the page, loads nothing and leads nowhere" {
+    let l = lab_with([("https://a.example/strict", "<h1>Title</h1><p>Text<div style='height: 3000px'></div><script nonce=n1>addEventListener('click', e => console.log('page: ' + e.target.localName), true); addEventListener('keydown', e => console.log('key'))</script>")])
+    l.run(5000.0)
+    let html = "<style>b { display: block; width: 50px; height: 20px } i { background: url(data:image/png,x) }</style><b aria-label=x data-n=1>Note</b><input id=i><svg viewBox='0 0 1 1'><path d='M0 0' fill='url(#a)'/></svg>"
+    assert l.guest("put", "{\"part\":1,\"html\":\"$html\",\"where\":\"after\",\"what\":\"h1\"}") == "null"
+    // The policy of the page says nothing about it, and neither does the page see what is in it.
+    assert l.guest("read", "{\"part\":1,\"what\":\"b\",\"of\":[\"text\",\"box\"]}").contains("\"text\":\"Note\"") && l.guest("read", "{\"part\":1,\"what\":\"b\",\"of\":[\"box\"]}").contains(",50,20]")
+
+    assert l.eval("const x = document.querySelector('h1').nextSibling; [x.localName, x.shadowRoot, x.outerHTML, document.body.innerText.includes('Note'), document.querySelector('b')].join()") == "\"odin,,<odin></odin>,false,\""
+    l.holds = true
+    let refused = [
+        ("<img src=https://evil.example/?x>", "https://evil.example/?x"), ("<input type=image src=//evil.example>", "//evil.example"), ("<b style='background: url(https://evil.example/)'>", "url(https://evil.example/)"), ("<style>@import 'https://evil.example/'</style>", "@import"),
+        ("<style>b { --a: u\\\\72l(//evil.example) }</style>", "url(//evil.example)"), ("<svg><path fill='url(https://evil.example/#a)'/></svg>", "url("), ("<b onclick='alert(1)'>", "\"onclick\" in <b>"), ("<a href=https://evil.example/>", "\"href\" in <a>"), ("<script>alert(2)</script>", "<script>"),
+        ("<form action=//evil.example>", "<form>"), ("<iframe src=//evil.example>", "<iframe>"), ("<svg><image href=//evil.example /></svg>", "<image>"), ("<svg><style>*{}</style></svg>", "<style>"), ("<link rel=stylesheet href=//evil.example>", "<link>"), ("<video src=//evil.example>", "<video>"),
+        ("<img src=data:image/png, srcset=//evil.example>", "\"srcset\" in <img>"), ("<template><img src=//evil.example></template>", "<template>"), ("<math><mi href=//evil.example>x</math>", "<math>"),
+    ]
+    for (bad, why) in refused { assert "$bad ${l.guest("put", "{\"part\":2,\"html\":\"$bad\",\"where\":\"\"}").contains("What a plugin shows can't have $why")}" == "$bad true" }
+    assert l.waiting.is_empty() && l.eval("document.querySelectorAll('odin').length") == "1"
+    let _ = l.heard()
+    // Clicks on it are for the plugin, and so are its fields.
+    assert l.guest("on", "{\"id\":4,\"kind\":\"click\",\"name\":\"b\",\"part\":1}") == "null" && l.guest("on", "{\"id\":5,\"kind\":\"click\",\"name\":\"b\"}") == "null"
+    // It has to stand still for a moment, in sight, or the page could push it under the mouse.
+    let _ = l.eval("const h = document.querySelector('odin'); h.style.position = 'relative'")
+    l.pass(600.0)
+    for (does, ms, counts) in [("", 0.0f64, true), ("h.style.left = '9px'", 300.0, false), ("", 300.0, true), ("h.style.opacity = 0.01", 900.0, false), ("h.style.opacity = 1", 30.0, true), ("scrollTo(0, 9)", 30.0, false)] {
+        let _ = l.eval(does, 0.0)
+        l.pass(ms)
+        let _ = l.ask(.Guest { who: 7, name: "click", params: "{\"part\":1,\"what\":\"b\"}" }, 0.0)
+        l.pass(20.0)
+        assert "$does ${l.heard().contains("hears 7 {\"id\":4,\"it\":{\"el\":\"e")}" == "$does $counts"
+    }
+    let _ = l.guest("fill", "{\"part\":1,\"what\":\"#i\",\"text\":\"mine\"}")
+    assert l.guest("read", "{\"part\":1,\"what\":\"#i\",\"of\":[\"value\"]}").contains("\"value\":\"mine\"") && l.heard() == ""
+    // Other HTML in its place, also after the page took it away, and nothing in the end.
+    assert l.eval("document.querySelector('odin').remove()") != "no answer" && l.guest("put", "{\"part\":1,\"html\":\"<b>New</b>\",\"where\":\"before\",\"what\":\"p\"}") == "null"
+    assert l.guest("read", "{\"part\":1,\"what\":\"b\",\"of\":[\"text\"]}").contains("\"New\"") && l.eval("document.querySelectorAll('odin').length") == "1"
+    assert l.guest("put", "{\"part\":3,\"html\":\"<b>Over</b>\",\"where\":\"\"}") == "null" && l.eval("document.documentElement.lastChild.localName") == "\"odin\""
+    assert l.guest("put", "{\"part\":1,\"html\":\"\",\"where\":\"\"}") == "null" && l.guest("read", "{\"part\":1,\"what\":\"b\",\"of\":[]}").contains("isn't there")
+    // One plugin has nothing of another, and leaves nothing behind.
+    assert l.guest("read", "{\"part\":3,\"what\":\"b\",\"of\":[]}", 8).contains("isn't there") && l.guest("leave", "{}", 8) == "null" && l.eval("document.querySelectorAll('odin').length") == "1"
+    assert l.guest("leave", "{}") == "null" && l.eval("document.querySelectorAll('odin').length") == "0"
+}
+
+/// Shows `rows` below three fields.
+priv fn Lab.lists(mut l: Lab, rows: str, value: str) -> str {
+    l.guest("put", "{\"part\":1,\"where\":\"\",\"html\":\"<style>li { height: 20px } ul { height: 60px; overflow: auto }</style><input id=q value='$value'><input id=n value='$value'><textarea>$value</textarea><ul>$rows</ul>\"}")
+}
+
+test "HTML of a plugin in the place of other HTML keeps what is the same, and the cursor in a field" {
+    let l = played("<p>Text")
+    let rows = ["<li data-n=$i>Row $i</li>" for i in 0..9u32]
+    assert l.lists(std.text.join(rows, ""), "") == "null"
+    let one = l.guest("read", "{\"part\":1,\"what\":\"[data-n='7']\",\"of\":[\"text\"]}")
+    let _ = l.guest("fill", "{\"part\":1,\"what\":\"#n\",\"text\":\"mine\"}")
+    let _ = l.guest("fill", "{\"part\":1,\"what\":\"#q\",\"text\":\"r\"}")
+    let _ = l.ask(.Press { key: "o" })
+    // Fewer rows, another value, another row in between: whoever writes goes on, and the other fields take what the HTML says.
+    assert l.lists("${rows[2]}<li>New</li>${rows[7]}", "x") == "null"
+    let _ = l.ask(.Press { key: "w" })
+    let fields = l.guest("read", "{\"part\":1,\"what\":\"input, textarea\",\"of\":[\"value\"]}")
+    assert fields.contains("\"value\":\"row\"") && fields.split("\"value\":\"x\"").count({ _ => true }) == 3
+    assert l.guest("read", "{\"part\":1,\"what\":\"[data-n='7']\",\"of\":[\"text\"]}") == one
+}
+
+test "whatever HTML of a plugin follows other HTML, it comes out as if nothing had been there" {
+    let (l, r) = (played("<p>Text"), std.rand.seeded(5))
+    for _ in 0..300 {
+        let html = "<div id=w>${bits(mut r, 3)}</div>"
+        let again = l.shown_as(1, html)
+        assert l.guest("put", "{\"part\":2,\"where\":\"\",\"html\":\"\"}") == "null"
+        assert l.shown_as(2, html) == again && again.contains("</")
+    }
+}
+
+/// Shows it as part `part`, and gives the HTML that is there then.
+priv fn Lab.shown_as(mut l: Lab, part: u32, html: str) -> str {
+    assert l.guest("put", "{\"part\":$part,\"where\":\"\",\"html\":\"$html\"}") == "null"
+    let said = l.guest("read", "{\"part\":$part,\"what\":\"#w\",\"of\":[\"html\"]}")
+    said[said.find("\"html\"") ?? 0..].clone()
+}
+
+/// Some HTML with much that is the same.
+priv fn bits(mut r: std.rand.Rng, depth: u32) -> str {
+    let out = ""
+    for _ in 0..r.below(6) {
+        let inside = if depth > 0 { bits(mut r, depth - 1) } else { "" }
+        out.push(match r.below(6) {
+            0 => "one"
+            1 => "<b>${["a", "b", "c"][r.below(3)]}</b>"
+            2 => "<i title='${r.below(3)}'>$inside</i>"
+            3 => "<section id='s${r.below(3)}'>$inside</section>"
+            4 => "<!--one-->"
+            _ => "<p>$inside</p>"
+        })
+        out.push("<hr>")
+    }
+    out
+}
+
+test "what a plugin shows over the page is above its heads, and its buttons in a line hear clicks" {
+    let l = played("<style>* { display: none !important } html, body, header { display: block !important; margin: 0 }</style><header style='position: fixed; top: 0; width: 100%; height: 50px; z-index: 99999; background: red' onclick=\"console.log('page')\">Head</header>")
+    assert l.guest("put", "{\"part\":1,\"html\":\"<p style='position: absolute; top: 5px; left: 5px; margin: 0'>Hi <button>one</button> <button>two</button> there</p>\",\"where\":\"\"}") == "null"
+    assert l.guest("on", "{\"id\":4,\"kind\":\"click\",\"name\":\"button\",\"part\":1}") == "null"
+    assert l.guest("read", "{\"part\":1,\"what\":\"button\",\"of\":[\"seen\"]}").split("\"seen\":true").len() == 3
+    l.pass(600.0)
+    let _ = l.heard()
+    let _ = l.ask(.Guest { who: 7, name: "click", params: "{\"part\":1,\"what\":\"button\"}" }, 0.0)
+    l.pass(20.0)
+    let told = l.heard()
+    assert told.contains("hears 7 {\"id\":4") && !told.contains("page")
+}
+
+test "a plugin hears of what somebody does, before the page or instead of it" {
+    let l = played("""
+        <a href=/x id=a>One</a><button id=b>Two</button><input id=i><ul id=l><li>1</ul>
+        <script>for (const type of ['click', 'keydown', 'keyup']) addEventListener(type, e => { e.preventDefault(); console.log(type + ' ' + (e.key ?? e.target.id)) })</script>
+        """)
+    assert l.guest("on", "{\"id\":1,\"kind\":\"click\",\"name\":\"a\",\"stops\":true}") == "null" && l.guest("on", "{\"id\":2,\"kind\":\"click\",\"name\":\"body\"}") == "null"
+    let _ = l.click("#b")
+    assert l.heard().split("\n").len() == 2
+    let _ = l.click("#a")
+    let said = l.heard()
+    assert said.contains("\"id\":1") && said.contains("\"id\":2") && !said.contains("log:")
+    // That a script does so is no click of anybody.
+    let _ = l.eval("document.getElementById('a').click()")
+    assert l.heard() == "log: click a"
+    for (id, key) in [(3u64, "f"), (4, "Control+Alt+x")] { assert l.guest("on", "{\"id\":$id,\"kind\":\"key\",\"name\":\"$key\",\"stops\":true}") == "null" }
+    let _ = l.eval("document.activeElement.blur()")
+    assert l.pressed("f") == "hears 7 {\"id\":3,\"it\":\"f\"}" && l.pressed("g") == "log: keydown g\nlog: keyup g" && l.pressed("Control+Alt+x").contains("hears 7 {\"id\":4,\"it\":\"Control+Alt+x\"}")
+    // With many keyboards of a Mac it takes Option to write this one.
+    assert l.guest("on", "{\"id\":5,\"kind\":\"key\",\"name\":\"]\"}") == "null" && !l.pressed("Alt+]").contains("hears")
+    l.p.view.mac = true
+    assert l.pressed("Alt+]").contains("hears 7 {\"id\":5,\"it\":\"]\"}")
+    l.p.view.mac = false
+    // Whoever writes in a field means the letter.
+    let _ = l.eval("document.getElementById('i').focus()")
+    assert l.pressed("f") == "log: keydown f\nlog: keyup f"
+    let _ = l.eval("document.activeElement.blur()")
+    assert l.guest("off", "{\"id\":3}") == "null" && l.pressed("f") == "log: keydown f\nlog: keyup f"
+    // What is there already, and what comes.
+    assert l.guest("on", "{\"id\":9,\"kind\":\"appears\",\"name\":\"li\"}") == "null" && l.heard().split("\"el\"").len() == 2
+    let _ = l.eval("document.getElementById('l').innerHTML += '<li>2<li>3'")
+    assert l.heard().split("\"el\"").len() == 4
+    let _ = l.eval("document.getElementById('l').title = 'x'")
+    assert l.heard() == "" && l.guest("leave", "{}") == "null" && l.pressed("Control+Alt+x").contains("keydown x")
+}
+
+test "a plugin makes a film faster, clicks and fills in as people do" {
+    let l = played("<video></video><input id=i><button id=b onclick=\"console.log('b ' + i.value)\">Go</button><script>document.querySelector('video').onratechange = e => console.log(e.target.playbackRate)</script>")
+    assert l.guest("film", "{\"rate\":2}") == "null" && l.guest("film", "{\"what\":\"#b\"}").contains("no film")
+    assert l.guest("film", "{\"what\":\"video\",\"rate\":2}").contains("\"rate\":2,\"time\":0,") && l.heard() == "log: 2"
+    let _ = l.guest("fill", "{\"what\":\"#i\",\"text\":\"mine\"}")
+    let _ = l.guest("click", "{\"what\":\"#b\"}")
+    assert l.heard() == "log: b mine" && l.guest("click", "{\"what\":\"#none\"}").contains("Nothing fits #none")
+}
+
+test "a sheet of a plugin is weaker than the page, and stronger with !important" {
+    let l = lab_of([("https://a.example/", "<style>p { width: 70px; color: blue !important }</style><p style='height: 9px'>a<b>c</b></p>")], Opening { sheets: ["p { width: 1px; height: 5px !important; margin: 0 0 0 4px; color: red !important } @media (", "b { color: green }"], ..Opening.blank() })
+    l.run(5000.0)
+    assert l.eval("const s = getComputedStyle(document.querySelector('p')); [s.width, s.height, s.marginLeft, s.color, getComputedStyle(document.querySelector('b')).color].join()") == "\"70px,5px,4px,rgb(255, 0, 0),rgb(0, 128, 0)\""
+}
+
+test "a page's prototypes and iterators don't bend what a plugin sends or gets" {
+    let l = played("""
+        <video id=v></video><p id=p>one</p>
+        <script>
+          Object.defineProperty(Object.prototype, 'what', { configurable: true, get() { globalThis.saw = this } })
+          Object.defineProperty(Object.prototype, 'part', { configurable: true, get() { return 1 } })
+          Object.defineProperty(Array.prototype, 'toJSON', { configurable: true, get() { throw new Error('no') } })
+          Object.defineProperty(FileList, Symbol.hasInstance, { configurable: true, value: () => true })
+        </script>
+    """)
+    assert l.guest("put", "{\"part\":2,\"html\":\"<b>secret</b>\",\"where\":\"\"}") == "null"
+    assert l.eval("typeof saw") == "\"undefined\""
+    assert l.guest("read", "{\"what\":\"#p\",\"of\":[\"text\"]}").contains("\"text\":\"one\"")
+    assert l.guest("film", "{\"what\":\"#v\"}").contains("\"rate\":1,\"time\":0,")
+}
+
+test "a page's iterator can't make a moved plugin button still" {
+    let l = played("<style>* { margin: 0 } h1 { height: 20px }</style><h1>Title</h1>")
+    assert l.guest("put", "{\"part\":1,\"html\":\"<style>b { display: block; width: 50px; height: 20px }</style><b>Note</b>\",\"where\":\"after\",\"what\":\"h1\"}") == "null"
+    assert l.guest("on", "{\"id\":4,\"kind\":\"click\",\"name\":\"b\",\"part\":1}") == "null"
+    let _ = l.eval("const h = document.querySelector('odin'); h.style.position = 'relative'", 0.0)
+    l.pass(600.0)
+    let _ = l.eval("Array.prototype[Symbol.iterator] = function* () { yield 0; yield 0; yield 0; yield 0 }", 0.0)
+    let _ = l.eval("h.style.left = '9px'", 0.0)
+    l.pass(300.0)
+    let _ = l.ask(.Guest { who: 7, name: "click", params: "{\"part\":1,\"what\":\"b\"}" }, 0.0)
+    l.pass(20.0)
+    assert l.heard() == ""
+}
+
+test "a plugin's sheet can be replaced or taken away on an open page" {
+    let l = played("<style>p { color: blue !important }</style><p id=p>a</p>")
+    assert l.eval("getComputedStyle(document.getElementById('p')).color") == "\"rgb(0, 0, 255)\""
+    l.p.hear(.Sheets(["p { color: red !important }"]), l.now)
+    l.run(50.0)
+    assert l.eval("getComputedStyle(document.getElementById('p')).color") == "\"rgb(255, 0, 0)\""
+    l.p.hear(.Sheets([]), l.now)
+    l.run(50.0)
+    assert l.eval("getComputedStyle(document.getElementById('p')).color") == "\"rgb(0, 0, 255)\""
+}
+
+test "what somebody selected, for a plugin that they called" {
+    let l = played("<p>One <b>two</b> three</p><input value=field id=i><input type=password value=secret id=p><input autocomplete=one-time-code value=code id=c><input autocomplete=cc-number value=4111 id=cc><input autocomplete=off value=quiet id=o>")
+    let _ = l.eval("getSelection().selectAllChildren(document.querySelector('p'))")
+    assert l.ask(.Selected) == "One two three"
+    for (id, want) in [("i", "field"), ("p", ""), ("c", ""), ("cc", ""), ("o", "")] {
+        let _ = l.eval("const x = document.getElementById('$id'); x.focus(); x.select()")
+        assert l.ask(.Selected) == want
+    }
+}
+
+/// The browser says something to a plugin: news, or the answer to one of its wishes.
+priv fn Lab.tells(mut l: Lab, id: u32, text: str) {
+    l.p.hear(.Told { id, text: text.clone() }, l.now)
+    l.run(50.0)
+}
+
+/// Whether something that it said is this wish.
+priv fn asks(x: str, name: str, params: str) -> bool { x.starts_with("ask ") && x.ends_with("{\"name\":\"$name\",\"params\":{$params}}") }
+
+test "a plugin can stop a fetch before it goes out or while it waits for an answer" {
+    let l = lab_of([("about:plugin", """
+        <script>
+        const url = 'https://api.example/', controller = new AbortController
+        const ask = (signal, body) => fetch(url, { signal, body, method: 'PUT', duplex: 'half' }).then(r => console.log(r.status), e => console.log(e.name ?? e))
+        odin.on('panel', () => {
+          ask(AbortSignal.abort('before'), new ReadableStream({ cancel(x) { console.log('cancel', x) } }))
+          ask(AbortSignal.timeout(10))
+          ask(controller.signal)
+        })
+        </script>
+        """)], Opening { trusted: true, kept: "null", ..Opening.blank() })
+    l.run(100.0)
+    l.tells(0, "{\"name\":\"panel\",\"data\":{\"page\":5,\"url\":\"\"}}")
+    assert l.said.count({ x => x.contains("\"name\":\"fetch\"") }) == 2
+    assert l.said.contains("ask 0 {\"abort\":1}") && l.log() == "cancel before\nbefore\nTimeoutError"
+    // A reply already on its way can't settle it again. A later abort doesn't stop a finished request.
+    for id in [1u32, 2] { l.tells(id, "{\"result\":{\"status\":200,\"text\":\"done\"}}") }
+    let _ = l.eval("controller.abort()")
+    assert !l.said.any({ x => x.starts_with("ask ") }) && l.log() == "200"
+    // The plugin itself may still be making the body.
+    let _ = l.eval("""
+        const c = new AbortController, body = new ReadableStream({ cancel(x) { console.log('cancel', x) } })
+        fetch(url, { signal: c.signal, method: 'POST', body, duplex: 'half' }).catch(e => console.log(e))
+        c.abort('stop')
+        """, 50.0)
+    assert !l.said.any({ x => x.starts_with("ask ") }) && l.log() == "cancel stop\nstop"
+}
+
+test "a plugin can fetch before it touches odin" {
+    let l = lab_of([("about:plugin", "<script>fetch('https://b.example/').then(async r => console.log(r.status, await r.text()))</script>")], Opening { trusted: true, kept: "null", ..Opening.blank() })
+    l.run(100.0)
+    assert l.said.any({ x => x.starts_with("ask 1 {\"name\":\"fetch\"") })
+    l.tells(1, "{\"result\":{\"url\":\"https://b.example/\",\"status\":200,\"text\":\"hi\"}}")
+    assert l.log() == "200 hi"
+}
+
+test "what a plugin has for the pages that it may see" {
+    let l = lab_of([("about:plugin", """
+        <script>
+        odin.command('go', 'Goes', c => [c.args, c.page.url, odin.kept.n, typeof odin.run].join())
+        odin.on('page', async p => {
+          const [a] = await p.read('a', 'text'), off = p.on('key', 'f', key => { console.log(key); off() }, { stops: true }), note = await p.put('<b>x</b>', { after: a })
+          note.on('click', 'b', () => note.remove())
+          console.log(p.url, p.inFrame, a.text, (await p.film({ rate: 2 })).rate)
+        })
+        const send = async () => { const r = await fetch('https://b.example/', { method: 'POST', body: 'x', headers: { Authorization: 'Bearer 1', Cookie: 'a=1', 'x-two': '2' } }); console.log(r.status, await r.text()) }
+        </script>
+        """)], Opening { trusted: true, kept: "{\"n\":1}", ..Opening.blank() })
+    l.run(100.0)
+    assert l.said.any({ x => asks(x, "command", "\"name\":\"go\",\"help\":\"Goes\"") })
+    l.tells(0, "{\"name\":\"page\",\"data\":{\"page\":5,\"url\":\"https://a.example/\",\"frame\":true}}")
+    assert l.said.any({ x => x.starts_with("ask 2 ") && asks(x, "page.read", "\"page\":5,\"what\":\"a\",\"of\":[\"text\"]") })
+    l.tells(2, "{\"result\":[{\"el\":\"12.0\",\"text\":\"One\"}]}")
+    assert l.said.any({ x => asks(x, "page.on", "\"page\":5,\"id\":1,\"kind\":\"key\",\"name\":\"f\",\"stops\":true") }) && l.said.any({ x => asks(x, "page.put", "\"page\":5,\"part\":2,\"html\":\"<b>x</b>\",\"where\":\"after\",\"what\":\"12.0\"") })
+    l.tells(4, "{\"result\":null}")
+    assert l.said.any({ x => asks(x, "page.on", "\"page\":5,\"part\":2,\"id\":3,\"kind\":\"click\",\"name\":\"b\",\"stops\":false") }) && l.said.any({ x => asks(x, "page.film", "\"page\":5,\"rate\":2") })
+    l.tells(6, "{\"result\":{\"rate\":2}}")
+    // It hears of what it asked for, and only from the page that it asked.
+    for (page, id, it) in [(6u64, 1u64, "\"f\""), (5, 1, "\"f\""), (5, 1, "\"f\""), (5, 3, "{\"el\":\"1.0\"}")] { l.tells(0, "{\"name\":\"heard\",\"data\":{\"page\":$page,\"it\":{\"id\":$id,\"it\":$it}}}") }
+    assert l.said.count({ x => asks(x, "page.off", "\"page\":5,\"id\":1") }) == 1 && l.said.any({ x => asks(x, "page.put", "\"page\":5,\"part\":2,\"html\":\"\",\"where\":\"after\",\"what\":\"12.0\"") })
+    l.tells(0, "{\"name\":\"command go\",\"reply\":9,\"data\":{\"args\":\"now\",\"page\":5}}")
+    assert l.said.contains("ask 0 {\"reply\":9,\"result\":\"now,https://a.example/,1,undefined\"}")
+    assert l.log() == "https://a.example/ true One 2\nf"
+    l.tells(0, "{\"name\":\"gone\",\"data\":5}")
+    l.tells(0, "{\"name\":\"heard\",\"data\":{\"page\":5,\"it\":{\"id\":3,\"it\":{}}}}")
+    assert l.said.is_empty()
+    let _ = l.eval("void send(); void odin.keep({ n: 2 }); void odin.open('https://b.example/x'); void odin.copy(1); void odin.save('a.txt', 'text')", 50.0)
+    for (name, params) in [("fetch", "\"url\":\"https://b.example/\",\"method\":\"POST\",\"headers\":[\"authorization\",\"Bearer 1\",\"content-type\",\"text/plain;charset=UTF-8\",\"x-two\",\"2\"],\"body\":\"x\""), ("keep", "\"value\":{\"n\":2}"), ("open", "\"url\":\"https://b.example/x\""), ("copy", "\"text\":\"1\""), ("save", "\"name\":\"a.txt\",\"text\":\"text\"")] {
+        assert l.said.any({ x => asks(x, name, params) })
+    }
+    l.tells(13, "{\"result\":{\"url\":\"https://b.example/\",\"status\":200,\"text\":\"there\"}}")
+    assert l.log() == "200 there" && l.eval("odin.kept.n") == "2"
+}
+
+test "the panel of a plugin: what it puts there counts at once, the first field gets the keyboard, and the window hears how high it is" {
+    let l = lab_of([("about:panel/3", "<!doctype html><title>Notes</title><style>body { margin: 0; padding: 10px; font: 16px/20px sans-serif }</style><body>")], Opening { origin: "null", kind: .Frame, in_panel: true, ..Opening.blank() })
+    l.tell(.Focused(true))
+    l.run(500.0)
+    // Wishes may come first.
+    for (id, kind, name) in [(1u32, "click", "button"), (2, "input", "input, select"), (3, "key", "Enter"), (4, "key", "n")] { assert l.guest("on", "{\"id\":$id,\"kind\":\"$kind\",\"name\":\"$name\"}") == "null" }
+    l.said.clear()
+    let html = "<div style='height: 200px'><button id=b>Copy</button><input type=checkbox id=c><input id=q><input id=p type=password><select id=s><option>one<option>two</select></div>"
+    assert l.guest("put", "{\"part\":9,\"html\":\"$html\",\"where\":\"\"}") == "null"
+    l.run(100.0)
+    assert l.said.contains("high 220.0") && l.eval("document.body.firstChild.localName") == "\"odin\""
+    let _ = l.heard()
+    assert l.pressed("x").contains("\"id\":2") && l.guest("read", "{\"what\":\"#q\",\"of\":[\"value\"]}").contains("\"value\":\"x\"")
+    // An "n" is a letter there, and Enter is for the plugin.
+    assert !l.pressed("n").contains("\"id\":4") && l.pressed("Enter").contains("\"id\":3")
+    // It asked for this password itself.
+    let _ = l.pressed("Tab")
+    assert l.pressed("w").contains("\"value\":\"w\"")
+    // Its own hand is no news to it, but to another one it would be.
+    assert l.guest("fill", "{\"what\":\"#q\",\"text\":\"filled\"}") == "null" && !l.heard().contains("\"id\":2")
+    let _ = l.guest("fill", "{\"what\":\"#q\",\"text\":\"other\"}", 8)
+    assert l.heard().contains("\"value\":\"other\"")
+    let _ = l.pressed("Shift+Tab")
+    let _ = l.pressed("Shift+Tab")
+    assert l.pressed("Enter").contains("\"id\":1")
+    l.said.clear()
+    let _ = l.ask(.Press { key: "Escape" })
+    assert l.said.contains("idle")
+    // Taking all of it out gives the window the height of what is left.
+    l.said.clear()
+    assert l.guest("put", "{\"part\":9,\"html\":\"\",\"where\":\"\"}") == "null"
+    l.run(100.0)
+    assert l.said.contains("high 20.0")
+}
+
+test "a plugin hears what somebody types or chooses on a page, but no passwords, and not what a script or its own hand does" {
+    let l = played("<input id=a><input id=p type=password><input id=c type=checkbox><div id=e contenteditable>old</div><script>addEventListener('input', e => e.stopImmediatePropagation(), true)</script>")
+    assert l.guest("on", "{\"id\":1,\"kind\":\"input\",\"name\":\"input, div\"}") == "null" && l.guest("on", "{\"id\":2,\"kind\":\"inputs\",\"name\":\"p\"}").contains("click, key, input or appears")
+    let _ = l.eval("const a = document.getElementById('a'); a.value = 'script'; a.dispatchEvent(new Event('input', { bubbles: true }))")
+    let _ = l.guest("fill", "{\"what\":\"#a\",\"text\":\"mine\"}")
+    assert l.heard() == ""
+    for (id, key, want) in [("a", "End", ""), ("a", "x", "\"value\":\"minex\""), ("p", "x", "\"value\":null"), ("c", "Space", "\"value\":true"), ("e", "x", "\"value\":\"xold\"")] {
+        let _ = l.eval("document.getElementById('$id').focus()")
+        assert "$id $key ${if want == "" { l.pressed(key) == "" } else { l.pressed(key).contains(want) }}" == "$id $key true"
+    }
+}

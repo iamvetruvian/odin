@@ -13,6 +13,7 @@ namespace web
 pub const SOURCE_EDIT: str = r##"
 const { need } = $.use('base')
 const { fire } = $.use('events')
+const { print } = globalThis
 
 const SHIFT = 1, CONTROL = 2, ALT = 4, META = 8
 // What `edit` answers when only the next letters look different.
@@ -106,9 +107,9 @@ const key = (el, name, text, mods) => {
     if (!$.holdsCaret(el)) return false
     el = $.focused()
   }
+  // That may send what was written, and adds nothing to it.
+  if (name === 'Enter' && mods & META) return kind === 'editable' || kind === 'lines'
   if ($.isMac()) {
-    // That may send what was written, and adds nothing to it.
-    if (name === 'Enter' && mods & META) return kind === 'editable' || kind === 'lines'
     const to = onMac(name, mods)
     if (!to) return false
     ;[name, mods] = to
@@ -121,7 +122,8 @@ const key = (el, name, text, mods) => {
     if (!shift || begins(el, false)) {
       // From the end of a paragraph into the next one.
       if (move.first) $.moveCaret(el, move.first, move.back, shift)
-      $.moveCaret(el, control && move.far || move.by, move.back, shift)
+      // Where the text has no further page, the window goes on by one.
+      if ($.moveCaret(el, control && move.far || move.by, move.back, shift) === false) return shift
     }
     return true
   }
@@ -169,7 +171,8 @@ const key = (el, name, text, mods) => {
       return kind === 'editable' || kind === 'lines'
   }
   if (control && !(mods & ALT)) return command(el, name, shift)
-  if (!text) return false
+  // In a field that only shows its text, Space goes on by a window.
+  if (!text || text === ' ' && kind !== 'editable' && !$.canType(el)) return false
   change(el, 'insertText', text)
   return true
 }
@@ -231,7 +234,7 @@ const common = (name, shift) => {
   switch (name) {
     case 'z': case 'Z': goBack(shift); return true
     case 'y': case 'Y': goBack(true); return true
-    case 'a': case 'A': selectAll($.focused()); return true
+    case 'a': case 'A': if (shift) return false; selectAll($.focused()); return true
     case 'c': case 'C': case 'Insert': clip($.focused(), 'copy'); return true
     // Pages that draw what can be cut listen to this.
     case 'x': case 'X': clip($.focused(), 'cut'); return true
@@ -253,7 +256,8 @@ const clip = (el, type) => {
     clipboardData = makeTransfer()
     const text = $.selectedText(), html = $.selectedHtml()
     if (text) clipboardData.setData('text/plain', text)
-    if (html) clipboardData.setData('text/html', html)
+    // An empty line, or cells without a word, take nothing's place there. Which things count without words is measured in Chrome: `tools/stall/selcopy.py`.
+    if (html && (text || /<(img|hr|input|select|iframe|object)\b/.test(html))) clipboardData.setData('text/html', html)
   }
   const html = clipboardData.getData('text/html'), text = keep(clipboardData), isCut = !isOwn && type === 'cut', canCut = el && el === from && $.canType(el)
   if (text !== null && (!isCut || canCut)) $.copy(text, html)
@@ -289,15 +293,16 @@ const respell = (el, text) => {
 
 // --- Input methods
 
-// The last draft.
-let draft = ''
+// The last draft, and where the caret is in it.
+let draft = '', caret = 0
 const compose = (el, text, at, isDone) => {
   if (!el || !$.canType(el)) return
   if (!$.isDrafting()) {
     if (isDone && text) change(el, 'insertText', text)
     if (isDone || !text) return
     fire(el, 'compositionstart', { data: $.selectedText() })
-  }
+  // Windows' own for Japanese brings each one twice.
+  } else if (!isDone && text === draft && at === caret) return
   // Without a text there is nothing to go on with.
   isDone ||= !text
   const about = { inputType: 'insertCompositionText', data: text, isComposing: true }
@@ -309,6 +314,7 @@ const compose = (el, text, at, isDone) => {
   if ($.focused() !== el) return
   $.draft(el, text, at, isDone)
   draft = text
+  caret = at
   fire(el, 'input', about)
   if (isDone) fire(el, 'compositionend', { data: text })
   if ($.focused() === el) $.revealCaret(el)
@@ -320,11 +326,13 @@ const settle = el => {
 
 // --- Commands of scripts
 
+const isClip = name => name === 'copy' || name === 'cut'
 const commands = {
   __proto__: null,
   copy: el => clip(el, 'copy'),
   cut: el => clip(el, 'cut'),
   selectall: el => (selectAll(el), true),
+  print: () => (print(), true),
   insertimage: (el, value) => value && step(el, 'insertImage', value),
   createlink: (el, value) => value && step(el, 'insertLink', value),
   unlink: el => step(el, 'insertLink', ''),
@@ -351,7 +359,11 @@ const step = (el, inputType, data) => {
   const after = isDone && inputType === 'insertText' && $.focused() !== el && $.fieldKind(el) !== 'editable' ? [] : null
   if (after) $.use('focus').moveFocus(el, undefined, undefined, after)
   // As in Chrome, listeners hear of colors, fonts and blocks that don't exist, too.
-  if (isDone !== STYLE && (isDone || data && inputType === 'formatBlock' || /Color|FontName/.test(inputType))) fire(el, 'input', { inputType, data: inputType === 'insertText' ? data : null })
+  if (isDone !== STYLE && (isDone || data && inputType === 'formatBlock' || /Color|FontName/.test(inputType))) {
+    // Chrome has no name for some of them: .work/exp/site/js/snfinds.html
+    const name = /Color|Font|Block|HTML|Rule|Image/.test(inputType) || inputType === 'insertLink' && !data ? '' : inputType
+    fire(el, 'input', { inputType: name, data: name === 'insertText' || name === 'insertLink' ? data : null })
+  }
   if (after) for (const event of after) fire(...event)
   // Where there is nothing to do, that is done.
   return !!isDone || !/^history|^format(Block|FontSize)|^insert(Paragraph|LineBreak)/.test(inputType) && !(isCaret(el) && /Remove|Link/.test(inputType))
@@ -412,6 +424,8 @@ $.part({
     // The older name of that means the opposite.
     if (name === 'usecss') return !!$.editWith('stylewithcss', `${$.lower(value) === 'false'}`)
     if (settings[name]) return $.editWith(name, value) !== null
+    // Or what was cut would be nowhere.
+    if (isClip(name) && !$.mayCopy()) return false
     const el = targetOf(name)
     return !!(commands[name]?.(el ?? $.focused(), value) ?? (name in steps && step(el, steps[name], value)))
   },
@@ -421,9 +435,9 @@ $.part({
   },
   queryCommandEnabled(name) {
     name = asked(arguments, 'queryCommandEnabled')
-    if (name === 'selectall' || name in settings) return true
+    if (name === 'selectall' || name === 'print' || name in settings) return true
     const el = targetOf(name)
-    if (name === 'copy' || name === 'cut') return !!$.selectedText() && (name === 'copy' || !!el)
+    if (isClip(name)) return $.mayCopy() && !!$.selectedText() && (name === 'copy' || !!el)
     return !!el && (name in steps || name in commands) && !isRefused(el, steps[name] ?? name)
   },
 })

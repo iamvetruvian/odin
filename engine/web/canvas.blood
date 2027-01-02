@@ -78,9 +78,9 @@ pub struct Pen {
     dashes: Vec<f32>
     dash_offset: f32
     shadow: css.Shadow
-    /// `filter` as it was given, and what it means.
+    /// `filter` as it was given, and what it does.
     filter: str
-    filters: Vec<css.Filter>
+    effects: Vec<paint.Effect>
     /// `font` the way it reads back, and what it means.
     font: str
     size: f32
@@ -126,6 +126,8 @@ pub struct Drawing {
     /// until `slow_at`. A page that couldn't bear it gets no more contexts.
     pub work: u64 = 0
     pub debt: u64 = 0
+    /// What our own painters have done so far, for whether a graphics card is worth it.
+    load: u64 = 0
     pub slow_at: f64 = 0.0
     pub is_tired: bool = false
     /// How many bytes of pixels there may be, or 0 when the next collection finds out.
@@ -173,7 +175,7 @@ const PLAIN_WORDS: [str; 4] = [
     "auto optimizeSpeed optimizeLegibility geometricPrecision",
 ]
 /// As in `font.Query.stretch`.
-const STRETCHES: [u16; 9] = [1000, 500, 625, 750, 875, 1125, 1250, 1500, 2000]
+const STRETCHES: [u16; 9] = [400, 200, 250, 300, 350, 450, 500, 600, 800]
 const REPEATS: [str; 4] = ["repeat", "repeat-x", "repeat-y", "no-repeat"]
 
 @derive(Copy, js.Builtins)
@@ -284,7 +286,7 @@ priv fn Pen.new() -> Pen {
         matrix: paint.IDENTITY, fill: .Color(css.BLACK), stroke: .Color(css.BLACK), said: ("", "", ""), alpha: 1.0, mix: 0, width: 1.0, cap: 0, join: 0,
         miter: 10.0, dashes: [], dash_offset: 0.0,
         shadow: css.Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.0, color: css.TRANSPARENT, inset: false }, filter: "none",
-        filters: [], font: "10px sans-serif", size: 10.0, query: font.Query { families: 0, weight: 400, italic: false },
+        effects: [], font: "10px sans-serif", size: 10.0, query: font.Query { families: 0, weight: 400, italic: false },
         spacing_text: ("0px", "0px"), spacing: (0.0, 0.0), plain: [0; 4], lang: "inherit", language: UNKNOWN, align: 0, baseline: 0, direction: 2, smooth: true,
         quality: 0, clips: [],
     }
@@ -441,8 +443,10 @@ priv fn resize_board(mut p: page.Page, id: u32, width: u32, height: u32) -> bool
     if p.web.api.drawing.boards.cells[id].opaque { canvas.clear(css.BLACK) } else { canvas.grid.stripes = .None }
     p.vm.debt += canvas.bitmap.pixels.len() * 4
     let ground = p.web.api.drawing.boards.cells[id].ground
+    let pen = Pen { matrix: ground, ..Pen.new() }
+    pen.query.families = p.fonts.family_list(["sans-serif"])
     p.web.api.drawing.boards.cells[id] = Board {
-        ground, pen: Pen { matrix: ground, ..Pen.new() }, canvas: move canvas, size: (width, height), node: p.web.api.drawing.boards.cells[id].node, opaque: p.web.api.drawing.boards.cells[id].opaque, shown: p.web.api.drawing.boards.cells[id].shown,
+        ground, pen: move pen, canvas: move canvas, size: (width, height), node: p.web.api.drawing.boards.cells[id].node, opaque: p.web.api.drawing.boards.cells[id].opaque, shown: p.web.api.drawing.boards.cells[id].shown,
         fresh: true, ..Board.default()
     }
     fits
@@ -594,7 +598,7 @@ priv fn board_set(mut p: page.Page, x: BoardProp, this: js.Value, v: js.Value) f
     let id = this_board(mut p, this)?
     match x {
         .FillStyle | .StrokeStyle => {
-            let ink: Ink = if v.is_obj() && p.vm.objs[v.index()].kind is .Host { class: GRADIENT | PATTERN, .. } && is_here(p, v.as_obj()) {
+            let ink: Ink = if v.is_obj() && p.vm.objs[v.index()].kind is .Host { class: GRADIENT | PATTERN, .. } {
                 .Object(v.as_obj())
             } else {
                 let text = js.to_text(mut p, v)?
@@ -636,8 +640,15 @@ priv fn board_set(mut p: page.Page, x: BoardProp, this: js.Value, v: js.Value) f
             let text = js.to_text(mut p, v)?
             let .Some(made) = style_with(mut p, .Some(id), .Filter, text) else { return }
             let filters = p.css.filters[made.s.filter].clone()
+            let n = p.web.api.drawing.boards.cells[id].node
+            if n.is_none() || !p.dom.is_connected(n) { n = p.dom.html() }
+            // shortcut: what the `<filter>` of an address does now, look again with each drawing once pages change it afterwards
+            if filters.any({ f => f is .Url(_) }) { p.update_styles() }
+            let all = p.web.api.drawing.boards.cells[id].canvas.bitmap.area_rect()
+            // Without its pictures: one of another site could be read from the canvas.
+            let effects = paint.effects_of(p.dom, p.css, mut p.fonts, Map.new(), .None, n, filters, paint.Units { box: all, view: all })
             p.web.api.drawing.boards.cells[id].pen.filter = move text
-            p.web.api.drawing.boards.cells[id].pen.filters = move filters
+            p.web.api.drawing.boards.cells[id].pen.effects = move effects
         }
         .Font => {
             let text = js.to_text(mut p, v)?
@@ -1265,7 +1276,7 @@ pub fn join_rows(mut p: page.Page, id: u32, all: Vec<page.Band>) {
 }
 
 /// Whether drawing does no more than to put colours on top of what is there.
-priv fn Pen.is_plain(x: Pen) -> bool { x.mix == 0 && !x.has_shadow() && x.filters.is_empty() }
+priv fn Pen.is_plain(x: Pen) -> bool { x.mix == 0 && !x.has_shadow() && x.effects.is_empty() }
 
 priv fn Pen.stroke_style(x: Pen) -> paint.Stroke {
     paint.Stroke {
@@ -1298,19 +1309,19 @@ priv fn Board.canvas_aside(mut b: Board, x: Round) -> Option<paint.Canvas> {
     }
     b.canvas.save()
     match x {
-        .Whole => b.canvas.push_layer(1.0, [css.Filter.DropShadow(b.pen.shadow)])
+        .Whole => b.canvas.push_layer(1.0, [css.Filter.DropShadow(css.Shadow { blur: b.pen.shadow.blur / 2.0, ..b.pen.shadow })])
         .Shadow => {
             b.canvas.translate(b.pen.shadow.x, b.pen.shadow.y)
             b.canvas.push_layer(1.0, [css.Filter.Blur(b.pen.shadow.blur / 2.0)])
         }
         .Shape => {}
     }
-    if !b.pen.filters.is_empty() { b.canvas.push_layer(1.0, b.pen.filters) }
+    if !b.pen.effects.is_empty() { b.canvas.push_effects(1.0, b.pen.effects.clone()) }
     aside
 }
 
 priv fn Board.canvas_back(mut b: Board, x: Round, move aside: Option<paint.Canvas>) {
-    if !b.pen.filters.is_empty() { b.canvas.pop_layer() }
+    if !b.pen.effects.is_empty() { b.canvas.pop_layer() }
     if x != .Shape { b.canvas.pop_layer() }
     b.canvas.restore()
     let part = b.canvas.take_drawn()
@@ -1364,8 +1375,11 @@ priv fn Board.clear(mut b: Board, r: paint.Rect) {
     b.note(part)
 }
 
-/// Fills a path, or draws its outline. It is in pixels.
-priv fn draw_path(mut p: page.Page, id: u32, move path: paint.Path, rule: paint.FillRule, is_stroke: bool) {
+/// Letters that a gradient or a pattern fills, about in which colour, and what is around their outlines.
+priv struct Letters { glyphs: Vec<font.Glyph>, size: f32, place: paint.Matrix, color: css.Color, outlines: paint.Rect }
+
+/// Fills a path, or draws its outline. It is in pixels. `letters`: only as much of the path as these cover.
+priv fn draw_path(mut p: page.Page, id: u32, move path: paint.Path, rule: paint.FillRule, is_stroke: bool, letters: Option<Letters> = .None) {
     let ink: Ink = if is_stroke { p.web.api.drawing.boards.cells[id].pen.stroke } else { p.web.api.drawing.boards.cells[id].pen.fill }
     if ink is .Color(c) && p.web.api.drawing.boards.cells[id].pen.is_plain() {
         let (matrix, color) = (p.web.api.drawing.boards.cells[id].pen.matrix, faded(c, p.web.api.drawing.boards.cells[id].pen.alpha))
@@ -1378,6 +1392,10 @@ priv fn draw_path(mut p: page.Page, id: u32, move path: paint.Path, rule: paint.
     if b.pen.matrix.inverse() is .Some(m) {
         for x in b.rounds() {
             let aside = b.canvas_aside(x)
+            if letters is .Some(t) {
+                b.canvas.save()
+                b.canvas.clip_glyphs(mut p.fonts, t.glyphs, t.size, t.place, t.color, t.outlines)
+            }
             if ink is .Object(o) && p.vm.objs[o.id].kind is .Host { class: PATTERN, .. } {
                 b.fill_pattern(p, o, path, rule, is_stroke, m)
             } else {
@@ -1392,6 +1410,7 @@ priv fn draw_path(mut p: page.Page, id: u32, move path: paint.Path, rule: paint.
                     b.canvas.fill_path(moved_path(path, m), rule, brush)
                 }
             }
+            if letters.is_some() { b.canvas.restore() }
             b.canvas_back(x, move aside)
         }
     }
@@ -1425,7 +1444,7 @@ priv fn brush_of(p: page.Page, ink: Ink, alpha: f32) -> paint.Brush {
             .Radial { x0: v[0], y0: v[1], r0: v[2], x1: v[3], y1: v[4], r1: v[5], squash: 1.0, ramp: move ramp }
         }
         // Theirs start at the right, ours at the top.
-        _ => .Conic { x: v[1], y: v[2], angle: v[0] + TURN / 4.0, ramp: move ramp }
+        _ => .Conic { x: v[1], y: v[2], angle: v[0] + TURN / 4.0, from: 0.0, to: 1.0, ramp: move ramp }
     }
 }
 
@@ -1485,24 +1504,73 @@ priv fn set_pattern_matrix(mut p: page.Page, this: js.Value, a: js.Args) fails {
 priv fn Board.fill_pattern(mut b: Board, p: page.Page, o: js.Object, path: paint.Path, rule: paint.FillRule, is_stroke: bool, back: paint.Matrix) {
     let v = [x.as_num().to_f32() for x in p.vm.objs[o.id].items.slice(3, 9)]
     let place = b.pen.matrix.after(paint.Matrix { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] })
-    let .Host { id, .. } = p.vm.objs[p.vm.objs[o.id].items[0].index()].kind else { return }
-    let tile: view paint.Bitmap = p.web.api.drawing.bitmaps.cells[id]
+    let picture = p.vm.objs[o.id].items[0].as_obj()
+    let .Host { id, .. } = p.vm.objs[picture.id].kind else { return }
+    let tile: view paint.Bitmap = drawing_of(p, picture).bitmaps.cells[id]
     let (across, down) = (p.vm.objs[o.id].items[1] == js.TRUE, p.vm.objs[o.id].items[2] == js.TRUE)
-    b.canvas.save()
-    if !is_stroke { b.canvas.clip_path(path, rule) }
-    b.canvas.transform(place)
-    let r = b.canvas.clip_bounds()
+    let (kx, ky) = (place.a.hypot(place.b), place.c.hypot(place.d))
+    if kx.min(ky) < 0.5 {
+        b.canvas.save()
+        if !is_stroke { b.canvas.clip_path(path, rule) }
+        let seen = b.canvas.clip_bounds()
+        b.canvas.restore()
+        if seen.w / kx * (seen.h / ky) > MOST_LAID {
+            // Many of its pixels are in one of the canvas: as many as show are enough, and what is one wide has any size.
+            let (w, h) = (tile.width.to_f32(), tile.height.to_f32())
+            let to = paint.Rect { x: 0.0, y: 0.0, w: (w * kx).ceil().max(1.0).min(w), h: (h * ky).ceil().max(1.0).min(h) }
+            let small = paint.Canvas.new(to.w.to_u32(), to.h.to_u32())
+            small.draw_bitmap(tile, tile.area_rect(), to, 1.0, false)
+            let (sx, sy) = (if across && to.w == 1.0 { 1.0 / kx } else { w / to.w }, if down && to.h == 1.0 { 1.0 / ky } else { h / to.h })
+            return b.lay_tiles(small.bitmap, place.after(paint.Matrix { a: sx, b: 0.0, c: 0.0, d: sy, e: 0.0, f: 0.0 }), across, down, path, rule, is_stroke, back)
+        }
+    }
+    b.lay_tiles(tile, place, across, down, path, rule, is_stroke, back)
+}
+
+/// How many pixels of a pattern are laid at once.
+priv const MOST_LAID: f32 = 16.0e6
+
+priv fn Board.lay_tiles(mut b: Board, tile: paint.Bitmap, place: paint.Matrix, across: bool, down: bool, path: paint.Path, rule: paint.FillRule, is_stroke: bool, back: paint.Matrix) {
     let (w, h) = (tile.width.to_f32(), tile.height.to_f32())
-    let (x0, y0) = (if across { r.x.floor() } else { 0.0f32 }, if down { r.y.floor() } else { 0.0f32 })
-    let (x1, y1) = (if across { (r.x + r.w).ceil() } else { w }, if down { (r.y + r.h).ceil() } else { h })
-    // shortcut: a pattern so small that this many of its pixels show isn't drawn, average it if sites need it
-    if x1 > x0 && y1 > y0 && (x1 - x0) * (y1 - y0) <= 16.0e6 {
+    let is_flat = (place.a * place.d - place.b * place.c).abs() < 0.1 * place.a.hypot(place.b) * place.c.hypot(place.d)
+    let parts: Vec<paint.Rect> = [b.canvas.clip_bounds()]
+    while parts.try_pop() is .Some(part) {
+        b.canvas.save()
+        b.canvas.clip_rect(part)
+        if !is_stroke { b.canvas.clip_path(path, rule) }
+        b.canvas.transform(place)
+        let r = b.canvas.clip_bounds()
+        // Pixels at the edge look at those next to them.
+        let (x0, x1) = (r.x.floor() - 2.0, (r.x + r.w).ceil() + 2.0)
+        let (y0, y1) = (r.y.floor() - 2.0, (r.y + r.h).ceil() + 2.0)
+        if !across { x0 = x0.max(0.0); x1 = x1.min(w) }
+        if !down { y0 = y0.max(0.0); y1 = y1.min(h) }
+        if r.is_empty() || x1 <= x0 || y1 <= y0 {
+            b.canvas.restore()
+            continue
+        }
+        if (x1 - x0) * (y1 - y0) > MOST_LAID {
+            b.canvas.restore()
+            // shortcut: a pattern that is nearly a line has too many even in a small part, and isn't laid there
+            if is_flat || part.w + part.h < 64.0 { continue }
+            // One half after the other.
+            let half = (part.w.max(part.h) / 2.0).ceil()
+            if part.w > part.h {
+                parts.push(paint.Rect { w: half, ..part })
+                parts.push(paint.Rect { x: part.x + half, w: part.w - half, ..part })
+            } else {
+                parts.push(paint.Rect { h: half, ..part })
+                parts.push(paint.Rect { y: part.y + half, h: part.h - half, ..part })
+            }
+            continue
+        }
         let sheet = tile.tiled(x0.to_i64(), y0.to_i64(), (x1 - x0).to_u32(), (y1 - y0).to_u32())
         let whole = paint.Rect { x: 0.0, y: 0.0, w: x1 - x0, h: y1 - y0 }
         if is_stroke {
             // The outline cuts what it needs out of the sheet.
             b.canvas.restore()
             b.canvas.save()
+            b.canvas.clip_rect(part)
             let cover = paint.Canvas.new(b.canvas.bitmap.width, b.canvas.bitmap.height)
             cover.transform(b.pen.matrix)
             cover.stroke_path(pruned(moved_path(path, back)), b.pen.stroke_style(), .Color(css.BLACK))
@@ -1516,8 +1584,8 @@ priv fn Board.fill_pattern(mut b: Board, p: page.Page, o: js.Object, path: paint
         } else {
             b.canvas.draw_bitmap(sheet, whole, paint.Rect { x: x0, y: y0, ..whole }, b.pen.alpha, !b.pen.smooth)
         }
+        b.canvas.restore()
     }
-    b.canvas.restore()
 }
 
 priv fn paint.Bitmap.area_rect(b: paint.Bitmap) -> paint.Rect { paint.Rect { x: 0.0, y: 0.0, w: b.width.to_f32(), h: b.height.to_f32() } }
@@ -1552,12 +1620,11 @@ priv fn shape_text(mut p: page.Page, id: u32, text: str, back: bool) -> (Vec<fon
     p.fonts.by_words = pen.plain[0] == 0 && pen.plain[3] < 2
     p.fonts.shape_on(1.0, query, size, line, back, mut glyphs)
     p.fonts.by_words = false
+    // As on the page: letters with all their signs count once, and joined ones stay together.
+    if letter != 0.0 || word != 0.0 { for (i, more) in layout.room_between(glyphs, line, letter, word, back) { glyphs[i].advance += more } }
     let width: f32 = 0.0
-    let bytes: [u8] = line
     for g in mut glyphs {
         g.face = p.fonts.seen(g.face)
-        g.advance += letter
-        if g.at.to_u64() < bytes.len() && bytes[g.at.to_u64()] == ' ' { g.advance += word }
         width += g.advance
     }
     (move glyphs, width)
@@ -1587,15 +1654,21 @@ priv fn draw_text(mut p: page.Page, id: u32, text: str, x: f32, y: f32, most: f3
     let left = if pen.align == 4 { x - shown / 2.0 } else if pen.align == 3 || is_end { x - shown } else { x }
     let place = pen.matrix.after(paint.Matrix { a: squeeze, e: left, f: y + baseline_drop(p, pen.baseline, m, pen.size), ..paint.IDENTITY })
     if !is_stroke && pen.fill is .Color(c) { return draw_glyphs(mut p, id, move glyphs, pen, place, c) }
-    let (path, colored, at) = (paint.Path.new(), Vec<font.Glyph>.new(), 0.0f32)
+    let (path, colored, plain, at) = (paint.Path.new(), Vec<font.Glyph>.new(), Vec<font.Glyph>.new(), 0.0f32)
     for g in glyphs {
         // Emoji look as they do, whatever the rest is painted with.
         if paint.colored_box(mut p.fonts, g, pen.size).is_some() { colored.push(font.Glyph { x: at + g.x, advance: 0.0, ..g }) } else {
+            plain.push(font.Glyph { x: at + g.x, advance: 0.0, ..g })
             append_path(mut path, moved_path(p.fonts.outline(g.face, g.id, pen.size), place.after(paint.Matrix { e: at + g.x, f: g.y, ..paint.IDENTITY })))
         }
         at += g.advance
     }
-    draw_path(mut p, id, move path, .NonZero, is_stroke)
+    if is_stroke { draw_path(mut p, id, move path, .NonZero, true) } else {
+        let (outlines, area) = (path.bounds(), paint.Path.new())
+        area.add_rect(outlines.grow(pen.size))
+        let color = if pen.fill is .Object(o) && p.vm.objs[o.id].kind is .Host { class: PATTERN, .. } { css.BLACK } else { brush_of(p, pen.fill, 1.0).mean_on(css.WHITE) }
+        draw_path(mut p, id, move area, .NonZero, false, .Some(Letters { glyphs: move plain, size: pen.size, place, color, outlines }))
+    }
     if !colored.is_empty() { draw_glyphs(mut p, id, move colored, pen, place, css.BLACK) }
 }
 
@@ -1614,6 +1687,8 @@ priv fn draw_glyphs(mut p: page.Page, id: u32, move glyphs: Vec<font.Glyph>, pen
     p.web.api.drawing.boards.cells[id] = move b
 }
 
+priv fn rounded_size(size: (f32, f32)) -> (u32, u32) { (size.0.round().to_u32(), size.1.round().to_u32()) }
+
 priv fn append_path(mut out: paint.Path, more: paint.Path) {
     out.commands.append_copy(more.commands)
     out.points.append_copy(more.points)
@@ -1621,10 +1696,12 @@ priv fn append_path(mut out: paint.Path, more: paint.Path) {
 
 /// The numbers of a TextMetrics: the width, how far the ink reaches from the point to the left, the
 /// right, up and down, the font's ascent and descent, those of the em square, and the hanging, alphabetic
-/// and ideographic baselines.
-priv fn measure_text(mut p: page.Page, id: u32, text: str) -> Vec<f32> {
+/// and ideographic baselines. Nothing while letters are on their way, unless `at_once`.
+priv fn measure_text(mut p: page.Page, id: u32, text: str, at_once: bool) -> Vec<f32> {
     let back = runs_back(mut p, id)
     let (glyphs, width) = shape_text(mut p, id, text, back)
+    // The script waits for the letters and asks again. Measured without them, all that the page shows would count as drawn without, and be placed anew.
+    if !at_once && p.fonts.awaited > 0 && p.now < p.fonts_due() { return [] }
     let pen = p.web.api.drawing.boards.cells[id].pen.clone()
     let m = p.fonts.metrics_on(1.0, pen.query, pen.size)
     let drop = baseline_drop(p, pen.baseline, m, pen.size)
@@ -1653,8 +1730,8 @@ priv fn measure_text(mut p: page.Page, id: u32, text: str) -> Vec<f32> {
 @derive(Copy)
 priv enum Picture { Node(u32), Drawing(u32), Board(u32), Bitmap(u32), Blank(u32, u32), Missing }
 
-/// What `v` is as a picture. `None` if it isn't one.
-priv fn picture_of(mut p: page.Page, v: js.Value) -> Option<Picture> {
+/// What `v` is as a picture. `None` if it isn't one. Who asks for its size only leaves the pixels of an `<img>` in its file.
+priv fn picture_of(mut p: page.Page, v: js.Value, wakes: bool = true) -> Option<Picture> {
     let o = v.obj_or_none()
     if o.is_none() { return .None }
     if !is_here(p, o) {
@@ -1701,7 +1778,7 @@ priv fn picture_of(mut p: page.Page, v: js.Value) -> Option<Picture> {
                 let (w, h) = canvas_size(p, n)
                 return .Some(.Blank(w, h))
             }
-            p.wake_picture(n)
+            if wakes { p.wake_picture(n) }
             let shown = p.images.of(n)
             // The old picture still shows while another one comes, but it is none any more.
             .Some(if p.dom.is_tag(n, .Img) && p.is_loading(n) { .Missing } else if shown.pixels.is_some() { .Node(id) } else if shown.drawing.is_some() { .Drawing(id) } else { .Missing })
@@ -1796,7 +1873,11 @@ priv fn draw_image(mut p: page.Page, id: u32, a: js.Args) fails { js.Throw } {
     let own: Option<paint.Bitmap> = if source is .Blank(_, _) || source is .Board(from) && from == id { picture_copy(mut p, source) } else { .None }
     let drawing: Option<view layout.Drawing> = if source is .Drawing(n) { p.images.of(dom.NodeId { i: n }).drawing } else { .None }
     let room = p.web.api.drawing.boards.cells[id].size
-    let size = if drawing is .Some(d) { d.size(room.0.to_f32(), room.1.to_f32()) } else if own is .Some(x) { (x.width.to_f32(), x.height.to_f32()) } else if picture_at(p, source) is .Some(x) { (x.width.to_f32(), x.height.to_f32()) } else { return }
+    let size = if drawing is .Some(d) { d.size(room.0.to_f32(), room.1.to_f32()) } else if own is .Some(x) { (x.width.to_f32(), x.height.to_f32()) } else if picture_at(p, source) is .Some(x) {
+        // What a file asks for counts in its element, as in Chrome, and no longer in an ImageBitmap.
+        let (w, h) = if source is .Node(_) { x.own_size() } else { (x.width, x.height) }
+        (w.to_f32(), h.to_f32())
+    } else { return }
     let whole = paint.Rect { x: 0.0, y: 0.0, w: size.0, h: size.1 }
     let from = if v.len() < 8 { whole } else { upright(v[0], v[1], v[2], v[3]) }
     let to = if v.len() < 4 { paint.Rect { x: v[0], y: v[1], ..whole } } else if v.len() < 8 { upright(v[0], v[1], v[2], v[3]) } else { upright(v[4], v[5], v[6], v[7]) }
@@ -1825,7 +1906,8 @@ priv fn draw_image(mut p: page.Page, id: u32, a: js.Args) fails { js.Throw } {
         } else if own is .Some(x) {
             b.canvas.draw_bitmap(x, part, target, b.pen.alpha, !b.pen.smooth)
         } else if picture_at(p, source) is .Some(x) {
-            b.canvas.draw_bitmap(x, part, target, b.pen.alpha, !b.pen.smooth)
+            let (dx, dy) = (x.width.to_f32() / size.0, x.height.to_f32() / size.1)
+            b.canvas.draw_bitmap(x, paint.Rect { x: part.x * dx, y: part.y * dy, w: part.w * dx, h: part.h * dy }, target, b.pen.alpha, !b.pen.smooth)
         }
         b.canvas_back(round, move aside)
     }
@@ -1913,8 +1995,8 @@ priv fn canvas_help(mut p: page.Page, f: CanvasHelper, a: js.Args) -> js.Value f
         }
         .MeasureText => {
             let id = this_board(mut p, x)?
-            let text = text_arg(mut p, a, 1)?
-            return p.vm.new_array([js.Value.num(n.to_f64()) for n in measure_text(mut p, id, text)]).value()
+            let (text, at_once) = (text_arg(mut p, a, 1)?, p.vm.arg(a, 2) == js.TRUE)
+            return p.vm.new_array([js.Value.num(n.to_f64()) for n in measure_text(mut p, id, text, at_once)]).value()
         }
         .GetPixels => {
             let id = this_board(mut p, x)?
@@ -1948,8 +2030,8 @@ priv fn canvas_help(mut p: page.Page, f: CanvasHelper, a: js.Args) -> js.Value f
             append_path(mut p.web.api.drawing.paths.cells[into], more)
         }
         .ImageSize => {
-            let source = picture_of(mut p, x) ?? return js.UNDEFINED
-            let (w, h) = if source is .Blank(w, h) { (w, h) } else if source is .Drawing(id) { natural_size(p, dom.NodeId { i: id }) } else if picture_at(p, source) is .Some(b) { (b.width, b.height) } else { (0u32, 0u32) }
+            let source = picture_of(mut p, x, false) ?? return js.UNDEFINED
+            let (w, h) = if source is .Blank(w, h) { (w, h) } else if source is .Drawing(id) { rounded_size(natural_size(p, dom.NodeId { i: id })) } else if picture_at(p, source) is .Some(b) { (b.width, b.height) } else { (0u32, 0u32) }
             return p.vm.new_array([js.Value.int(w.to_u64()), js.Value.int(h.to_u64())]).value()
         }
         .CopyImage => {
@@ -2021,12 +2103,16 @@ priv fn canvas_help(mut p: page.Page, f: CanvasHelper, a: js.Args) -> js.Value f
     js.UNDEFINED
 }
 
+/// Where the number of an ImageBitmap leads to its pixels: with the page that made it.
+priv fn drawing_of(p: page.Page, o: js.Object) -> view Drawing from { p } { p.of_realm(p.vm.objs[o.id].realm).web.api.drawing }
+
 /// Lets go of the pixels of an ImageBitmap, if `o` is one.
 priv fn close_bitmap(mut p: page.Page, o: js.Object) {
-    if p.vm.objs[o.id].kind is .Host { class: BITMAP, id } {
-        p.web.api.drawing.bitmaps.cells[id] = paint.Bitmap.default()
-        let _ = p.web.api.drawing.plain.remove(id)
-    }
+    let .Host { class: BITMAP, id } = p.vm.objs[o.id].kind else { return }
+    let home = go_to(mut p, o)
+    p.web.api.drawing.bitmaps.cells[id] = paint.Bitmap.default()
+    let _ = p.web.api.drawing.plain.remove(id)
+    come_home(mut p, home)
 }
 
 /// An ImageBitmap, and its colours without alpha if a script asked for that.

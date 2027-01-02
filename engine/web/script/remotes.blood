@@ -13,11 +13,11 @@ const { EventTarget, Event, ErrorEvent, MessageEvent, handlers, fire } = $.use('
 const { MessageChannel, pack, receive, transferIn, targetIn, sendAway, portsFrom } = $.use('messages')
 const window = globalThis
 // As in `page/protocol.blood`.
-const PARENT = 0, TOP = 0xFFFF_FFFE, NOBODY = 0xFFFF_FFFC, HANDED = 0x8000_0000, FAR = 0xC000_0000, ELSEWHERE = 0xE000_0000
+const PARENT = 0, OPENER = 0xFFFF_FFFF, TOP = 0xFFFF_FFFE, NOBODY = 0xFFFF_FFFC, HANDED = 0x8000_0000, FAR = 0xC000_0000, ELSEWHERE = 0xE000_0000
 
-const post = (id, message, transfer, target) => {
+const post = (id, message, transfer, target, by) => {
   const { bytes, ports } = pack(message, transfer)
-  sendAway(ports, numbers => $.postTo(id, bytes, target, numbers))
+  sendAway(ports, numbers => $.postTo(id, bytes, target, numbers, by))
 }
 
 const refuse = () => $.fail('SecurityError', `Blocked a frame with origin "${$.origin()}" from accessing a cross-origin frame.`)
@@ -25,7 +25,7 @@ const refuse = () => $.fail('SecurityError', `Blocked a frame with origin "${$.o
 // The traps of a proxy for something of another origin, as the standard has it: everyone may use what is in `own` and the
 // frames that `frame` finds, a few names are `undefined`, and nothing else is there. `count` says how many frames there are.
 const QUIET = ['then', Symbol.toStringTag, Symbol.hasInstance, Symbol.isConcatSpreadable]
-const strange = (own, frame = () => undefined, count = () => 0) => {
+const strange = (own, frame = () => undefined, count = () => 0, lookIn = () => undefined) => {
   const known = { __proto__: null }
   for (const key of ownKeys(own)) {
     const how = described(own, key), shape = { __proto__: null, enumerable: false, configurable: true }
@@ -34,7 +34,7 @@ const strange = (own, frame = () => undefined, count = () => 0) => {
   const find = key => {
     if (known[key]) return known[key]
     const value = frame(key), isPlace = value && key < count()
-    if (!value && !(key === QUIET[0] || typeof key === 'symbol' && QUIET.includes(key))) refuse()
+    if (!value && !(key === QUIET[0] || typeof key === 'symbol' && QUIET.includes(key))) return { __proto__: null, value: (lookIn() ?? refuse())[key], writable: true, enumerable: true, configurable: true }
     return { __proto__: null, value, writable: false, enumerable: !!isPlace, configurable: true }
   }
   return {
@@ -100,18 +100,26 @@ const remote = id => {
     set location(url) { location.href = url },
     close() { $.tendWindow(id, true) },
     get closed() { return !$.hasWindow(id) },
-    focus() { $.tendWindow(id, false) },
+    // Who opened this one stays where it is, as in Chrome: people go on choosing in a list that says each time what was chosen.
+    focus() { if (!isFar) $.tendWindow(id, false) },
     blur() {},
     get frames() { return it },
-    // shortcut: tabs that this page opened show no frames, let the browser tell of those too once a site looks for them
     get length() { return $.frameIn(id) },
-    get top() { return inThisTab ? window.top : it },
+    // A frame can be in the tab of the opener.
+    get top() { const up = own.parent; return up === it ? it : up.top },
     get opener() { return isTab && !isFar && !isCut ? window : null },
-    get parent() { return inThisTab ? windowFrom($.windowAround(id)) : it },
+    get parent() {
+      if (id !== OPENER) return inThisTab ? windowFrom($.windowAround(id)) : it
+      // A frame may have opened this tab. PayPal's window looks for its button in the page around that, which is the one that messages come from.
+      const real = near(), up = real?.parent, around = $.windowAround(id)
+      if (!real || around !== id && $.isAway(up)) return windowFrom(around)
+      return up === real ? it : up
+    },
     postMessage(message, target = undefined, transfer = undefined) {
       need(arguments, 1, 'execute \'postMessage\' on \'Window\'')
-      const to = targetIn(target, transfer)
-      post(id, message, to.transfer, to.origin)
+      // Another page of this process can have this window from us, such as our `top`. The answer is for that one.
+      const [, , by] = $.caller(), to = targetIn(target, transfer)
+      post(id, message, to.transfer, to.origin, by)
     },
   }
   const frame = key => {
@@ -119,13 +127,15 @@ const remote = id => {
     return found === undefined ? undefined : windowFrom(found)
   }
   // The object that scripts knew for a page of this origin in the same frame becomes this one.
-  return it = $.standFor(id, new Proxy($.tabObject(id), inThisTab ? strange(own, frame, () => $.frameIn(id)) : {
+  return it = $.standFor(id, new Proxy($.tabObject(id), inThisTab ? strange(own, frame, () => $.frameIn(id), () => $.lookIn(id) ? $.windowNear(id) : undefined) : {
     get(_, key) {
       const real = near()
       // Whoever opened the tab is this very window, unless somebody cut that.
       if (key === 'opener' && !isFar) return real && !real.opener ? null : own.opener
       if (real && !(key in STAYS)) return real[key]
       if (key in own) return own[key]
+      const inside = frame(key)
+      if (inside) return inside
       // Promises and `Object.prototype.toString` ask for these.
       return key === 'then' || typeof key === 'symbol' || $.windowAddress(id) ? undefined : refuse()
     },
@@ -141,7 +151,7 @@ const remote = id => {
       else refuse()
       return true
     },
-    has: (_, key) => key in own || key in (near() ?? own),
+    has: (_, key) => key in own || key in (near() ?? own) || !!frame(key),
     deleteProperty: (_, key) => delete (near() ?? refuse())[key],
     defineProperty: (_, key, how) => (define(near() ?? refuse(), key, how), true),
     getPrototypeOf: () => null, setPrototypeOf: refuse,
@@ -164,7 +174,7 @@ const start = (worker, url, init, isShared) => {
     url, word(type, ['classic', 'module'], 'WorkerType') === 'module', `${name}`, isShared, word(credentials, ['omit', 'same-origin', 'include'], 'RequestCredentials'), extendedLifetime,
   )
   if (id) workers.set(id, worker)
-  // The policies of the page don't allow it.
+  // The policies of the page don't allow it, or there is nothing at its address.
   else $.later(() => fire(worker, new Event('error', { cancelable: true })))
   return id
 }

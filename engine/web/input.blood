@@ -23,6 +23,8 @@ pub struct Input {
     priv fills: bool = false
     /// What gets the focus from a script shows it: until the user presses the mouse and the page lets that pass, and from the next key on.
     priv by_key: bool
+    /// What has the focus got it from a script with `focusVisible: false`. As in Chrome, no key shows it then.
+    priv hushed: bool = false
     /// `autofocus` had its chance.
     priv autofocused: bool
     pub pressed: f64
@@ -33,6 +35,10 @@ pub struct Input {
     pub owes: u32 = 0
     /// Text that is being selected with the mouse, and what it is counted in.
     priv picking: Picking
+    /// For the middle button of the mouse: `choice_now` as a button or a key went down or when that was last asked, and the hash of what it got from here last, or 0 while
+    /// nothing is selected.
+    priv before: Offered = Offered {}
+    priv offered: u64 = 0
     /// Where the caret wants to be across lines of different lengths, while it moves up and down.
     priv goal: Option<f32>
     /// A place where a line is broken, when the caret is at the end of that and not at the start of the next one.
@@ -41,6 +47,8 @@ pub struct Input {
     priv beside: dom.Point = dom.Point { node: dom.NONE, at: 0 }
     /// The text in `Dom.start` that was pressed. Tab goes on from there, past what comes before it.
     priv start_text: dom.NodeId = dom.NONE
+    /// Whether the mouse was on text as it went down.
+    priv on_text: bool = false
     /// The field or the editor in which a script selected text last, until `MarkedIn` asks.
     priv marked: dom.NodeId = dom.NONE
     /// What draws the text that a person typed into a field which nobody sees, and that field: `find_stages`.
@@ -99,6 +107,8 @@ pub struct Input {
     /// Files from an agent, for the field it named, or from the user for the field that `asks`.
     pub uploads: Vec<page.Upload>
     priv asks: dom.NodeId
+    /// The field in which the mouse selects text.
+    priv picks: dom.NodeId = dom.NONE
     /// What an agent should hear about its last action, and the elements that it was about.
     priv note: str
     pub aims: Vec<dom.NodeId> = []
@@ -231,6 +241,8 @@ pub enum InputHelper {
     FocusFrame
     /// `(iframe, how)`: what `Hook.WindowFocus` says, for the page in a frame.
     PassFocus
+    /// `(back)`: Tab in the page here that has the focus by now.
+    TabThere
     /// Whether the keyboard is in this page or in a frame of it. `(on)` sets that.
     HasFocus
     CanFocus
@@ -238,10 +250,13 @@ pub enum InputHelper {
     FocusTarget
     /// `(element)`: what `element.focus()` is about: itself, or the first thing in its shadow tree.
     FocusInside
+    /// `(element)`: whether it has the focus, or something in its shadow tree.
+    HoldsFocus
     /// `(back)`: where Tab goes.
     NextFocus
     /// Tab begins at an end of the page again.
     ForgetStart
+    Uncovers
     /// `(element)`: whether the user changed what it holds since `change` came last. Asking settles it.
     TakeEdited
     AccessKey
@@ -251,8 +266,6 @@ pub enum InputHelper {
     Reveal
     /// `(element)`: the same for what just got the focus. What was out of sight comes to the middle.
     RevealFocus
-    /// `(element)`: whether it is an editing host with the selection in it.
-    HoldsSelection
     /// `(element, dx, dy, mods)`: the wheel turns over it. Answers whether that did something.
     ScrollFrom
     /// `(element)`: the wheel was pressed over it. Answers whether something scrolls from now on until `endPan()`, by how far `panTo(dx, dy)` says that the
@@ -347,10 +360,14 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
         .Pressed => {
             p.web.input.pressed = p.vm.now
             p.screen.prompt = std.f64.INFINITY
+            p.timings.touched = true
             let is_key = p.vm.arg(a, 0)
-            if !is_key.is_undefined() { p.web.input.by_key = is_key == js.TRUE }
+            if is_key.is_undefined() {
+                let (x, y) = (p.web.input.x, p.web.input.y)
+                p.web.input.on_text = hit_at(mut p, x, y).text.is_some()
+            } else { p.web.input.by_key = is_key == js.TRUE }
             // What has it already shows it now, too.
-            if is_key == js.TRUE { show_focus(mut p, true) }
+            if is_key == js.TRUE && !p.web.input.hushed { show_focus(mut p, true) }
             js.UNDEFINED
         }
         .Tapped => {
@@ -405,7 +422,11 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
         .Common => wrap(mut p, common(p.dom, n, node_of(p, p.vm.arg(a, 1))))
         .IsConnected => js.Value.bool(n.is_some() && p.dom.is_connected(n))
         .IsDisabled => js.Value.bool(is_disabled_at(p.dom, n))
-        .Draggable => wrap(mut p, draggable_at(p, n))
+        .Draggable => {
+            let (is_from_point, x, y) = (p.vm.arg(a, 1).is_num(), number_arg(p, a, 1), number_arg(p, a, 2))
+            if is_from_point && is_on_own_words(mut p, x, y) { return js.NULL }
+            wrap(mut p, draggable_at(p, n, !is_from_point))
+        }
         .LinkAround => {
             let link = link_at(p.dom, n)
             if link.is_none() || !is_live_link(p, link) { js.NULL } else { text_value(mut p, full_url(p, p.dom.href_or_empty(link))) }
@@ -437,6 +458,7 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
         .AskFiles => {
             // Test suites can leave one open.
             if p.web.input.asks.is_some() && !is_followed(p) || !user_is_active(p) { return js.UNDEFINED }
+            use_up_click(mut p)
             let old = std.mem.replace(mut p.web.input.asks, n)
             p.held.retain { x => x != old }
             p.held.push(n)
@@ -449,6 +471,7 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
         }
         .AskChoice => {
             if !takes_choice(p.dom, n) || !user_is_active(p) { return js.NULL }
+            use_up_click(mut p)
             ask_choice(mut p, n)
             text_value(mut p, p.dom.value(n))
         }
@@ -506,7 +529,9 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
         .SetFocus => {
             let v = p.vm.arg(a, 1)
             p.dom.focus_next = if n.is_none() { node_of(p, p.vm.arg(a, 2)) } else { dom.NONE }
-            set_focus(mut p, n, if v.is_undefined() { p.web.input.by_key || takes_keys(p, n) } else { p.vm.to_bool(v) }, p.vm.to_bool(p.vm.arg(a, 3)))
+            let shows = if v.is_undefined() { p.web.input.by_key || takes_keys(p, n) } else { p.vm.to_bool(v) }
+            p.web.input.hushed = !v.is_undefined() && !shows
+            set_focus(mut p, n, shows, p.vm.to_bool(p.vm.arg(a, 3)))
             js.UNDEFINED
         }
         .FocusFrame => {
@@ -524,6 +549,15 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
             js.turn(mut p, realm)
             let f = part_value(mut p, "focus", "windowFocus")
             if (try js.call(mut p, f, js.UNDEFINED, [js.Value.int(how.to_u64())])) is .Err(e) { report_soon(mut p, e.value) }
+            js.turn(mut p, home)
+            js.UNDEFINED
+        }
+        .TabThere => {
+            let home = p.vm.realm
+            while p.around is .Some((realm, _)) { js.turn(mut p, realm) }
+            loop { js.turn(mut p, p.near_child(p.frame_in(p.dom.focus) ?? break) ?? break) }
+            let f = part_value(mut p, "focus", "tab")
+            if (try js.call(mut p, f, js.UNDEFINED, [p.vm.arg(a, 0)])) is .Err(e) { report_soon(mut p, e.value) }
             js.turn(mut p, home)
             js.UNDEFINED
         }
@@ -559,6 +593,7 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
             if inner.is_none() && p.dom.is_tag(n, .Label) && p.dom.labeled(n).is_some() { inner = focus_inside(p, p.dom.labeled(n)) }
             if inner.is_none() { js.UNDEFINED } else { wrap(mut p, inner) }
         }
+        .HoldsFocus => js.Value.bool(n.is_some() && seen_in(p.dom, p.dom.focus, p.dom.root(n)) == n)
         .NextFocus => {
             p.update_layout()
             let to = next_focus(p, p.vm.to_bool(p.vm.arg(a, 0)), p.vm.to_bool(p.vm.arg(a, 1)))
@@ -569,6 +604,9 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
             p.dom.start = dom.NONE
             js.UNDEFINED
         }
+        // Whether `n`, which was pressed, went alone. With what was around it, or as what was around the text that was pressed, it uncovers nothing, as in
+        // Chrome: .work/exp/tmp/lang/frames/tabfrom5.js
+        .Uncovers => js.Value.bool(!p.web.input.on_text && p.dom.nodes[n.i].parent.is_none())
         .TakeEdited => js.Value.bool(take_edited(mut p, n))
         .AccessKey => {
             let key = text_arg(mut p, a, 0)?
@@ -585,14 +623,16 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
             js.UNDEFINED
         }
         .RevealFocus => {
-            // Where many lines can be, the one with the caret is enough.
-            if p.dom.is_tag(n, .Textarea) || is_editable(p, n) && !p.dom.is_text_field(n) { reveal_caret(mut p, n, "needed", "hidden") } else {
+            let (is_field, has_caret) = (p.dom.is_text_field(n), !has_range(p, n))
+            let is_host = !is_field && editing_host(p, n) == n
+            // Where many lines can be, the one with the caret is enough, and of an editor what is selected.
+            if is_host && !has_caret { reveal_change(mut p, n) } else if has_caret && (is_host || p.dom.is_tag(n, .Textarea)) { reveal_caret(mut p, n, "needed", "hidden") } else {
                 scroll_into_view(mut p, n, "needed", "hidden", .Styled)
-                if can_type(p, n) { reveal_in_field(mut p, n) }
+                // As in Chrome a text of which something is selected stays where it is: at its start, where Tab selects all of it.
+                if is_field && has_caret && can_type(p, n) { reveal_in_field(mut p, n) }
             }
             js.UNDEFINED
         }
-        .HoldsSelection => js.Value.bool(is_editable(p, n) && has_selection_in(p, n))
         .ScrollFrom => js.Value.bool(roll(mut p, n, number_arg(p, a, 1), number_arg(p, a, 2), number_arg(p, a, 3).to_u8()))
         .StartPan => js.Value.bool(start_pan(mut p, n))
         .PanTo => {
@@ -607,7 +647,7 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
             p.out.push(.DroppedAbove(text_arg(mut p, a, 0)?))
             js.UNDEFINED
         }
-        .PullAlong => js.Value.bool(pull_along(mut p, n, number_arg(p, a, 1), number_arg(p, a, 2), number_arg(p, a, 3), if a.len > 4 { number_arg(p, a, 4) } else { 0.0 }))
+        .PullAlong => js.Value.bool(pull_along(mut p, n, number_arg(p, a, 1), number_arg(p, a, 2), if a.len > 3 { number_arg(p, a, 3) } else { 0.0 }))
         .Wheeled => {
             if p.opening.kind is .Frame { p.out.push(.Wheeled(p.vm.to_bool(p.vm.arg(a, 0)))) }
             js.UNDEFINED
@@ -775,13 +815,13 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
 priv fn tell_changes(mut p: page.Page) { if (try changed(mut p)) is .Err(e) { report_soon(mut p, e.value) } }
 
 /// Whether the user did something a moment ago. Scripts may open tabs and use the clipboard only then.
-/// What they do in a page counts for the frames of the same website in it, too.
-pub fn user_is_active(p: page.Page) -> bool {
+/// What they do in a page counts for the frames of the same website in it, too, or only what they did there after `since`.
+pub fn user_is_active(p: page.Page, since: f64 = std.f64.NEG_INFINITY) -> bool {
     let last = p.web.input.pressed
     let up = p.around
     while up is .Some((realm, _)) {
         let outer: view page.Page = p.of_realm(realm)
-        last = last.max(outer.web.input.pressed)
+        if outer.web.input.pressed > since { last = last.max(outer.web.input.pressed) }
         up = outer.around
     }
     p.vm.now - last < ACTIVE
@@ -823,7 +863,7 @@ pub fn run_hook(mut p: page.Page, h: Hook, args: [js.Value]) -> js.Outcome {
 priv fn hook(mut p: page.Page, h: Hook) -> js.Value {
     let i = Hook.index(h)
     if p.web.hooks[i].is_undefined() {
-        let part = match h { .Mouse | .Files | .Wheel | .Key | .Paste | .Compose | .MouseTaken => "input", .ChildFocus | .WindowFocus => "focus", .FullScreen => "fullscreen", .Film => "media", .PortPosted => "messages", .Act => "act", .Drive => "driver", .Picked | .Chosen | .Login => "forms", .Told => "odin", .ToldBytes => "odin", .Service => "service", .Reveals => "transitions", .Posted | .WorkerEnded | .WorkerThrew => "remotes", _ => { return js.UNDEFINED } }
+        let part = match h { .Mouse | .Files | .Wheel | .Key | .Paste | .Compose | .MouseTaken => "input", .ChildFocus | .WindowFocus => "focus", .FullScreen => "fullscreen", .Film => "media", .PortPosted => "messages", .Act => "act", .Drive => "driver", .Guest => "guest", .Picked | .Chosen | .Login => "forms", .Told => "odin", .ToldBytes => "odin", .Service => "service", .Reveals => "transitions", .Posted | .WorkerEnded | .WorkerThrew => "remotes", _ => { return js.UNDEFINED } }
         if find_part(part) is .Some(k) { let _ = use_part(mut p, k) }
     }
     p.web.hooks[i]
@@ -866,11 +906,13 @@ fn said_by(x: page.Pen) -> [(str, f64); 3] { [("pressure", x.pressure.to_f64()),
 
 /// Tells scripts what the user did, and does what follows from it. `None` for any other message.
 pub fn user_did(mut p: page.Page, m: page.In) -> Option<js.Outcome> {
+    if m is .Mouse(page.Mouse { kind: .Down, .. }) | .Key(page.KeyPress { down: true, repeat: false, .. }) { p.web.input.before = choice_now(p) }
     .Some(match m {
         .Mouse(e) => {
             let kind = page.MouseKind.index(e.kind)
-            // From what is behind the glass to the screen.
-            let (far_x, far_y) = if p.opening.kind == .Frame { (e.far_x, e.far_y) } else { (p.view.left - p.phone.at.0, p.view.top - p.phone.at.1) }
+            // From what is behind the glass to the screen, which page zoom doesn't make larger. In Chrome, too: `site/js/places`.
+            let (v, more) = (p.view, p.view.zoom - 1.0)
+            let (far_x, far_y) = if p.opening.kind == .Frame { (e.far_x, e.far_y) } else { (e.x * more + v.left + v.inset_x - p.phone.at.0, e.y * more + v.top + v.inset_y - p.phone.at.1) }
             p.web.input.by_finger = e.finger != 0
             if e.finger == 0 { p.web.input.moved = p.vm.now }
             p.web.input.pen = e.pen
@@ -946,6 +988,10 @@ pub fn user_did(mut p: page.Page, m: page.In) -> Option<js.Outcome> {
             let v = text_value(mut p, value.clone())
             run_hook(mut p, .Chosen, [v, js.Value.bool(done)])
         }
+        .HangRoom { above, below } => {
+            hang_menu(mut p, above, below)
+            return .Some(.Done(js.UNDEFINED))
+        }
         .Login { name, password } => {
             let all = login_texts(mut p, name, password)
             run_hook(mut p, .Login, [all])
@@ -1007,10 +1053,10 @@ pub fn user_did(mut p: page.Page, m: page.In) -> Option<js.Outcome> {
             let found = p.vm.new_array(move list).value()
             run_hook(mut p, .Locks, [js.Value.int(id.to_u64()), js.UNDEFINED, found])
         }
-        .ChildFocus { id, to } => {
+        .ChildFocus { id, to, from } => {
             let n = p.node_of_child(id) ?? return .None
             let frame = wrap(mut p, n)
-            run_hook(mut p, .ChildFocus, [frame, js.Value.int(page.FocusMove.index(to))])
+            run_hook(mut p, .ChildFocus, [frame, js.Value.int(page.FocusMove.index(to)), js.UNDEFINED, js.Value.int(from.to_u64())])
         }
         .ChildCaret { id, at } => {
             p.web.input.child_caret = if at is .Some(at) { .Some((id, at)) } else { .None }
@@ -1072,6 +1118,10 @@ pub fn user_did(mut p: page.Page, m: page.In) -> Option<js.Outcome> {
         .Do { id, command: .Drive { name, params } } => {
             let (what, text) = (text_value(mut p, name.clone()), text_value(mut p, params.clone()))
             run_hook(mut p, .Drive, [js.Value.int(id.to_u64()), what, text])
+        }
+        .Do { id, command: .Guest { who, name, params } } => {
+            let (what, text) = (text_value(mut p, name.clone()), text_value(mut p, params.clone()))
+            run_hook(mut p, .Guest, [js.Value.int(id.to_u64()), js.Value.int(who.to_u64()), what, text])
         }
         .Focused(on) => {
             p.real_focused = on
@@ -1192,11 +1242,17 @@ priv fn is_link(d: dom.Dom, n: dom.NodeId) -> bool {
 /// Whether `n` leads somewhere. In a text that the user can change, a link is only a part of that.
 priv fn is_live_link(p: page.Page, n: dom.NodeId) -> bool { is_link(p.dom, n) && !is_editable(p, n) }
 
-/// What comes along when `n` is dragged. A finger that goes over links and pictures scrolls instead.
-priv fn draggable_at(p: page.Page, n: dom.NodeId) -> dom.NodeId {
+/// Whether a point of the view is on a word of an editor or a text area. Pulling there selects, also in something draggable. Beside the words, and in a field of one line,
+/// that comes along, as in Chrome: tools/lang-libtest/fielddrag.html.
+priv fn is_on_own_words(mut p: page.Page, x: f32, y: f32) -> bool {
+    let h = hit_at(mut p, x, y)
+    h.on_word && (is_editable(p, h.node) || p.dom.is_tag(h.node, .Textarea) && !p.dom.value(h.node).is_empty())
+}
+
+/// What comes along when `n` is dragged, or nothing for what `stops_at_text` and is in a field or an editor. A finger that goes over links and pictures scrolls instead.
+priv fn draggable_at(p: page.Page, n: dom.NodeId, stops_at_text: bool) -> dom.NodeId {
     for x in chain(p.dom, n) {
-        // Inside a field or an editor, moving the mouse selects text.
-        if p.dom.is_text_field(x) || is_editing_host(p, x) { break }
+        if stops_at_text && (p.dom.is_text_field(x) || is_editing_host(p, x)) { break }
         // What the style says counts for more than the attribute.
         let word = match p.css.word_of(p.css.style(x), .UserDrag) { "element" => "true", "none" => "false", _ => p.dom.attr_or_empty(x, "draggable").ascii_lower_str() }
         if word == "true" || word != "false" && !p.view.touch && (p.dom.is_tag(x, .Img) || p.dom.is_tag(x, .A) && is_live_link(p, x)) { return x }
@@ -1418,7 +1474,8 @@ priv fn show_menu(mut p: page.Page, n: dom.NodeId, x: f32, y: f32) {
         if address.starts_with("http") { film = address }
     }
     let is_sound = film != "" && p.dom.is_tag(player, .Audio)
-    let editable = p.dom.is_text_field(n) || is_editable(p, n)
+    let is_editor = is_editable(p, n) && !p.dom.is_text_field(n)
+    let editable = is_editor || p.dom.is_text_field(n)
     let wrong = if editable { take_wrong(mut p, x, y) } else { "" }
     if !editable && link.is_none() { take_word(mut p, n, x, y) }
     let at = p.on_glass(paint.Rect { x, y, w: 0.0, h: 0.0 })
@@ -1428,6 +1485,8 @@ priv fn show_menu(mut p: page.Page, n: dom.NodeId, x: f32, y: f32) {
         x: at.x, y: at.y, link: if link.is_some() { full_url(p, p.dom.href_or_empty(link)) } else { "" }, image, film,
         little: p.films.picked.is_some(), selected: selected_text(mut p),
         canvas, editable, wrong, is_sound,
+        // An editor may have steps of its own, which only its script knows.
+        undo: is_editor || editable && undo_target(p, false).is_some(), redo: is_editor || editable && undo_target(p, true).is_some(), rich: is_editor && !is_plain_only(p.dom, n),
     }))
 }
 
@@ -1623,7 +1682,7 @@ priv fn set_focus(mut p: page.Page, n: dom.NodeId, visible: bool, by_press: bool
 }
 
 priv fn has_selection_in(p: page.Page, n: dom.NodeId) -> bool {
-    if selected(p) is .Some(s) { p.dom.is_inside(s.from.node, n) && p.dom.is_inside(s.to.node, n) } else { false }
+    if selected(p) is .Some(s) { selected_host(p) == n || p.dom.is_inside(s.from.node, n) && p.dom.is_inside(s.to.node, n) } else { false }
 }
 
 /// The first element that asked for the focus with `autofocus` and can have it. Only the first time that
@@ -1688,11 +1747,12 @@ priv fn is_scroller(p: page.Page, n: dom.NodeId) -> bool {
     across && all_x >= width + 1.0 || down && all_y >= height + 1.0
 }
 
-/// Whether `contenteditable` starts at `n`.
+/// Whether `contenteditable` starts at `n`. If all of a page can be edited its body stands for it, as in Chrome (site/lang/pickfield/bodyfocus.html).
 priv fn is_editing_host(p: page.Page, n: dom.NodeId) -> bool {
     if !is_editable(p, n) { return false }
-    let around = p.dom.parent_element(n)
-    around.is_none() || !is_editable(p, around)
+    let (around, body) = (p.dom.parent_element(n), p.dom.body())
+    if n == p.dom.html() && body.is_some() { return !is_editable(p, body) }
+    n == body || around.is_none() || !is_editable(p, around)
 }
 
 /// What gets the focus when the user clicks on `n`. A box that only scrolls doesn't.
@@ -1869,7 +1929,7 @@ priv fn access_key(d: dom.Dom, key: str) -> dom.NodeId {
 
 // --- Scrolling ----------------------------------------------------------------------------------
 
-/// Whether the user can scroll what is inside `n`, along one axis.
+/// Whether the user can scroll what is inside `n`, along one axis. A field with a line that is too long for it goes to the sides.
 pub fn user_scrolls(p: page.Page, n: dom.NodeId, across: bool) -> bool {
     let is_page = is_page_scroller(p.dom, n)
     let s: view css.Style = p.css.style(if is_page { p.dom.html() } else { n })
@@ -1881,17 +1941,17 @@ pub fn user_scrolls(p: page.Page, n: dom.NodeId, across: bool) -> bool {
         // As in Chrome nothing moves behind what fills the screen, by the wheel or by keys.
         return !p.view.still && !(how is .Hidden | .Clip) && !p.dom.is_on_top(p.dom.full())
     }
-    how is .Auto | .Scroll && !layout.speaks_for_page(p.dom, p.css, n) || p.dom.is_tag(n, .Textarea)
+    how is .Auto | .Scroll && !layout.speaks_for_page(p.dom, p.css, n) || p.dom.is_tag(n, .Textarea) || across && p.dom.is_text_field(n)
 }
 
 /// Whether the user can scroll the page sideways if there is something.
 pub fn page_scrolls_across(p: page.Page) -> bool { user_scrolls(p, page_scroller(p.dom), true) }
 
 /// Whether the wheel is still with something around `n` that it scrolls. Then it stays there, also at the end of that and when
-/// something else comes under the mouse.
+/// something else comes under the mouse. Each turn of a test suite stands for itself, as in Chrome (site/js/wheels/driven.js).
 priv fn is_rolling(p: page.Page, n: dom.NodeId) -> bool {
     let (node, until) = p.web.input.rolling
-    p.vm.now < until && can_glide(p) && node.is_some() && (node == page_scroller(p.dom) || chain(p.dom, n).contains(node))
+    p.vm.now < until && p.opening.driven.is_none() && can_glide(p) && node.is_some() && (node == page_scroller(p.dom) || chain(p.dom, n).contains(node))
 }
 
 /// The wheel turns over `n`. Answers whether that is all that anything does with it.
@@ -1912,30 +1972,37 @@ priv fn gives_way(p: page.Page, held: dom.NodeId) -> bool {
     p.view.mac && !(p.opening.kind is .Frame) && (held.is_none() || held == page) && user_scrolls(p, page, false) && p.css.scrollings[p.css.style(p.dom.html()).scrolling].past_y != .None
 }
 
-/// Scrolls what is around `n` towards a point that is beyond it or in its last `edge` pixels. Answers whether something moved. `frames`: how many of them
+/// Scrolls what is around `n` towards a point that is beyond it or in its last 20 pixels. Answers whether something moved. `frames`: how many of them
 /// this is for while text is selected, or 0 for something that is dragged.
-priv fn pull_along(mut p: page.Page, n: dom.NodeId, x: f32, y: f32, edge: f32, frames: f32) -> bool {
+priv fn pull_along(mut p: page.Page, n: dom.NodeId, x: f32, y: f32, frames: f32) -> bool {
+    // Who only clicks near the edge has nothing selected yet.
+    if frames > 0.0 && !has_range(p, n) { return false }
     p.update_layout()
     let page = page_scroller(p.dom)
     let around: Vec<dom.NodeId> = [el for el in chain(p.dom, n) if el != page && (user_scrolls(p, el, false) || user_scrolls(p, el, true))]
     around.push(page)
     for el in around {
-        let r = p.shows()
+        let (at, r) = ((x, y), p.shows())
+        let port = r
         if el != page {
             let (left, top) = scroll_of(p.dom, p.dom.html())
-            r = bounds(mut p, el)
-            r = paint.Rect { x: r.x - left, y: r.y - top, ..r }
+            at = (x + left, y + top)
+            port = opening(p, el)
+            r = if p.dom.is_tag(el, .Input) { port } else { bounds(mut p, el) }
         }
-        let (dx, dy) = (beyond(x, r.x, r.x + r.w, edge, frames), beyond(y, r.y, r.y + r.h, edge, frames))
+        let (dx, dy) = (beyond(at.0, (r.x, r.x + r.w), (port.x, port.x + port.w), frames), beyond(at.1, (r.y, r.y + r.h), (port.y, port.y + port.h), frames))
         if (dx != 0.0 || dy != 0.0) && scroll_from(mut p, el, dx, dy, .Pull, el).is_some() { return true }
     }
     false
 }
 
-/// How far to go for a point beyond a stretch, of which the last pixels don't count. As in Chrome text goes along by that and 21 pixels in each frame.
-priv fn beyond(at: f32, from: f32, to: f32, edge: f32, frames: f32) -> f32 {
-    let (least, more, times) = if frames > 0.0 { (0.0f32, 21.0f32, frames) } else { (10.0f32, 0.0f32, 1.0f32) }
-    if at < from + edge { ((at - from).min(-least) - more) * times } else if at > to - edge { ((at - to).max(least) + more) * times } else { 0.0 }
+/// How far to go for a point beyond a box or in its last pixels. As in Chrome text goes along by how far that is from its content, which begins behind
+/// the border, and 20 pixels in each frame: tools/lang-hv-pulledge.js.
+priv fn beyond(at: f32, box: (f32, f32), port: (f32, f32), frames: f32) -> f32 {
+    let (is_before, is_behind) = (at < box.0 + 20.0, at > box.1 - 20.0)
+    if frames == 0.0 { return if is_before { (at - box.0).min(-10.0) } else if is_behind { (at - box.1).max(10.0) } else { 0.0 } }
+    // The last pixel is one before the end.
+    frames * if is_before { at - port.0 - 20.0 } else if is_behind { at - port.1 + 21.0 } else { 0.0 }
 }
 
 /// Scrolls the nearest thing around `n` that can go that way, for each axis alone, or only `held`, and answers which. The distance is
@@ -2054,7 +2121,7 @@ priv fn scroll_by_key(mut p: page.Page, n: dom.NodeId, key: str, mods: u8) {
 
 // --- The keyboard -------------------------------------------------------------------------------
 
-/// `KeyboardEvent.keyCode`. Scripts from before `key` compare it with the numbers of a US keyboard.
+/// `KeyboardEvent.keyCode`. Scripts from before `key` compare it with the numbers of a US keyboard. The keys that only others have: site/js/keys/lay.
 priv fn key_code(key: str, code: str) -> u64 {
     // An input method took it.
     if key == "Process" { return 229 }
@@ -2073,6 +2140,8 @@ priv fn key_code(key: str, code: str) -> u64 {
         "Pause" => 19
         "CapsLock" => 20
         "Escape" => 27
+        "Convert" => 28
+        "NonConvert" => 29
         " " => 32
         "PageUp" => 33
         "PageDown" => 34
@@ -2089,23 +2158,27 @@ priv fn key_code(key: str, code: str) -> u64 {
         "NumLock" => 144
         "ScrollLock" => 145
         "AltGraph" => 225
+        "ZenkakuHankaku" | "KanjiMode" => 244
         _ => match code {
+            "CapsLock" => 20
             "NumpadMultiply" => 106
             "NumpadAdd" => 107
             "NumpadSubtract" => 109
-            "NumpadDecimal" => 110
+            "NumpadDecimal" => if key == "," { 108 } else { 110 }
+            "NumpadComma" => 110
             "NumpadDivide" => 111
             "Semicolon" => 186
-            "Equal" => 187
+            "Equal" | "NumpadEqual" => 187
             "Comma" => 188
             "Minus" => 189
             "Period" => 190
             "Slash" => 191
             "Backquote" => 192
             "BracketLeft" => 219
-            "Backslash" => 220
+            "Backslash" | "IntlBackslash" | "IntlYen" => 220
             "BracketRight" => 221
             "Quote" => 222
+            "IntlRo" => 226
             _ => {
                 let b: [u8] = key
                 if b.len() == 1 && std.text.is_ascii_alnum(b[0]) { std.text.ascii_upper(b[0]).to_u64() } else { 0 }

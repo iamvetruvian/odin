@@ -126,7 +126,7 @@ priv fn did(mut p: page.Page, mut hand: Hand, verb: str, rest: str) -> str {
             point_at(mut p, mut hand, words[1])
             if words[0] == "lost" { hand.held = 0 }
             let kind: page.MouseKind = match words[0] { "down" => .Down, "up" => .Up, _ => .Move }
-            use_mouse(mut p, mut hand, kind, 0, 1, mods_of(words))
+            use_mouse(mut p, mut hand, kind, if words.contains("middle") { 1 } else { 0 }, 1, mods_of(words))
         }
         "right" | "middle" => {
             point_at(mut p, mut hand, words[0])
@@ -159,7 +159,9 @@ priv fn point_at(mut p: page.Page, mut hand: Hand, place: str) {
 
 /// `click a 1 Shift`, `mouse up a Control`
 priv fn mods_of(words: Vec<str>) -> u8 {
-    if words.len() < 3 { 0 } else { match words[2] { "Shift" => page.SHIFT, "Control" => page.CONTROL, "Alt" => page.ALT, _ => 0 } }
+    let mods: u8 = 0
+    if words.len() > 2 { for w in words[2].split("+") { mods |= match w { "Shift" => page.SHIFT, "Control" => page.CONTROL, "Alt" => page.ALT, _ => 0 } } }
+    mods
 }
 
 priv fn use_mouse(mut p: page.Page, mut hand: Hand, kind: page.MouseKind, button: u8, clicks: u8, mods: u8) {
@@ -223,6 +225,8 @@ priv fn command(text: str) -> page.Command {
 priv fn told(mut p: page.Page) -> str {
     let all: Vec<str> = []
     for m in std.mem.take(mut p.out) {
+        // It comes once, with whatever somebody does there first.
+        if m is .Wrote { continue }
         all.push(match m {
             .Navigate(n) => "${n.method} ${n.url}${if n.new_window { " in a new window" } else if n.new_tab { " in a new tab" } else { "" }}${if n.behind { " behind this one" } else { "" }}${if n.download is .Some(name) { " as a file $name" } else { "" }}${if n.body.is_empty() { "" } else { " ${n.content_type}: ${std.text.from_utf8_lossy(n.body)}" }}"
             .Copy(clip) => "copy ${clip.text}${if clip.html == "" { "" } else { " ; ${clip.html}" }}"
@@ -235,7 +239,7 @@ priv fn told(mut p: page.Page) -> str {
             .DroppedAbove(text) => "dropped above: $text"
             .Drags(.Some(d)) => "drags ${d.text} ; ${d.html} ; ${d.url} ; ${d.name}${if d.area.width < 1.0 || d.area.height < 1.0 || d.area.x >= 0.0 || d.area.y >= 0.0 { " but not under the mouse" } else { "" }}"
             .Drags(.None) => "drags no more"
-            .Menu(m) => "menu ${m.selected}${if m.editable { " to edit" } else { "" }}"
+            .Menu(m) => "menu ${m.selected}${if m.editable { " to edit" } else { "" }}${if m.undo { " undo" } else { "" }}${if m.redo { " redo" } else { "" }}${if m.rich { " rich" } else { "" }}"
             .Cursor { look, own, at } => "cursor ${css.Cursor.name(look.to_u64())}${if own.across == 0 { "" } else { ", as a picture ${own.across} wide with ${own.pixels.len()} pixels that points at ${at.0} ${at.1}" }}"
             .History { url, .. } => "history $url"
             _ => "something else"

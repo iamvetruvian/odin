@@ -4,7 +4,7 @@ namespace web
 /// `devices` between them, since the page can be another one by the next tick: `{ sources, cancel, last }`, with the sources by
 /// their names, what lets go of everything that is held, and the last press of a button. `$.use('actions')` has:
 /// - `plan(devices, actions)`: checks them, and gives `{ devices, ticks }`.
-/// - `play(devices, tick)`: does one tick, and gives a promise for the devices.
+/// - `play(devices, tick, goesOn)`: does one tick, and gives a promise for the devices. `goesOn`: others follow at once.
 /// - `release(devices)`: the ticks that let go of everything.
 /// - `settle(devices, lost)`: the devices after a tick that nobody answered, if there was one.
 /// - `strike(keyboard, character, isDown)` and `keyboard()`.
@@ -39,14 +39,15 @@ const note = (board, raw, name, isDown) => {
   else delete board.pressed[raw]
 }
 
-const strike = (board, raw, isDown) => {
-  const { name, code, typed } = $.rawKey(raw, board.shift)
+// `asNamed`: with Shift, too, a page hears the key as the suite named it, and only letters come out as others.
+const strike = (board, raw, isDown, asNamed) => {
+  const { name, code, typed } = $.rawKey(raw, board.shift, asNamed)
   const wasDown = board.pressed[raw] === true
   if (!isDown && !wasDown) return
   note(board, raw, name, isDown)
   const mods = modsOf(board), isCommand = mods & (CONTROL | ALT | META)
   key(isDown, name, code, isDown && !isCommand ? typed : '', mods, wasDown && isDown)
-  if (isDown && mods & (CONTROL | META) && (name === 'v' || name === 'V')) paste(...$.copied())
+  if (isDown && mods & (CONTROL | META) && (name === 'v' || name === 'V')) paste(...$.copied(board.shift))
 }
 
 // --- What a suite may ask for
@@ -171,7 +172,11 @@ const plan = (devices, actions) => {
 // The point of the view that an action means.
 const pointOf = (source, { origin, x, y }) => {
   if (origin === 'pointer') return within(source.x + x, source.y + y)
-  if (origin === 'viewport') return within(x, y)
+  if (origin === 'viewport') {
+    // A place of the page, where no open list of a field is in the way.
+    $.closeMenu()
+    return within(x, y)
+  }
   // Classic WebDriver has one way to name an element here, and BiDi another.
   const el = nodeOf(origin[ELEMENT] ?? origin.element.sharedId)
   let middle = $.middleOf(el)
@@ -222,8 +227,8 @@ const moveTo = (devices, source, action, x, y) => {
 const doers = {
   __proto__: null,
   pause() {},
-  keyDown: (devices, source, { value }) => strike(source, value, true),
-  keyUp: (devices, source, { value }) => strike(source, value, false),
+  keyDown: (devices, source, { value }) => strike(source, value, true, true),
+  keyUp: (devices, source, { value }) => strike(source, value, false, true),
   pointerDown(devices, source, action) {
     const { button } = action, bit = HELD[button] ?? 0
     if (source.held & bit) return
@@ -290,12 +295,13 @@ const forget = (devices, { id, type, value, button }) => {
   devices.cancel = left
 }
 
-const play = async (devices, tick) => {
-  let ms = 0
+const play = async (devices, tick, goesOn) => {
+  let ms = 0, isWheel = false
   for (let i = 0; i < tick.length; i++) if (tick[i].duration > ms) ms = tick[i].duration
   const began = $.now(), slow = new List
   for (let i = 0; i < tick.length; i++) {
     const action = tick[i]
+    if (action.type === 'scroll') isWheel = true
     const rest = doers[action.type](devices, devices.sources[action.id], action, action.duration ?? ms)
     if (typeof rest === 'function') slow.push({ rest, ms: action.duration ?? ms })
     if (action.type === 'keyDown' || action.type === 'pointerDown') devices.cancel[devices.cancel.length] = { ...action, type: action.type === 'keyDown' ? 'keyUp' : 'pointerUp' }
@@ -312,7 +318,8 @@ const play = async (devices, tick) => {
     if (isDone) break
   }
   await wait(Math.max(0, ms - ($.now() - began)))
-  await rest()
+  // A page that moves all the time always wants a frame. Between two letters it needs none, and what a suite points at may have moved by then.
+  await (goesOn && !isWheel ? wait(0) : rest())
   return devices
 }
 
@@ -350,7 +357,7 @@ $.part({ plan, play, release, settle, strike, keyboard, wait, rest })
 /// stays there the right button, and one that goes further scrolls, where nobody prevents that. Several scroll and zoom.
 pub const SOURCE_TOUCH: str = r##"
 const { List, Math, Number, Object, TypeError, Symbol, define, need, KEY, illegal } = $.use('base')
-const { fire, EventTarget } = $.use('events')
+const { fire } = $.use('events')
 const { tell, tap, stay, slide } = $.use('input')
 const { commit } = $.use('focus')
 const MOVE = 0, DOWN = 1, UP = 2, GONE = 3, LEFT = 0
@@ -366,7 +373,7 @@ class Touch {
   constructor(init) {
     need(arguments, 1, 'construct \'Touch\'')
     for (const name of ['identifier', 'target']) if (init?.[name] === undefined) throw new TypeError(`Failed to construct 'Touch': Failed to read the '${name}' property from 'TouchInit': Required member is undefined.`)
-    if (!(init.target instanceof EventTarget)) throw new TypeError('Failed to construct \'Touch\': Failed to read the \'target\' property from \'TouchInit\': Failed to convert value to \'EventTarget\'.')
+    if (!$.isTarget(init.target)) throw new TypeError('Failed to construct \'Touch\': Failed to read the \'target\' property from \'TouchInit\': Failed to convert value to \'EventTarget\'.')
     this.#about = { identifier: init.identifier | 0, target: init.target }
     for (const name of NUMBERS) this.#about[name] = Number(init[name] ?? 0)
   }
@@ -489,7 +496,7 @@ const down = ({ pointerId, x, y, outX = x, outY = y, at = $.now(), meant }, abou
   // What it stops it holds, and that is no tap. Neither are several fingers.
   const caught = $.catchScroll(), target = $.hit(meant?.[0] ?? x, meant?.[1] ?? y), isAlone = !fingers.length
   // Beside the choices of a select it only puts them away, as the mouse does.
-  if ($.menuOwner() && $.menuRow(target) < 0 && $.use('menu').mouse(DOWN, target)) return
+  if ($.menuOwner() && $.menuRow(target) === -1 && $.use('menu').mouse(DOWN, target)) return
   const finger = {
     id: pointerId, target, x, y, meant, outX, outY, from: { x, y }, way: new List({ at, x: outX, y: outY }), about, mods, isDown: true, isFirst: isAlone, isTap: isAlone,
     clicks: caught ? 0 : clicks,

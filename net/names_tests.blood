@@ -34,10 +34,16 @@ test "whoever has the addresses for IPv4 goes on when the others take long, and 
             for now in [t + SECOND, t + 60 * SECOND] { assert next(net, "a.example", now) == "2001:db8::7 192.0.2.7" }
             assert next(net, "a.example", t + 61 * SECOND) == "ask"
 
-            // On another network there may be another one.
+            // A VPN can change the way out and the answer without changing any IPv4 address.
+            let network = Network {}
+            let home = std.sys.Ipv6Addr { hi: 0x2001_0DB8_0020_0000, lo: 2 }
+            network.note(net, SECOND, .None, .Some(home))
+            let old = there(net, site, site)
             learns(net, "a.example", t + 61 * SECOND, [], .Some(.Ok(both.to_vec())), t + 61 * SECOND)
-            std.sync.Shared.with_mutex(net.state, { mut s => s.network = " on 2" })
-            assert next(net, "a.example", t + 62 * SECOND) == "ask"
+            network.note(net, SECOND, .None, .Some(home))
+            assert net.is_current(old) && next(net, "a.example", t + 62 * SECOND) == "2001:db8::7 192.0.2.7"
+            network.note(net, SECOND, .None, .Some(std.sys.Ipv6Addr { hi: 0x2001_0DB8_0030_0000, lo: 2 }))
+            assert !net.is_current(old) && next(net, "a.example", t + 62 * SECOND) == "ask"
             // One that is remembered and doesn't answer is looked up once more, one that came just now isn't.
             learns(net, "a.example", t + 62 * SECOND, [], .Some(.Ok(both.to_vec())), t + 62 * SECOND)
             assert net.forget_host("a.example", true, t + 63 * SECOND) && next(net, "a.example", t + 63 * SECOND) == "ask"
@@ -170,6 +176,40 @@ test "a remembered address is used, but not by a page that may not go there" {
             assert count(seen) == before
         }
     }
+}
+
+test "reloading by hand forgets just the address of that page" {
+    provide { std.sys.Host, std.os.Libc, odin.Win32, Names, std.tasks.PoolTasks } {
+        assert online { net, mut l, site, _ =>
+            let _ = open(net, mut l, 1, "$site/")
+            // Stop before dialling so that we can see what the next lookup would do.
+            net.hinder([Hurdle { part: ".example", late: .None }])
+            let t = std.sys.Clock.now()
+            for host in ["a.example", "b.example"] {
+                assert next(net, host, t) == "ask"
+                learns(net, host, t, [], .Some(.Ok(["192.0.2.5"])), t)
+            }
+            for (from, reload, want) in [(Option<u32>.None, false, "192.0.2.5"), (.Some(1), true, "192.0.2.5"), (.None, true, "ask")] {
+                net.navigate(2, from, page.Navigation { reload, ..trip("https://a.example/") })
+                assert finish(net, mut l, 2, 0).failed.contains(HINDERED)
+                assert next(net, "a.example", t) == want && next(net, "b.example", t) == "192.0.2.5"
+            }
+            // A question still waiting for its answer is shared as before.
+            let later = t + SECOND / 10
+            assert next(net, "a.example", later) == "ask for IPv4"
+            net.navigate(2, .None, page.Navigation { reload: true, ..trip("https://a.example/") })
+            assert finish(net, mut l, 2, 0).failed.contains(HINDERED) && next(net, "a.example", later) == "wait for IPv4"
+            learns(net, "a.example", t, ["192.0.2.5"], .None, later)
+            net.navigate(2, .None, page.Navigation { reload: true, ..trip("https://a.example/") }, Who { reload_all: true })
+            assert finish(net, mut l, 2, 0).failed.contains(HINDERED) && next(net, "a.example", later) == "ask"
+        }
+    }
+}
+
+test "the extra question goes on to the next name server sooner" {
+    assert name_wait("a.example", 2, 5) == 1 && name_wait("a.example.", 3, 10) == 1
+    assert name_wait("a.example", 1, 5) == 5 && name_wait("printer", 2, 5) == 5
+    assert name_wait("a.example", 2, 0) == 0 && name_wait("a.example", 2, 1) == 1
 }
 
 test "somebody asks for IPv4 alone, and is no trouble when nobody waits any more" {

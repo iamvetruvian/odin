@@ -169,6 +169,7 @@ extern service Kit {
     @c_symbol("odin_cocoa_close") fn on_close() -> std.ffi.CFn<u64>
     @c_symbol("odin_cocoa_quit") fn on_quit() -> std.ffi.CFn<u64>
     @c_symbol("odin_cocoa_open") fn on_open() -> std.ffi.CFn<u64>
+    @c_symbol("odin_cocoa_launched") fn on_launched() -> std.ffi.CFn<u64>
     @c_symbol("odin_cocoa_asked") fn on_asked() -> std.ffi.CFn<u64>
     @c_symbol("odin_cocoa_key") fn on_key() -> std.ffi.CFn<u64>
     @c_symbol("odin_cocoa_allowed") fn on_allowed() -> std.ffi.CFn<u64>
@@ -224,6 +225,7 @@ extern service Kit {
     @c_symbol("odin_cocoa_served") fn on_served() -> std.ffi.CFn<u64>
     @c_symbol("odin_cocoa_fact_names") fn fact_names() -> std.ffi.CFn<u64>
     @c_symbol("odin_cocoa_fact") fn fact() -> std.ffi.CFn<u64>
+    @c_symbol("odin_cocoa_described") fn described() -> std.ffi.CFn<u64>
     @c_symbol("odin_cocoa_fact_for") fn fact_for() -> std.ffi.CFn<u64>
     @c_symbol("odin_cocoa_can_set") fn can_set() -> std.ffi.CFn<u64>
     @c_symbol("odin_cocoa_set") fn on_set() -> std.ffi.CFn<u64>

@@ -41,6 +41,33 @@ test "a transition goes from one value to the other, and tells" {
     assert p.style("a").opacity == 1.0 && p.c.next_move() is .None
 }
 
+priv fn Paper.outside(p: Paper, id: str) -> str { "${sides(p.style(id).margin)}, ${size_text(p.style(id).width)} ${size_text(p.style(id).height)}" }
+
+test "a checkbox and what is in front of its text change as slowly as anything else, but a new one doesn't" {
+    let p = paper("html\n input#a[type=checkbox]")
+    let _ = p.sheet("input { appearance: none; opacity: 1; transition: opacity 1s linear } input::before { content: ''; opacity: 1; transition: opacity 1s linear } input:checked, input:checked::before { opacity: 0 }")
+    p.d.set_checked(p.id("a"), true)
+    let _ = p.at(0.0)
+    assert p.style("a").opacity == 0.0 && p.heard() == ""
+    p.d.set_checked(p.id("a"), false)
+    let _ = p.at(1000.0)
+    assert p.at(1500.0) == .Paint && near(p.style("a").opacity, 0.5)
+    assert near(p.c.styles[p.c.pseudo(p.id("a"), .Before) ?? 0].opacity, 0.5)
+}
+
+test "a side that the frames of an animation name by the lines is what it is for the element, also when that changes meanwhile" {
+    let p = paper("html\n div#a\n div#b.rtl\n div#c.down")
+    let _ = p.sheet("div { animation: go 1s linear } @keyframes go { from { margin-inline-start: 0; inline-size: 0 } to { margin-inline-start: 100px; inline-size: 20px } } .rtl { direction: rtl } .down { writing-mode: vertical-rl }")
+    let _ = p.at(0.0)
+    let _ = p.at(500.0)
+    assert p.outside("a") == "0+0% 0+0% 0+0% 50+0%, 10+0% auto"
+    assert p.outside("b") == "0+0% 50+0% 0+0% 0+0%, 10+0% auto"
+    assert p.outside("c") == "50+0% 0+0% 0+0% 0+0%, auto 10+0%"
+    p.d.set_attr(p.id("a"), "class", "rtl")
+    let _ = p.at(600.0)
+    assert p.outside("a") == "0+0% 60+0% 0+0% 0+0%, 12+0% auto"
+}
+
 test "what a script only moves to another place goes on as it was" {
     let p = paper("html\n div#a\n  i#x\n div#b")
     let _ = p.sheet("i { opacity: 1; transition: opacity 1s linear; animation: go 9s linear } i.y { opacity: 0 } #b i { color: red } @keyframes go { to { width: 100px } }")
@@ -601,6 +628,21 @@ test "a frame can take from the parent what isn't inherited" {
     assert p.style("b").opacity == 0.75
 }
 
+test "what others take with `inherit` from something that moves goes along, whatever it is kept in" {
+    let p = paper("html\n div#a\n  p#b\n   i#c")
+    let _ = p.sheet("""
+        @keyframes k { to { background-position: 0 0; filter: blur(0px) } }
+        #a { background: linear-gradient(red, blue) 100px 0; filter: blur(100px); animation: k 1s linear }
+        #a::before, #b, #c { content: ""; background: inherit; filter: inherit }
+    """)
+    for (ms, want) in [(0.0f64, "100px blur(100px)"), (250.0, "75px blur(75px)"), (500.0, "50px blur(50px)"), (750.0, "25px blur(25px)")] {
+        let _ = p.at(ms)
+        for s in [p.style("a"), p.style("b"), p.style("c"), p.c.styles[p.c.pseudo(p.id("a"), .Before) ?? 0]] {
+            assert "${p.c.computed_text(p.fonts, s, .BackgroundPositionX)} ${p.c.computed_text(p.fonts, s, .Filter)}" == want
+        }
+    }
+}
+
 test "what containers are, and how lines run, can't be animated" {
     let p = paper("html\n div#a")
     let _ = p.sheet("@keyframes go { from, to { container: x / size; contain: paint; direction: rtl; opacity: 0.5 } } #a { container-type: inline-size; animation: go 1s linear }")
@@ -743,6 +785,32 @@ test "what goes by the window moves when that changes, but not for paper or to f
         let _ = p.at(500.0)
         assert p.style("a").height == wide(if moves { 700.0 } else { 600.0 }) && p.style("b").height == wide(if moves { 14.0 } else { 9.0 })
     }
+}
+
+test "paper doesn't catch a transition halfway or stop it on screen" {
+    let p = paper("html\n div#a")
+    let _ = p.sheet("""
+        @property --h { syntax: "<length>"; inherits: true; initial-value: 0px }
+        #a { width: 0; height: var(--h); transition: width 1s linear, --h 1s linear }
+        #a.x { width: 100px; --h: 100px }
+        """)
+    let _ = p.at(0.0)
+    p.d.set_attr(p.id("a"), "class", "x")
+    let _ = p.at(0.0)
+    let _ = p.heard()
+    let _ = p.at(500.0)
+    assert p.style("a").width == wide(50.0) && p.style("a").height == wide(50.0)
+    p.view.print = true
+    let _ = p.at(500.0)
+    assert p.style("a").width == wide(100.0) && p.style("a").height == wide(100.0)
+    let _ = p.sheet("@media print { #a.x { --h: 25px } }")
+    let _ = p.at(500.0)
+    assert p.style("a").height == wide(25.0)
+    p.view.print = false
+    let _ = p.at(500.0)
+    assert p.style("a").width == wide(50.0) && p.style("a").height == wide(50.0) && p.heard() == ""
+    let _ = p.at(1000.0)
+    assert p.style("a").width == wide(100.0) && p.style("a").height == wide(100.0) && p.heard().contains("transitionEnd width 1;")
 }
 
 test "nothing takes its time that didn't show before" {

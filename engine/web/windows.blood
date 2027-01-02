@@ -31,7 +31,12 @@ priv fn stays_open(p: page.Page, id: u32) -> bool { p.web.api.windows.any { w =>
 pub fn window_at(mut p: page.Page, id: u32, url: str) { for w in mut p.web.api.windows { if w.id == id { w.url = url.clone() } } }
 
 /// The page before this one opened these.
-pub fn windows_come(mut p: page.Page, move all: Vec<(u32, str, str)>) { for (id, name, url) in move all { p.web.api.windows.push(Opened { id, name: move name, url: move url }) } }
+pub fn windows_come(mut p: page.Page, move all: Vec<(u32, (str, str), Option<u32>)>) {
+    for (id, (name, url), near) in move all {
+        if near is .Some(number) { p.adopt_tab(number, id) }
+        p.web.api.windows.push(Opened { id, name: move name, url: move url })
+    }
+}
 
 /// The page in the frame `id` of this one leaves, which lives in `realm`. Scripts may keep its window, and that is the
 /// window of whatever comes into the frame.
@@ -41,10 +46,23 @@ pub fn frame_leaves(mut p: page.Page, id: u32, realm: u8) {
     if !f.is_undefined() { p.first.push_back(.Call { f, this: js.UNDEFINED, args: [js.Value.int(id.to_u64())] }) }
 }
 
+/// The window that opened this one, as long as its first page is in this process: then `opener` is what that itself calls `window`, and scripts of both compare the two, as PayPal's do.
+fn near_opener(mut p: page.Page) -> js.Value {
+    let realm = p.near_tab(p.realm, page.OPENER) ?? return js.UNDEFINED
+    let window = p.vm.global_of(realm)
+    if p.web.api.windows_known.get_cloned(page.OPENER) is .Some((o, _)) { if o != window { return js.UNDEFINED } } else { p.web.api.windows_known.insert(page.OPENER, (window, true)) }
+    window.value()
+}
+
+/// That page leaves, which lives in `realm`. What scripts have of it is the window of whatever comes after it, unless it became that already.
+pub fn opener_leaves(mut p: page.Page, realm: u8) {
+    if p.web.api.windows_known.get_cloned(page.OPENER) is .Some((o, true)) { if o == p.vm.global_of(realm) { frame_leaves(mut p, page.OPENER, realm) } else { p.web.api.windows_known.insert(page.OPENER, (o, false)) } }
+}
+
 /// The object that becomes the window of a page which comes into a frame, if scripts know one.
 pub fn window_for(mut p: page.Page, id: u32) -> js.Object { if p.web.api.windows_known.remove(id) is .Some((o, _)) { o } else { js.NO_OBJECT } }
 
-/// The browser says which frames another page of the tab has now.
+/// The browser says which frames another page has now, of this tab or of one that opened the other.
 pub fn frames_at(mut p: page.Page, window: u32, move frames: Vec<(u32, str)>) {
     if place_of_frames(p, window) is .Some(i) {
         let (_, old) = p.web.api.far_frames.swap_remove(i) ?? return
@@ -70,7 +88,8 @@ fn frame_in(p: page.Page, window: u32, key: str) -> Option<u32> {
     let i = place_of_frames(p, window)?
     let all = p.web.api.far_frames[i].1
     for k in 0..all.len() { if "$k" == key { return .Some(all[k].0) } }
-    .Some(all[all.find_index({ x => x.1 == key && key != "" })?].0)
+    let name = page.known_name(key)
+    .Some(all[all.find_index({ x => x.1 == name && name != "" })?].0)
 }
 
 /// The page around the one that this page calls `window`. Whoever goes from one to the next gets to the page of the tab.
@@ -78,14 +97,14 @@ fn window_around(p: page.Page, window: u32) -> u32 {
     if p.has_child(window) { return page.SELF }
     let top: u32 = if p.opening.kind != .Frame { page.SELF } else if p.opening.is_deep { page.TOP } else { 0 }
     if window == top { return top }
-    if p.web.api.far_frames.find_index({ x => x.1.any({ f => f.0 == window }) }) is .Some(i) { p.web.api.far_frames[i].0 } else { top }
+    if p.web.api.far_frames.find_index({ x => x.1.any({ f => f.0 == window }) }) is .Some(i) { p.web.api.far_frames[i].0 } else if window == page.OPENER { window } else { top }
 }
 
 /// A tab closes, whose page lives in `realm`. Scripts that have its window read there what was in it, as with that of a frame that was taken out.
 pub fn window_closes(mut p: page.Page, id: u32, realm: u8) { if p.web.api.windows_known.get_cloned(id) is .Some((o, false)) { p.vm.trade(o, p.vm.global_of(realm)) } }
 
 pub fn window_gone(mut p: page.Page, id: u32) {
-    if id != 0 { forget_window(mut p, id) }
+    if id != 0 { forget_frame(mut p, id) }
     p.web.api.windows.retain { w => w.id != id }
     if find_part("little") is .Some(i) && p.web.api.parts[i].is_obj() {
         let f = part_value(mut p, "little", "gone")
@@ -165,14 +184,17 @@ priv fn open_window(mut p: page.Page, a: js.Args) -> js.Value fails { js.Throw }
             if feature_number(features, "width") is .Some(x) && x > 0.0 { view.width = x.clamp(100.0, 10000.0) }
             if feature_number(features, "height") is .Some(x) && x > 0.0 { view.height = x.clamp(100.0, 10000.0) }
         }
-        if goal.new_tab && goal.window != 0 && active && page_origin(p) != "null" && (u.scheme == "about" || has_own_origin(p, u.text())) {
+        // What a file opens without an address belongs to it. Two files don't belong together, although neither has an origin.
+        let is_ours = if page_origin(p) == "null" { u.scheme == "about" && !is_forbidden(p, "allow-same-origin") } else { u.scheme == "about" || has_own_origin(p, u.text()) }
+        // Where there are no windows, only a size makes a difference.
+        let size: Option<(f32, f32)> = if is_apart && (view != p.view || !p.opening.may_open) { .Some((view.width, view.height)) } else { .None }
+        view.is_popup = is_apart
+        if goal.new_tab && goal.window != 0 && active && is_ours {
             near = p.make_tab(goal.window, goal.target, view, u.scheme != "about")
         }
         p.leave(page.Navigation {
             url: u.text(), method: "GET", body: [], content_type: "", replace: false, new_tab: goal.new_tab, reload: false, by_user: active,
-            referrer, policy, target: goal.target.clone(), window: goal.window, near,
-            // Where there are no windows, only a size makes a difference.
-            size: if is_apart && (view != p.view || !p.opening.may_open) { .Some((view.width, view.height)) } else { .None },
+            referrer, policy, target: goal.target.clone(), window: goal.window, near, size, is_popup: is_apart,
         })
     }
     if goal.new_tab { use_up_click(mut p) }
@@ -233,7 +255,8 @@ priv fn is_between(c: u8) -> bool { c is ' ' | '\t' | '\n' | '\r' | 12 | '=' | '
 
 /// Whether these ask for a window and not for a tab: "check if a popup window is requested".
 priv fn wants_window(all: Vec<(str, str)>) -> bool {
-    if all.view_of().all({ f => f.0 is "noopener" | "noreferrer" }) { return false }
+    // What an advertisement tells its shop about the click doesn't count either.
+    if all.view_of().all({ f => f.0 is "noopener" | "noreferrer" | "attributionsrc" }) { return false }
     if all.view_of().any({ f => f.0 == "popup" }) { return has_feature(all, "popup") }
     !has_feature(all, "location") && !has_feature(all, "toolbar") || !has_feature(all, "menubar") || !has_feature(all, "scrollbars") || !has_feature(all, "status")
         || all.view_of().any({ f => f.0 == "resizable" }) && !has_feature(all, "resizable")
@@ -269,7 +292,7 @@ test "the features of window.open" {
         assert has_feature(window_features(text), "noopener") == on
     }
     let whole = "toolbar,menubar,scrollbars,status"
-    for (text, on) in [("", false), ("noopener,noreferrer", false), ("popup", true), ("popup=0,width=300", false), ("width=300,height=200", true), ("$whole", false), ("$whole,resizable=no", true), ("toolbar", true), ("noopener,left=3", true)] {
+    for (text, on) in [("", false), ("noopener,noreferrer", false), ("popup", true), ("popup=0,width=300", false), ("width=300,height=200", true), ("$whole", false), ("$whole,resizable=no", true), ("toolbar", true), ("noopener,left=3", true), ("attributionsrc=https://shop.example/a", false), ("attributionsrc,width=300", true)] {
         assert wants_window(window_features(text)) == on
     }
 }

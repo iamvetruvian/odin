@@ -42,7 +42,9 @@ fn Browser.grant(b: Browser, t: u64, origin: str, what: str) -> str { b.grant_of
 
 fn Browser.grant_of(b: Browser, user: u32, origin: str, what: str) -> str {
     if b.grants.find_index({ g => g.0 == user && g.1 == origin && g.2 == what }) is .Some(i) { return b.grants[i].3.clone() }
-    if b.options.window && !b.is_driven && is_safe(origin) { "prompt" } else { "denied" }
+    if b.options.window && !b.is_driven && is_safe(origin) { return "prompt" }
+    // The clipboard of a test suite has only what the suite and its pages copied. Firefox lets them read that, and suites count on it: exp/tools/js-pw/js-clip.mjs.
+    if b.is_driven && what == "clipboard-read" { "granted" } else { "denied" }
 }
 
 /// Whether nobody on the way to that origin can have changed what it sends.
@@ -134,7 +136,7 @@ priv fn Browser.grant_wish(mut b: Browser, wish: Wish, said: str) needs { Machin
     let reads = wish.what == "clipboard-read" && said == "granted"
     let t: Option<u64> = if b.top_of(wish.page) is .Some((_, id)) { b.tab(id) } else { .None }
     if reads && t is .Some(t) && b.has_window(t) && !b.is_driven { return b.news.push(.ReadsClipboard(wish.page)) }
-    if b.page(wish.page) is .Some(i) { b.pages[i].send(.Allows { what: wish.what.clone(), said: said.clone(), clip: page.Clip { text: if reads && t is .Some(t) { b.agents[b.agent_at(t)].copied.clone() } else { "" } } }) }
+    if b.page(wish.page) is .Some(i) { b.pages[i].send(.Allows { what: wish.what.clone(), said: said.clone(), clip: if reads && t is .Some(t) { b.agents[b.agent_at(t)].copied.clone() } else { page.Clip { text: "" } } }) }
 }
 
 /// What is on the clipboard, for a page that may see it.

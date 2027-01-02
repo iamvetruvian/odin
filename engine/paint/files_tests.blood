@@ -38,6 +38,84 @@ test "the size of a photo is known without its pixels, whichever way up it is" {
     assert Bitmap.measure(b"nothing that we know").is_none() && Bitmap.measure([]).is_none()
 }
 
+/// A tag in a list of a TIFF file: what kind of number it has, one of them, and that or where it is.
+priv fn add_tag(mut out: Vec<u8>, tag: u16, kind: u16, n: u32) {
+    out.push_u16_be(tag)
+    out.push_u16_be(kind)
+    out.push_u32_be(1)
+    out.push_u32_be(if kind == 3 { n << 16 } else { n })
+}
+
+/// A photo of 40 by 20 pixels: how many there are to a `unit`, how large it asks to be shown, and which way up it is.
+priv fn photo(dots: (u32, u32), unit: u16, asks: (u32, u32), way: u16) -> Vec<u8> {
+    let out: Vec<u8> = [0xFF, 0xD8, 0xFF, 0xE1, 0, 128]
+    out.push_bytes(b"Exif\0\0MM\0*\0\0\0\x08\0\x05")
+    for (tag, kind, n) in [(0x0112u16, 3u16, way.to_u32()), (0x011A, 5, 74), (0x011B, 5, 82), (0x0128, 3, unit.to_u32()), (0x8769, 4, 90)] { add_tag(mut out, tag, kind, n) }
+    for n in [0u32, dots.0, 1, dots.1, 1] { out.push_u32_be(n) }
+    out.push_u16_be(2)
+    for (tag, n) in [(0xA002u16, asks.0), (0xA003, asks.1)] { add_tag(mut out, tag, 4, n) }
+    out.push_u32_be(0)
+    let file = image.jpeg_encode_420(image.Image { w: 40, h: 20, pixels: Vec.filled(3200, 200) }, 90) ?? []
+    out.push_bytes(file.view_of()[2..])
+    out
+}
+
+test "a photo is as large as its Exif asks, if that fits its resolution" {
+    for (dots, unit, asks, way, want) in [
+        ((144u32, 144u32), 2u16, (20u32, 10u32), 1u16, (20u32, 10u32)), ((144, 144), 2, (20, 10), 6, (10, 20)), ((144, 72), 2, (20, 20), 1, (20, 20)), ((36, 36), 2, (80, 40), 1, (80, 40)),
+        // 26.18 by 13.09
+        ((110, 110), 2, (26, 13), 1, (26, 13)), ((110, 110), 2, (27, 13), 1, (40, 20)), ((144, 144), 2, (20, 11), 1, (40, 20)), ((144, 144), 2, (10, 20), 6, (20, 40)),
+        // In centimeters, and without a resolution or a size.
+        ((144, 144), 3, (20, 10), 1, (40, 20)), ((0, 0), 2, (20, 10), 1, (40, 20)), ((144, 144), 2, (0, 0), 1, (40, 20)),
+    ] {
+        let file = photo(dots, unit, asks, way)
+        for (how, b) in [("measured", Bitmap.measure(file)), ("announced", Bitmap.announced(file)), ("read", Bitmap.decode(file))] {
+            let (w, h) = if b is .Some(x) { x.own_size() } else { (0u32, 0u32) }
+            assert "$how ${dots.0} ${dots.1} $unit ${asks.0} ${asks.1} $way: $w $h" == "$how ${dots.0} ${dots.1} $unit ${asks.0} ${asks.1} $way: ${want.0} ${want.1}"
+        }
+    }
+}
+
+test "an Exif pointer that is a fraction with 0 below is not followed" {
+    let file = photo((144, 144), 2, (20, 10), 1)
+    // The tag that leads to the second list is a fraction now, pointing at 144 over 0: no number that can be a place.
+    for (at, byte) in [(72u64, 0u8), (73, 5), (78, 0), (79, 0), (80, 0), (81, 74), (90, 0), (91, 0), (92, 0), (93, 0)] { file[at] = byte }
+    for (how, b) in [("measured", Bitmap.measure(file)), ("announced", Bitmap.announced(file)), ("read", Bitmap.decode(file))] {
+        let (w, h) = if b is .Some(x) { x.own_size() } else { (0u32, 0u32) }
+        assert "$how: $w $h" == "$how: 40 20"
+    }
+}
+
+test "whatever stands in an Exif, a photo never traps" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let rest = photo((144, 144), 2, (20, 10), 1)[132..].to_vec()
+    for _ in 0..400 {
+        // Lists of the tags that count, with places and kinds that lead anywhere, and with fractions of 0 and over 0.
+        let exif: Vec<u8> = b"Exif\0\0MM\0*\0\0\0\x08".to_vec()
+        for list in 0..2u32 {
+            let many = r.below(6)
+            exif.push_u16_be(if r.below(9) == 0 { 0xFFFF } else { many.to_u16() + 1 })
+            // Without inches nothing else would be looked at.
+            add_tag(mut exif, if list == 0 { 0x0128 } else { 0xA002 }, 3, if list == 0 { 2 } else { 20 })
+            for _ in 0..many {
+                // Every twelfth place from 14 on is a 1 with one of these numbers behind it: a fraction that may be 1 over 0.
+                let place = 14 + 12 * r.below(8).to_u32()
+                let n: u32 = [0u32, 0, 8, 90, 0xFFFF_FFFF, 0x7FFF_FFFF, r.below(200).to_u32(), place, place, place][r.below(10)]
+                add_tag(mut exif, [0x0112u16, 0x011A, 0x011B, 0x0128, 0x8769, 0x8769, 0xA002, 0xA003][r.below(8)], [3u16, 4, 5, 5, 9][r.below(5)], n)
+            }
+            exif.push_u32_be(0)
+        }
+        for _ in 0..r.below(60) { exif.push([0u8, 0, 0, 1, 144, 255][r.below(6)]) }
+        if r.below(3) == 0 { exif.truncate(6 + r.below(exif.len() - 6)) }
+        let file: Vec<u8> = [0xFF, 0xD8, 0xFF, 0xE1]
+        file.push_u16_be(exif.len().to_u16() + 2)
+        file.push_bytes(exif)
+        file.push_bytes(rest)
+        // The photo itself is whole.
+        for b in [Bitmap.measure(file), Bitmap.announced(file)] { assert b is .Some(x) && x.own_size().0 > 0 }
+    }
+}
+
 test "nothing that a website sends reaches a decoder that pages don't need" {
     let x = image.Image { w: 2, h: 2, pixels: Vec.filled(16, 200) }
     for file in [image.tiff_encode(x)?, image.tga_encode(x)?] {
@@ -200,6 +278,9 @@ test "pictures packed as AV1" {
     let grid = url.base64("AAAAHGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZgAAAfltZXRhAAAAAAAAACFoZGxyAAAAAAAAAABwaWN0AAAAAAAAAAAAAAAAAAAAABBwaXRtAQAAAAAAAAEAAABaaWxvYwIAAABEAAAAAAQAAAABAAEAAAABAAAAAAAAAAgAAAACAAAAAAABAAACHQAAAB4AAAADAAAAAAABAAACOwAAAB4AAAAEAAAAAAABAAACWQAAAB4AAABqaWluZgAAAAAABAAAABdpbmZlAwAAAAAAAAEAAGdyaWQAAAAAF2luZmUDAAAAAAAAAgAAYXYwMQAAAAAXaW5mZQMAAAAAAAADAABhdjAxAAAAABdpbmZlAwAAAAAAAAQAAGF2MDEAAAAAJmlyZWYBAAAAAAAAGmRpbWcAAAABAAMAAAACAAAAAwAAAAQAAADCaXBycAAAAIlpcGNvAAAAFGlzcGUAAAAAAAAACgAAAAIAAAATY29scm5jbHgAAQANAACAAAAAKGNsYXAAAAAJAAAAAQAAAAEAAAAB/////wAAAAL/////AAAAAgAAAAlpbWlyAQAAABRpc3BlAAAAAAAAAAQAAAACAAAAFWF2MUOBKAAACgc4BDtoCGgBAAAAMWlwbWEBAAAAAAAABAAAAAEEgYKDhAAAAAIDhYaCAAAAAwOFhoIAAAAEA4WGggAAABBpZGF0AAAAAgAKAAIAAABibWRhdAoHOAQ7aAhoATITEAAAAA/6P1p0DHqRg93KezZQsAoHOAQ7aAhoATITEAAAAA/4j2dwq5rEnbIFUyQ48AoHOAQ7aAhoATITEAAAAA/6P1p0DHXFvoXavwhF8A==") ?? []
     assert Bitmap.decode(grid) is .Some(x) && x.height == 1 && letters(x) == "bggggrrrr" && sizes(grid) == "9x1 9x1"
     assert Bitmap.decode(turned.slice(0, 560)).is_none()
+    // Bytes behind the end mean nothing, as in Chrome.
+    turned.push_bytes(b"\xFF\xFF, and more")
+    assert Bitmap.decode(turned) is .Some(x) && letters(x) == "g-rbrbrb" && sizes(turned) == "2x4 2x4"
 }
 
 test "colours that say what they are with numbers" {

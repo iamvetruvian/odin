@@ -15,6 +15,8 @@ pub fn apply(mut c: Css, mut x: Cx, p: Prop, v: [Token]) -> bool {
 fn try_apply(mut c: Css, mut x: Cx, p: Prop, v: [Token]) -> bool {
     let r = Reader.new(x, p, v)
     let ok = try {
+        // No property takes nothing at all, which is what a `var()` can come to.
+        if r.done() { fail Bad {} }
         r.put(mut c, mut x, p)?
         r.done()
     } catch { Bad => false }
@@ -80,12 +82,7 @@ pub fn Reader.put(mut r: Reader, mut c: Css, mut x: Cx, p: Prop) fails { Bad } {
         .TextWrapMode => {
             x.s.white_space = x.s.white_space.wrapped(!r.either(c, "wrap", "nowrap")?)
         }
-        .TextWrap => {
-            // What `white-space` says about the spaces stays.
-            let was = x.s.white_space
-            r.any_order(mut c, mut x, p.longhands())?
-            x.s.white_space = was.wrapped(x.s.white_space != .Nowrap)
-        }
+        .TextWrap => r.any_order(mut c, mut x, p.longhands())?
         .WhiteSpace => {
             let at = r.i
             x.s.white_space = .Normal
@@ -333,6 +330,11 @@ pub fn Reader.put(mut r: Reader, mut c: Css, mut x: Cx, p: Prop) fails { Bad } {
             x.s.container = if r.slash() { r.container_type(c)? } else { .Normal }
         }
         .ImageOrientation => { x.s.unturned = r.either(c, "from-image", "none")? }
+        .UnicodeBidi => {
+            let old: Option<UnicodeBidi> = match r.word(c) { "-webkit-isolate" => .Some(.Isolate), "-webkit-isolate-override" => .Some(.IsolateOverride), "-webkit-plaintext" => .Some(.Plaintext), _ => .None }
+            if old.is_some() { r.next() }
+            x.s.unicode_bidi = if old is .Some(kind) { kind } else { r.keyword(c)? }
+        }
         .ImageRendering => {
             // Names from before there was a standard. The first is a bit sharper in Chrome, but no less smooth.
             let old = r.word(c)
@@ -628,7 +630,12 @@ priv fn Reader.text_align(mut r: Reader, c: Css, parent: Style) -> TextAlign fai
         "-webkit-left" => .WebkitLeft
         "-webkit-center" => .WebkitCenter
         "-webkit-right" => .WebkitRight
-        "-webkit-match-parent" => parent.text_align
+        // The side on which lines of the parent begin or end, whichever way this one runs.
+        "-webkit-match-parent" => match parent.text_align {
+            .Start => if parent.direction == .Rtl { .Right } else { .Left }
+            .End => if parent.direction == .Rtl { .Left } else { .Right }
+            other => other
+        }
         "webkit-left" | "webkit-center" | "webkit-right" => { fail Bad {} }
         _ => {
             let out: TextAlign = r.keyword(c)?
@@ -895,7 +902,8 @@ pub fn copy_prop(p: Prop, from: Style, mut to: Style) {
     match q {
         .TextSpacingTrim | .TextAutospace => { let _ = css.Held.take(q, from.text_spacing, mut to.text_spacing) }
         // The two are one value here.
-        .WhiteSpaceCollapse | .TextWrapMode => { to.white_space = from.white_space }
+        .WhiteSpaceCollapse => { to.white_space = if from.white_space == .BreakSpaces { .BreakSpaces } else { from.white_space.wrapped(!(to.white_space is .Nowrap | .Pre)) } }
+        .TextWrapMode => { to.white_space = to.white_space.wrapped(!(from.white_space is .Nowrap | .Pre)) }
         .CaretColor | .CaretShape | .CaretAnimation => { let _ = css.Held.take(q, from.caret, mut to.caret) }
         .Fill => {
             to.fill = from.fill
@@ -937,7 +945,7 @@ pub fn copy_prop(p: Prop, from: Style, mut to: Style) {
             to.background_color = from.background_color
             to.own_edges = to.own_edges & ~LIKE_TEXT | from.own_edges & LIKE_TEXT
         }
-        // The three are one list here.
+        // `Cx.copy_counters` takes them one by one, where there is a table.
         .CounterReset | .CounterSet | .CounterIncrement => { to.counters = from.counters }
         // `Cx.copy_anchoring` takes them one by one, where there is a table.
         .PositionAnchor | .PositionArea | .PositionTryFallbacks | .PositionTryOrder | .PositionVisibility => { to.anchoring = from.anchoring }

@@ -26,6 +26,16 @@ priv struct Layer {
     pub ground: Ground
     /// It began with the picture below.
     pub filled: bool
+    /// Where it is put down, if not just where it is: `push_stamps`.
+    pub stamps: Vec<Stamp>
+}
+
+/// A place for a layer: so many pixels from where it is, and what shows there.
+@derive(Copy)
+priv struct Stamp {
+    pub right: i32
+    pub down: i32
+    pub clip: Area
 }
 
 /// What letters in a layer lie on. They only use their stripes where that is opaque.
@@ -50,7 +60,7 @@ fn Canvas.coarse(c: Canvas) -> f32 {
 }
 
 /// How many pixels it may take to show this area, whatever filters and angles ask for.
-priv fn enough(a: Area) -> u64 { std.num.min(a.width() * a.height() * 4 + (1 << 19), MAX_PIXELS) }
+priv fn enough(a: Area) -> u64 { std.num.min(a.width().saturating_mul(a.height()).saturating_mul(4).saturating_add(1 << 19), MAX_PIXELS) }
 
 /// Starts a layer: what follows is drawn aside, and `pop_layer` puts it down as one, with this
 /// opacity and these filters.
@@ -63,6 +73,22 @@ pub fn Canvas.push_effects(mut c: Canvas, opacity: f32, move effects: Vec<Effect
     c.open_layer(opacity, move effects, group, place, ground)
 }
 
+/// Starts a layer that `pop_layer` puts down once for each of these places, so many pixels from where it is. Only the part `seen` of it shows, and
+/// that moves along.
+pub fn Canvas.push_stamps(mut c: Canvas, filters: [css.Filter], seen: Rect, places: [(i32, i32)]) {
+    let clip = c.now.matrix.bounds(seen)
+    let stamps = [Stamp { right, down, clip: touched(Rect { x: clip.x + right.to_f32(), y: clip.y + down.to_f32(), ..clip }, c.now.clip) } for (right, down) in places]
+    c.open_layer(1.0, [Effect.Plain(f) for f in filters], false, IDENTITY, .Unknown, move stamps)
+}
+
+/// What of a layer shows at one of its places at least, if this does of the canvas.
+priv fn needed(clip: Area, stamps: [Stamp]) -> Area {
+    if stamps.is_empty() { return clip }
+    let all = NO_AREA
+    for s in stamps { if !s.clip.is_empty() { all = all.join(s.clip.moved(-s.right, -s.down)) } }
+    all
+}
+
 /// The matrix of the canvas and what can change of it, as a layer sees them that is still to go to its place.
 priv fn Canvas.before(c: Canvas, place: Matrix) -> (Matrix, Area) {
     if place == IDENTITY { return (c.now.matrix, c.now.clip) }
@@ -73,27 +99,28 @@ priv fn Canvas.before(c: Canvas, place: Matrix) -> (Matrix, Area) {
     (back.after(c.now.matrix), if c.now.clip.is_empty() { NO_AREA } else { area.grown(1.0, 1.0, 1.0, 1.0) })
 }
 
-fn Canvas.open_layer(mut c: Canvas, opacity: f32, move effects: Vec<Effect>, group: bool, place: Matrix = IDENTITY, ground: Ground = .Unknown) {
+fn Canvas.open_layer(mut c: Canvas, opacity: f32, move effects: Vec<Effect>, group: bool, place: Matrix = IDENTITY, ground: Ground = .Unknown, move stamps: Vec<Stamp> = []) {
     c.save()
     if group {
         c.paper.begin_group()
-        c.layers.push(Layer { below: new_bitmap(0, 0), drawn: c.drawn, opacity, effects: [], x: 0, y: 0, k: 1, place: IDENTITY, saved: c.saved.len(), group, picture: c.picture, ground, filled: false })
+        c.layers.push(Layer { below: new_bitmap(0, 0), drawn: c.drawn, opacity, effects: [], x: 0, y: 0, k: 1, place: IDENTITY, saved: c.saved.len(), group, picture: c.picture, ground, filled: false, stamps: [] })
         return
     }
     if c.writes { c.aside += 1 }
     let (m, clip) = c.before(place)
+    clip = needed(clip, stamps)
     let (area, k) = set_aside(clip, effects, m, std.num.max(MAX_LAYER, enough(clip)))
     let within: Vec<Rect> = []
     if k > 1 {
         // They lie the same way on the page whatever part of it is painted. Else one sees where two parts meet.
         let (n, right, down) = (std.num.min(k, 1 << 30).to_i32(), m.e.max(-1.0e9).min(1.0e9).floor().to_i32(), m.f.max(-1.0e9).min(1.0e9).floor().to_i32())
-        area.x0 = steps_to(area.x0 - right, n) * n + right
-        area.y0 = steps_to(area.y0 - down, n) * n + down
+        area.x0 = steps_to(area.x0.saturating_sub(right), n).saturating_mul(n).saturating_add(right)
+        area.y0 = steps_to(area.y0.saturating_sub(down), n).saturating_mul(n).saturating_add(down)
         if !effects.is_empty() && effects[0] is .Steps(f) { within.push(f.within) }
     }
     let (w, h) = (size_at(area.width(), k), size_at(area.height(), k))
-    let held = w * h
-    for l in c.layers { held += l.below.pixels.len() }
+    let held = w.saturating_mul(h)
+    for l in c.layers { held = held.saturating_add(l.below.pixels.len()) }
     // Nobody will see it, or it is one of too many.
     if area.is_empty() || !(opacity > 0.0) || held > MAX_PIXELS { w = 0 }
     let fresh = new_or_spare(mut c.spare, w.to_u32(), h.to_u32())
@@ -109,11 +136,11 @@ fn Canvas.open_layer(mut c: Canvas, opacity: f32, move effects: Vec<Effect>, gro
     let below = std.mem.replace(mut c.bitmap, move fresh)
     c.layers.push(Layer {
         below: move below, drawn: c.drawn, opacity, effects: move effects, x: area.x0, y: area.y0, k, place, saved: c.saved.len(), group, picture: c.picture,
-        ground: if is_changed { .Unknown } else { ground }, filled,
+        ground: if is_changed { .Unknown } else { ground }, filled, stamps: move stamps,
     })
     if place != IDENTITY { c.picture = .None } else if c.picture is .Some(w) {
         let n = std.num.min(k, 1 << 30).to_i32()
-        c.picture = .Some(Area { x0: steps_to(w.x0 - area.x0, n), y0: steps_to(w.y0 - area.y0, n), x1: steps_to(w.x1 - area.x0 + n - 1, n), y1: steps_to(w.y1 - area.y0 + n - 1, n) })
+        c.picture = .Some(Area { x0: steps_to(w.x0.saturating_sub(area.x0), n), y0: steps_to(w.y0.saturating_sub(area.y0), n), x1: steps_to(w.x1.saturating_sub(area.x0).saturating_add(n).saturating_sub(1), n), y1: steps_to(w.y1.saturating_sub(area.y0).saturating_add(n).saturating_sub(1), n) })
     }
     c.drawn = NO_AREA
     c.now = State { matrix: into_layer(area, k).after(m), clip: c.bitmap.area(), masked: false, masks: 0 }
@@ -132,6 +159,7 @@ pub fn Canvas.pop_mixed(mut c: Canvas, how: u64) {
         return c.restore()
     }
     let (x, y, k, place, opacity, effects, filled) = (layer.x, layer.y, layer.k, layer.place, layer.opacity, std.mem.take(mut layer.effects), layer.filled)
+    let stamps = std.mem.take(mut layer.stamps)
     let (done, part) = take_layer(mut c, move layer)
     if filled {
         fade_onto(mut c, done, part, x, y, opacity)
@@ -143,8 +171,9 @@ pub fn Canvas.pop_mixed(mut c: Canvas, how: u64) {
     if clears(how) { part = done.area() }
     let (all, from) = (done.area(), part.rect())
     let (own, clip) = c.before(place)
+    clip = needed(clip, stamps)
     let (m, wide) = (into_layer(Area { x0: x, y0: y, x1: x, y1: y }, k).after(own.level()), std.num.min(k, 1 << 30).to_i32())
-    let seen = Area { x0: (clip.x0 - x) / wide, y0: (clip.y0 - y) / wide, x1: (clip.x1 - x) / wide + 1, y1: (clip.y1 - y) / wide + 1 }
+    let seen = Area { x0: clip.x0.saturating_sub(x) / wide, y0: clip.y0.saturating_sub(y) / wide, x1: (clip.x1.saturating_sub(x) / wide).saturating_add(1), y1: (clip.y1.saturating_sub(y) / wide).saturating_add(1) }
     // The part of the layer that `done` is, and where it ends if that is within one of its pixels.
     let (at, edge): (Area, Option<Rect>) = (all, .None)
     for e in effects {
@@ -186,10 +215,13 @@ pub fn Canvas.pop_mixed(mut c: Canvas, how: u64) {
     let paper = c.on_paper() && how != 0
     if paper { c.push_effects(1.0, []) }
     if how != 0 && !paper { mix_onto(mut c, done, from, to, opacity, how) } else {
-        c.save()
-        c.now.matrix = IDENTITY
-        c.draw_bitmap(done, from, to, opacity, false)
-        c.restore()
+        if stamps.is_empty() { stamps.push(Stamp { right: 0, down: 0, clip: c.now.clip }) }
+        for s in stamps {
+            c.save()
+            c.now = State { matrix: IDENTITY, clip: c.now.clip.meet(s.clip), ..c.now }
+            c.draw_bitmap(done, from, Rect { x: to.x + s.right.to_f32(), y: to.y + s.down.to_f32(), ..to }, opacity, false)
+            c.restore()
+        }
     }
     if paper { c.pop_mixed(how) }
     c.restore()
@@ -255,8 +287,10 @@ priv fn mix_onto(mut c: Canvas, above: Bitmap, from: Rect, to: Rect, opacity: f3
     if area.is_empty() { return }
     // Light on a picture that has the pixels of the canvas: view transitions do that with all of a page in every frame.
     let (left, top) = ((from.x - to.x).round().to_i32(), (from.y - to.y).round().to_i32())
-    let in_place = from.w == to.w && from.h == to.h && is_whole(from.x - to.x) && is_whole(from.y - to.y) && area.x0 + left >= 0 && area.y0 + top >= 0
-        && area.x1 + left <= above.width.to_i32() && area.y1 + top <= above.height.to_i32() && above.pixels.len() >= above.width.to_u64() * above.height.to_u64()
+    let in_place = from.w == to.w && from.h == to.h && is_whole(from.x - to.x) && is_whole(from.y - to.y)
+        && area.x0.to_i64() + left.to_i64() >= 0 && area.y0.to_i64() + top.to_i64() >= 0
+        && area.x1.to_i64() + left.to_i64() <= above.width.to_i64() && area.y1.to_i64() + top.to_i64() <= above.height.to_i64()
+        && above.pixels.len() >= above.width.to_u64() * above.height.to_u64()
     if how == 8 && in_place && !c.now.masked {
         let (n, k) = (area.width(), (opacity.max(0.0).min(1.0) * 255.0 + 0.5).to_u32())
         for y in area.y0..area.y1 {
@@ -312,7 +346,7 @@ pub fn Canvas.pop_mask(mut c: Canvas, bright: bool, key: u64 = 0) {
     let (x, y) = (layer.x, layer.y)
     let (done, part) = take_layer(mut c, move layer)
     // Beyond what was drawn nothing gets through.
-    let area = if part.is_empty() { NO_AREA } else { Area { x0: x + part.x0, y0: y + part.y0, x1: x + part.x1, y1: y + part.y1 } }
+    let area = if part.is_empty() { NO_AREA } else { Area { x0: x.saturating_add(part.x0), y0: y.saturating_add(part.y0), x1: x.saturating_add(part.x1), y1: y.saturating_add(part.y1) } }
     let n = area.width()
     let mask = Mask { area, cover: Vec.zeroed_u8(n * area.height()), open: [], shut: [] }
     for j in 0..area.height() {
@@ -369,8 +403,9 @@ priv fn opacity_row(mut to: [u8], from: [u32], bright: bool) {
 }
 
 /// Ends a layer that is part of a mask by joining it with the layer below, which has the parts before it.
-/// Only how much each lets through counts from then on.
-pub fn Canvas.join_masks(mut c: Canvas, how: css.Composite, bright: bool) {
+/// Only how much each lets through counts from then on. `own`: the part is only about this rounded box, and outside of it
+/// what is below stays as it is, as in Chrome: .work/exp/tmp/lang/frames/maskclip.js
+pub fn Canvas.join_masks(mut c: Canvas, how: css.Composite, bright: bool, own: Option<(Rect, Radii)> = .None) {
     let .Some(layer) = c.layers.try_pop() else { return }
     if layer.group {
         // shortcut: on paper masks only add up, until somebody prints another mix
@@ -380,8 +415,9 @@ pub fn Canvas.join_masks(mut c: Canvas, how: css.Composite, bright: bool) {
     }
     let (left, top) = (layer.x, layer.y)
     let (done, part) = take_layer(mut c, move layer)
+    let around = if how is .Subtract | .Intersect && own is .Some((r, radii)) { c.around(r, radii) } else { [] }
     let width = c.bitmap.width.to_u64()
-    let all = if part.is_empty() { NO_AREA } else { Area { x0: left + part.x0, y0: top + part.y0, x1: left + part.x1, y1: top + part.y1 }.meet(c.bitmap.area()) }
+    let all = if part.is_empty() { NO_AREA } else { Area { x0: left.saturating_add(part.x0), y0: top.saturating_add(part.y0), x1: left.saturating_add(part.x1), y1: top.saturating_add(part.y1) }.meet(c.bitmap.area()) }
     for y in 0..c.bitmap.height.to_i32() {
         let at = y.to_u64() * width
         let (x0, x1) = if y >= all.y0 && y < all.y1 { (all.x0.to_u64(), all.x1.to_u64()) } else { (0u64, 0u64) }
@@ -394,7 +430,18 @@ pub fn Canvas.join_masks(mut c: Canvas, how: css.Composite, bright: bool) {
         let from = (y - top).to_u64() * done.width.to_u64() + (all.x0 - left).to_u64()
         join_row(mut c.bitmap.pixels.slice_mut(at + x0, at + x1), done.pixels.view_of()[from..from + (x1 - x0)], how, bright)
     }
+    for i in 0..around.len() { c.bitmap.pixels[i] = std.num.min((c.bitmap.pixels[i] >> 24) + (around[i] >> 24), 255) << 24 }
     c.drawn = c.bitmap.area()
+}
+
+/// The pixels of a canvas without those in a rounded box.
+priv fn Canvas.around(c: Canvas, r: Rect, radii: Radii) -> Vec<u32> {
+    let (side, all) = (Canvas.new(c.bitmap.width, c.bitmap.height), c.bitmap.area().rect())
+    side.now.matrix = c.now.matrix
+    side.clip_out(r, radii)
+    side.now.matrix = IDENTITY
+    side.draw_bitmap(c.bitmap, all, all, 1.0, false)
+    std.mem.take(mut side.bitmap.pixels)
 }
 
 @overflow(wrap)
@@ -544,7 +591,10 @@ priv fn set_aside(area: Area, effects: Vec<Effect>, m: Matrix, most: u64) -> (Ar
 }
 
 /// Which of the pixels of size `n` that begin at 0 has this one.
-priv fn steps_to(x: i32, n: i32) -> i32 { (if x < 0 { x - n + 1 } else { x }) / n }
+priv fn steps_to(x: i32, n: i32) -> i32 {
+    let v = if x < 0 { x.to_i64() - n.to_i64() + 1 } else { x.to_i64() }
+    (v / n.to_i64()).to_i32()
+}
 
 priv fn size_at(n: u64, k: u32) -> u64 { (n + k.to_u64() - 1) / k.to_u64() }
 
@@ -693,7 +743,47 @@ fn blur_sized(mut b: Bitmap, by: (f32, f32), k: u32) {
 /// Blurs with a Gaussian of these standard deviations: three box blurs down and three across, which
 /// come close enough. What is outside counts as transparent.
 priv fn blur(mut b: Bitmap, sx: f32, sy: f32) {
+    if b.pixels.fold(0u32, { all, p => all | p }) << 8 == 0 { return blur_black(mut b, sx, sy) }
     both_ways(mut b, { mut p, width, height, is_down => blur_down(mut p, width, height, if is_down { sy } else { sx }) })
+}
+
+/// The same for black, which most shadows are. Only how opaque it is counts, and that of four pixels lies where another picture has one.
+@overflow(wrap)
+priv fn blur_black(mut b: Bitmap, sx: f32, sy: f32) {
+    let (w, h) = (b.width.to_u64(), b.height.to_u64())
+    let across = padded((w + 3) / 4)
+    let p = Vec.filled<u32>(across * padded(h), 0)
+    for y in 0..h {
+        let (row, to) = (b.pixels.view_of()[y * w..(y + 1) * w], p.slice_mut(y * across, (y + 1) * across))
+        for x in 0..w { to[x / 4] |= (row[x] >> 24) << (x % 4 * 8).to_u32() }
+    }
+    blur_down(mut p, across, h, sy)
+    let q = turned_bytes(p, across, padded(h))
+    // As far as `both_ways` goes: what gets beyond the edge comes back.
+    blur_down(mut q, padded(padded(h) / 4), padded(w), sx)
+    p = turned_bytes(q, padded(padded(h) / 4), across * 4)
+    for y in 0..h {
+        let (row, to) = (p.view_of()[y * across..(y + 1) * across], b.pixels.slice_mut(y * w, (y + 1) * w))
+        for x in 0..w { to[x] = row[x / 4] >> (x % 4 * 8).to_u32() << 24 }
+    }
+}
+
+/// Rows become columns in a picture of bytes, with four in each number. Both sides of it are multiples of four.
+@overflow(wrap)
+priv fn turned_bytes(p: [u32], width: u64, height: u64) -> Vec<u32> {
+    let across = padded(height / 4)
+    let out = Vec.filled<u32>(across * width * 4, 0)
+    for y in 0..height / 4 {
+        let at = y * 4 * width
+        let (a, b, c, d) = (p[at..at + width], p[at + width..at + 2 * width], p[at + 2 * width..at + 3 * width], p[at + 3 * width..at + 4 * width])
+        for x in 0..width {
+            for i in 0..4u32 {
+                let k = i * 8
+                out[(x * 4 + i.to_u64()) * across + y] = a[x] >> k & 255 | (b[x] >> k & 255) << 8 | (c[x] >> k & 255) << 16 | (d[x] >> k) << 24
+            }
+        }
+    }
+    out
 }
 
 /// Lets what works down the columns of a picture work down and across. It gets the pixels, how wide a row is, how many there are, and

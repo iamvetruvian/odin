@@ -11,7 +11,7 @@ priv fn best_chars(d: [u8]) -> (u64, bool) {
         let at = u32_at(d, 8 + 8 * i)
         let unicode = platform == 0 || (platform == 3 && (encoding == 1 || encoding == 10))
         let r: u64 = match u16_at(d, at) {
-            12 if unicode => 5
+            12 | 13 if unicode => 5
             4 if unicode => 4
             6 if unicode => 3
             4 if platform == 3 && encoding == 0 => 2
@@ -42,8 +42,8 @@ pub fn Font.glyph(f: Font, c: u32) -> u32 {
     let g = f.own_glyph(c)
     if g != 0 { return g }
     // Spaces look like the plain one, and many fonts lack them. `blank` says how wide such a space is. A hyphen that doesn't break looks like the one that does, which is
-    // another character than the `-` of keyboards: as in Chrome that of the next font stands for one that is missing.
-    match c { 0x2011 => f.own_glyph(0x2010), _ if c == 0xA0 || is_blank(c) => f.glyph(' '), _ => 0 }
+    // another character than the `-` of keyboards: as in Chrome that of the next font stands for one that is missing. So does the wide space of Chinese and Japanese, whose lines are higher.
+    match c { 0x2011 => f.own_glyph(0x2010), WIDE_SPACE => 0, _ if c == 0xA0 || is_blank(c) => f.glyph(' '), _ => 0 }
 }
 
 /// The same without one that stands in for it.
@@ -52,14 +52,16 @@ fn Font.own_glyph(f: Font, c: u32) -> u32 {
     if g < f.glyphs { g } else { 0 }
 }
 
+const WIDE_SPACE: u32 = 0x3000
+
 /// Whether it is a space of another width than the plain one.
-priv fn is_blank(c: u32) -> bool { c >= 0x2000 && (c <= 0x200A || c is 0x202F | 0x205F | 0x3000) }
+priv fn is_blank(c: u32) -> bool { c >= 0x2000 && (c <= 0x200A || c is 0x202F | 0x205F | WIDE_SPACE) }
 
 /// How wide such a space is in a font that has only the plain one, or how high in lines that run `down`: by its name in Unicode, and the narrow
 /// one that doesn't break is half as wide as the plain one.
 fn Font.blank(f: Font, face: Face, c: u32, down: bool) -> f32 {
     let (like, parts) = match c {
-        0x2001 | 0x2003 | 0x3000 => (0u32, 1.0f32)
+        0x2001 | 0x2003 | WIDE_SPACE => (0u32, 1.0f32)
         0x2000 | 0x2002 => (0u32, 2.0f32)
         0x2004 => (0u32, 3.0f32)
         0x2005 => (0u32, 4.0f32)
@@ -103,11 +105,13 @@ priv fn find_glyph(d: [u8], at: u64, c: u64) -> u64 {
             let first = u16_at(d, at + 6)
             if c >= first && c - first < u16_at(d, at + 8) { u16_at(d, at + 10 + 2 * (c - first)) } else { 0 }
         }
-        12 => {
+        12 | 13 => {
             let count = u32_at(d, at + 12)
             let group = at + 16 + 12 * first_where(count, { i => u32_at(d, at + 20 + 12 * i) >= c })
             let start = u32_at(d, group)
-            if group >= at + 16 + 12 * count || c < start { 0 } else { (u32_at(d, group + 8) + c - start) & 0xFFFF_FFFF }
+            if group >= at + 16 + 12 * count || c < start { return 0 }
+            // In the second all characters of a group have the same glyph.
+            (u32_at(d, group + 8) + if u16_at(d, at) == 12 { c - start } else { 0 }) & 0xFFFF_FFFF
         }
         _ => 0
     }
@@ -133,7 +137,7 @@ fn char_ranges(d: [u8], at: u64, symbols: bool) -> Vec<(u64, u64)> {
             let size = u16_at(d, at + 6)
             [(u16_at(d, at + 16 + size + 2 * i), u16_at(d, at + 14 + 2 * i)) for i in 0..size / 2]
         }
-        12 => [(u32_at(d, at + 16 + 12 * i), u32_at(d, at + 20 + 12 * i)) for i in 0..std.num.min(u32_at(d, at + 12), d.len() / 12)]
+        12 | 13 => [(u32_at(d, at + 16 + 12 * i), u32_at(d, at + 20 + 12 * i)) for i in 0..std.num.min(u32_at(d, at + 12), d.len() / 12)]
         _ => [(0, 255)]
     }
     if symbols { ranges.push((0, 255)) }

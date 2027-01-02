@@ -68,6 +68,7 @@ pub struct Browser {
     pub downloads: Vec<Download> = []
     /// Downloads waiting for a user Save-As decision while streaming to a private temp file.
     pending_saves: Vec<PendingSave> = []
+    had_downloads: bool = false
     /// Whose last Save as the user cancelled, while more files from that page wait.
     cancelled_page: u32 = 0
     options: Options
@@ -84,11 +85,17 @@ pub struct Browser {
     save_at: u64 = std.u64.MAX
     /// When free memory goes back to the system.
     trim_at: u64 = std.u64.MAX
+    /// What macOS calls this process, and when we say again that it is an app: `stay_an_app`. Nobody wakes up for that.
+    own_task: u32 = 0
+    ranks_at: u64 = 0
     /// When to look whether there is enough of it: `room.blood`.
     looks_at: u64 = std.u64.MAX
     /// Whether films in HEVC have come out of the chip here, and when it is time to find out: `chips.blood`.
     has_hevc: bool = false
     chip_at: u64 = std.u64.MAX
+    /// How often a process with the graphics card broke while it painted WebGL.
+    easels_broken: u32 = 0
+    lookout: Lookout = Lookout {}
     spelling: Spelling = Spelling {}
     guessed: Guesses = Guesses {}
     placings: Vec<Placing> = []
@@ -97,7 +104,7 @@ pub struct Browser {
     pub shows_screens: bool = false
     fonts: SystemFonts = SystemFonts {}
     /// Where the list of fonts comes from, and whether that is all of it.
-    installed: view std.sync.Channel<(Vec<FontFile>, bool)>
+    installed: view std.sync.Channel<(Vec<FontFile>, Vec<(str, str)>, bool)>
     unpacker: view Unpacker
     writer: view Writer
     chores: view Chores
@@ -126,8 +133,18 @@ pub struct Browser {
     tools_next_sub: u32 = 0x8000_0000
     traced: Vec<TracedRequest> = []
     devtools_prefs_cache: Option<DevToolsPrefs> = .None
-    plugins: Vec<Plugin> = []
+    pub plugins: Vec<Plugin> = []
+    plugin_loads: Vec<PluginLoad> = []
+    panels: Vec<Panel> = []
+    /// A page call: the run, the plugin that asked, and the document that can answer.
+    guest_calls: Vec<(u32, u32, u32)> = []
+    /// Those that wait for their turn, and which run of those has it until when, among the pages that nobody sees: `let_guests`.
+    guest_line: Vec<GuestAsk> = []
+    guest_run: u32 = 0
+    guest_until: u64 = 0
     plugin_commands: Vec<PluginCommand> = []
+    /// Until when nobody at the door is heard, since plugins were just started, or the end of time: `plugins_began`.
+    plugins_due: u64 = std.u64.MAX
     judged: Vec<Judged> = []
     /// Channels between processes.
     lines: Vec<Line> = []
@@ -211,6 +228,10 @@ pub struct Browser {
     cleared: u64 = 0
     /// Tabs that were, the one that closed last at the end, and where each was in the strip: `past.blood`.
     closed: Vec<(PastTab, u64)> = []
+    /// All bookmarks as they were before somebody deleted a folder of them: `drop_folder`.
+    dropped: Vec<str> = []
+    /// The plugin that somebody removed last, with what it kept: `remove_plugin`.
+    removed: Option<Plugin> = .None
     /// Addresses that somebody typed without a scheme: `with_scheme`.
     no_scheme: Vec<str> = []
 }
@@ -231,6 +252,12 @@ pub enum News {
     Ready(i32)
     /// `Browser.guess`: what the search engine offers for this.
     Guessed { text: str, words: Vec<str> }
+    /// The files to ask about, for the user to read before adding a plugin.
+    PluginReady(PluginCopy)
+    /// Why there is nothing to ask about.
+    NoPlugin(str)
+    /// Somebody added a plugin: what to say of that, and its `Plugin.key` if it has a panel, or "".
+    PluginAdded { text: str, panel: str }
     /// The process of this window's interface is gone, by a mistake of ours, and why. `open_interface` brings another one.
     FaceGone { window: u32, why: str }
     /// The `about:devtools` process of this window crashed.
@@ -254,6 +281,11 @@ pub enum News {
     Pick { page: u32, many: bool, accept: str, folder: bool }
     /// It wants a date, a time or a colour; `send` it `Chosen`. `top`: the page of the tab that it is in.
     Choose { page: u32, top: u32, choose: page.Choose }
+    /// A list opened in this frame, which has too little room for it: `send` it `HangRoom`. Its field is at `area` in the view of the frame, and at `place` in that
+    /// of the tab's page, `top`.
+    WantsRoom { page: u32, top: u32, area: page.ItemArea, place: page.ItemArea }
+    /// How that list looks now, or without a picture that it is gone: `Out.Hangs`.
+    Hangs { page: u32, above: bool, x: f32, y: f32, width: f32, look: page.Small }
     /// The user is in a field of this page where they may sign in with one of these names: `pick_login`. Or they may take the password `made` there:
     /// `pick_new`. Or it is for something else, and they may take one of the `cards`: `pick_card`; each has the text for this field and those for others.
     /// `keys`: the names of passkeys, for `pick_passkey`. `top`: as above. `host`: that of a frame.
@@ -324,6 +356,8 @@ pub enum News {
     Saved(str)
     /// An interactive download is streaming to a temp file and needs a Save-As path via `finish_save_as`.
     SaveAs { id: u32, window: u32, name: str, folder: str }
+    /// The same for people: which of the downloads it is, and what to say.
+    Kept { id: u32, text: str }
     /// Somebody opened an address from outside, or went to a tab in another window: the window of `front` should come to the front, by the
     /// right of this token of the desktop, if there is one.
     Raise(str)
@@ -336,7 +370,7 @@ pub enum News {
     /// The browser shall end, or only this window: `ask_to_end`.
     Quit
     Ends(u32)
-    /// Whoever gives the commands wants the window like this. `view`: where it is and the size of its page, for `Normal`.
+    /// Whoever gives the commands wants the window like this. `view`: where it is and how large, with its bar, for `Normal`.
     Place { pose: Pose, view: page.View }
     /// What became of `run`.
     Answer(Answer)
@@ -347,7 +381,7 @@ pub enum News {
 /// The page that it is about, or 0.
 pub fn News.page(n: News) -> u32 {
     match n {
-        .Frame { page, .. } | .Cursor { page, .. } | .Caret { page, .. } | .Menu { page, .. } | .Pick { page, .. } | .Choose { page, .. } | .TakeMouse { page, .. } | .Found { page, .. }
+        .Frame { page, .. } | .Cursor { page, .. } | .Caret { page, .. } | .Menu { page, .. } | .Pick { page, .. } | .Choose { page, .. } | .WantsRoom { page, .. } | .Hangs { page, .. } | .TakeMouse { page, .. } | .Found { page, .. }
         | .Asked { page, .. } | .Popup { page, .. } | .Took { page, .. } | .Handed { page, .. } | .Zooms { page, .. } | .Swipes { page, .. } | .DroppedAbove { page, .. } | .Drags { page, .. } | .Hint { page, .. } | .Complaint { page, .. } | .Aims { page, .. }
         | .Access { page, .. } | .Logins { page, .. } | .Signs { page, .. } | .WantsScreen { page, .. } | .Little { page, .. } => page
         .WantsSelected(page) | .ReadsClipboard(page) | .Film(page) => page
@@ -406,6 +440,7 @@ struct Page {
     speaker: u32 = 0
     in_parts: InParts = InParts {}
     url: str = ""
+    manifest: Option<PluginFile> = .None
     origin: str = ""
     /// What suites know the way to its document by: `driver/events.blood`.
     way: u32 = 0
@@ -422,6 +457,9 @@ struct Page {
     is_pdf: bool = false
     /// How far that has come.
     reached: Option<page.Stage> = .None
+    guests: Vec<u32> = []
+    /// Wishes of plugins that hear of what appears, which a page may make happen by itself, or of what somebody types: (who, id, whether it is the first).
+    guest_wishes: Vec<(u32, u64, bool)> = []
     /// How many requests of it and of what is in it were left out: `quiet.blood`.
     left_out: u32 = 0
     view: page.View
@@ -434,9 +472,11 @@ struct Page {
     box_spots: Vec<(u32, u32, u32, u32)> = []
     box_went: i32 = 0
     box_is_new: bool = false
-    /// How it lay in there when it was complete the last time, and which spots are new since somebody took it from there: `Browser.sheet_picture`.
+    /// How it lay in there when it was complete the last time, and which spots are new since somebody took it from there: `Browser.sheet_picture`. And of it and of its box, whether the
+    /// first rows lie behind the last ones as they are: `Sheet.go_round`.
     shows: Lies = Lies {}
     spots: Vec<(u32, u32, u32, u32)> = []
+    go_round: [bool; 2] = [false; 2]
     /// How it goes on moving when the page is late: `coast.blood`.
     coast: Coasting = Coasting {}
     /// How far it is beyond its ends right now: `pull.blood`.
@@ -444,7 +484,7 @@ struct Page {
     /// That picture while nobody sees it, and when it is time for that: `packed.blood`.
     packed: Option<Packed> = .None
     pack_at: u64 = std.u64.MAX
-    /// When somebody saw it last, or when it began, and whether the user typed or pasted something there: `room.blood`.
+    /// When somebody saw it last, and whether the page said the user wrote there: `room.blood`.
     left_at: u64 = 0
     is_written: bool = false
     /// Pictures of the film below it: `below.blood`.
@@ -457,15 +497,21 @@ struct Page {
     chip_asked: bool = false
     /// The browser itself wants to know what that can do, and the page doesn't.
     chip_is_tried: bool = false
+    /// What paints its WebGL by the graphics card, and whether that has begun: `easels.blood`.
+    easel: Sense = Sense {}
+    paints: bool = false
     /// What its process knows of that: `page.In.Sees`.
     sees: page.Picture = .None
     /// How it moved since it was complete the last time, and what changed of it then: `News.Frame`.
     slid: Option<Slid> = .None
     fresh: Vec<(u32, u32, u32, u32)> = []
-    /// Its socket takes no more for now.
+    /// Its socket takes no more for now. And whether that is so for one of its Workers, as it knows: `page.In.WorkerFull`.
     is_full: bool = false
+    worker_full: bool = false
     /// When somebody asked for its document.
     begun: u64 = 0
+    /// Which copy its process has for the keys of its agent: `Agent.copy`.
+    copy: u32 = 0
     /// When the user last did something in it, and what they did with their hands: agents and frames count for `touched`, too.
     touched: u64 = 0
     used: u64 = 0
@@ -496,6 +542,8 @@ struct Page {
     seen: Option<page.Glimpse> = .None
     /// It got something that the user did, from the page around it: `take_handed`.
     is_handed: bool = false
+    /// The page number of the frame holding the keyboard, not reused when it loads another document.
+    keys_in: u32 = 0
     /// Tab brought the focus into this frame, and nothing came after it: its page may pass that on, or show what has the focus.
     is_tabbed: bool = false
     /// What its server lets it use, and what the page around a frame does: `allows.blood`.
@@ -567,6 +615,8 @@ struct Page {
     /// with loading.
     how: Arrival = .Push
     is_first: bool = false
+    /// The page around it made the document in it, or another part of that page did, and nobody else who may send it elsewhere: `maker_of`.
+    is_part: bool = false
     /// Without being open: nothing is on its way for the empty frame whose place it keeps.
     is_loaded: bool = false
     /// Until this page loads, it and its frames get nothing from the cache.
@@ -613,7 +663,7 @@ struct Page {
     returns_to: u64 = 0
     // `Showing`, of the entry of the history that it is at.
     state: Option<Vec<u8>> = .None
-    scroll_y: f32 = 0.0
+    scroll: (f32, f32) = AT_START
     source: Option<page.Made> = .None
     mark: Mark = Mark {}
     came: page.Came = .Anew
@@ -623,6 +673,8 @@ struct Page {
     module: bool = false
     credentials: page.Credentials = .SameOrigin
     sandbox: Option<str> = .None
+    /// What the element says of a frame that this page is in: `sandbox` has that with what the page around it may do, and with what the headers of this document said.
+    element_sandbox: Option<str> = .None
     name: str = ""
     /// What a Worker was told before its script came.
     mail: Vec<(Vec<u8>, str, Vec<u32>)> = []
@@ -714,13 +766,17 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ()) -> Restart
                         let _ = profile.read_from(if id == 0 { name.clone() } else { "space-$id/$name" }, { data => (try network.load_cookies(data, user)).ok() })
                     }
                 }
-                let answers = "${cache_folder()}/answers/${file_name(profile.folder)}"
-                make_private(answers)
-                clean_leftovers(answers)
-                network.keep_answers(answers)
+                // Each start of a test suite has another folder, and nobody would take these away again.
+                if options.driver.is_none() {
+                    let answers = "${cache_folder()}/answers/${file_name(profile.folder)}"
+                    make_private(answers)
+                    clean_leftovers(answers)
+                    network.keep_answers(answers)
+                }
             }
-            let installed: std.sync.Channel<(Vec<FontFile>, bool)> = std.sync.Channel.new(3)
+            let installed: std.sync.Channel<(Vec<FontFile>, Vec<(str, str)>, bool)> = std.sync.Channel.new(4)
             let (folders, list) = (font_folders(), "${cache_folder()}/fonts")
+            let settings = "${std.sys.Env.var("XDG_CONFIG_HOME") ?? "${home()}/.config"}/fontconfig"
             let (host, unpacker, writer, chores, keeper) = (Host { listener: options.listener }, Unpacker.new(), Writer.new(), Chores.new(), Chores.new())
             let driver = std.mem.replace(mut options.driver, .None)
             let (is_driven, is_watched) = (driver.is_some(), driver is .Some(d) && d.talk.is_on)
@@ -737,17 +793,20 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ()) -> Restart
                 speaker: sound.Speaker.new(), databases: Databases {}, secret: seed(), driver: move driver, is_driven, is_watched, all_shown, users: [(ANYBODY, Guise {}), (0, Guise {})], closed: move closed, grants: move grants,
             }
             b.after_restart(held)
+            b.recall_unfinished_downloads()
             b.recall_chip()
             // Before the network runs, or this would undo what Windows says there.
             b.use_ways(b.options.ways.clone(), b.options.trusts.clone())
             scope {
                 let hands: std.tasks.Task<(), std.tasks.NoError> = fork { network.run() }
                 let finder: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let named = if std.os.linux() { chosen_fonts(settings, "/etc/fonts") } else { [] }
                     let all = installed_fonts(folders, list, { some, is_all =>
-                        let _ = installed.try_send((some.clone(), is_all))
+                        let _ = installed.try_send((some.clone(), with_letters(named, some), is_all))
                         bell.wake()
                     })
-                    let _ = installed.try_send((all, true))
+                    let chosen = with_letters(named, all)
+                    let _ = installed.try_send((all, chosen, true))
                     bell.wake()
                 }
                 let packs: std.tasks.Task<(), std.tasks.NoError> = fork { unpacker.run() }
@@ -818,6 +877,8 @@ priv fn Browser.close(move b: Browser) needs { Machine } {
 /// Nobody comes in any more: whoever wants to is the next browser, once this one has written what it keeps.
 priv fn Browser.close_door(mut b: Browser) needs { Machine } {
     if b.host.listener < 0 { return }
+    // Whoever hears nothing asks the next one: `run_in_session`. What has begun here ends with this one.
+    for g in mut b.host.guests { if g.script.is_some() && !b.options.window { g.tell(Told { text: "The browser in the background went away", data: [], failed: true }) } }
     // The file goes first: once nobody listens the next one puts theirs there.
     if b.options.door != "" { std.sys.Fs.remove(b.options.door) ?? () }
     b.unwatch(b.host.listener)
@@ -860,9 +921,15 @@ pub fn Browser.save(mut b: Browser) needs { Machine } {
     b.save_at = std.u64.MAX
     if b.options.profile == "" { return }
     if b.options.only_opens && !b.is_driven && b.profile.folder != "" { b.keep("${b.profile.folder}/https-only", pack(b.net.strict_hosts())) }
-    if b.profile.folder != "" { b.keep("${b.profile.folder}/lookers", pack(b.net.save_lookers())) }
     b.profile.cookies = b.net.save_cookies()
     b.profile.guests = b.net.save_guests()
+    if b.is_driven {
+        // A test suite reads its cookies and what its pages store, soon after, and waits for each browser that ends. So that doesn't wait for the disk.
+        b.profile.places_changed = false
+        for (file, data) in move b.profile.changes() { b.keep(file, move data, 0, .None) }
+        return b.save_caches()
+    }
+    if b.profile.folder != "" { b.keep("${b.profile.folder}/lookers", pack(b.net.save_lookers())) }
     for (file, data) in move b.profile.changes() { b.keep(file, move data) }
     for user in [s.user() for s in b.profile.spaces if s.is_apart] {
         let folder = b.profile.folder_of_user(user)
@@ -871,6 +938,9 @@ pub fn Browser.save(mut b: Browser) needs { Machine } {
     }
     b.save_caches()
     b.save_tabs()
+    b.save_downloads()
+    b.save_unfinished_downloads()
+    b.save_plugins()
 }
 
 fn Browser.save_soon(mut b: Browser) needs { std.sys.Clock } { b.save_at = std.num.min(b.save_at, std.sys.Clock.now() + SAVE_AFTER) }
@@ -886,7 +956,7 @@ pub fn Browser.wait(mut b: Browser, also: [Watch], until: Option<u64>) -> Vec<Ne
     // `forget_page`
     b.pages.retain { p => p.number != 0 }
     let all = also.to_vec()
-    for fd in [b.host.listener, b.host.input] { if fd >= 0 { all.push(Watch { fd }) } }
+    if b.plugins_due == std.u64.MAX { for fd in [b.host.listener, b.host.input] { if fd >= 0 { all.push(Watch { fd }) } } }
     for g in b.host.guests { all.push(Watch { fd: g.fd, write: g.outbox.len() > 0 }) }
     if b.speaker.fd >= 0 { all.push(Watch { fd: b.speaker.fd, write: b.speaker.wants_write() }) }
     for s in b.peers.sockets { all.push(Watch { fd: s.fd }) }
@@ -897,9 +967,11 @@ pub fn Browser.wait(mut b: Browser, also: [Watch], until: Option<u64>) -> Vec<Ne
     for fd in b.key_fds() { all.push(Watch { fd }) }
     for fd in b.sticks.fds() { all.push(Watch { fd }) }
     all.append_move(b.chip_watches())
+    for p in b.pages { if p.easel.fd() >= 0 { all.push(Watch { fd: p.easel.fd() }) } }
     b.watch(all)
     b.flush()
     if b.show_shares() { b.flush() }
+    if b.tell_paces() { b.flush() }
     // Not when this ends, or whoever waits for them would never hear of it.
     for number in [p.number for p in b.pages if p.is_full && p.waiting() > MAX_WAITING] { b.lose_page(number, "it stopped listening") }
     let now = std.sys.Clock.now()
@@ -914,7 +986,7 @@ pub fn Browser.wait(mut b: Browser, also: [Watch], until: Option<u64>) -> Vec<Ne
             b.hear_network()
         } else if e.token.raw >= WATCHED {
             let fd = (e.token.raw - WATCHED).to_i32()
-            if b.hear_device(fd) || b.hear_chip(fd) { continue }
+            if b.hear_device(fd) || b.hear_chip(fd) || b.hear_easel(fd) { continue }
             if fd == b.routes.fd { b.hear_routes(); continue }
             if fd == b.speaker.fd { b.feed_speaker() } else if b.hears_peer(fd) { b.hear_peer(fd) } else if fd == b.finder.fd { b.hear_names() } else if b.hears_guest(fd) { b.hear_guest(fd) } else if b.key_fds().contains(fd) { b.hear_key(fd) } else if b.driver is .Some(d) && fd == d.input { driver.hear(mut b) } else { b.news.push(.Ready(fd)) }
         } else {
@@ -1010,6 +1082,20 @@ priv fn Browser.flush(mut b: Browser) needs { Machine } {
     for p in [p.number for p in b.pages if p.is_ahead && p.role is .Child(parent) && !b.is_full(parent)] { b.painted(p) }
 }
 
+/// Tells pages whether one of their Workers is behind. A film that gives each picture to a slow one goes at its pace then, or hundreds of megabytes would wait here. Answers whether
+/// anybody has to hear something new.
+fn Browser.tell_paces(mut b: Browser) -> bool {
+    let (slow, is_new): (Vec<u32>, bool) = ([], false)
+    for p in b.pages { if p.is_full && p.kind is .Worker && p.role is .Child(by) { slow.push(by) } }
+    for p in mut b.pages {
+        let is_full = slow.contains(p.number)
+        if std.mem.replace(mut p.worker_full, is_full) == is_full { continue }
+        p.send(.WorkerFull(is_full))
+        is_new = true
+    }
+    is_new
+}
+
 // --- Page processes -----------------------------------------------------------------------------
 
 fn Page.fd(p: Page) -> i32 { if p.process is .Some(c) { c.fd } else { -1 } }
@@ -1017,8 +1103,8 @@ fn Page.fd(p: Page) -> i32 { if p.process is .Some(c) { c.fd } else { -1 } }
 /// Has room for two pictures more than it shows, so that one with another size fits beside the last one, wherever that lies, and in a tab for rows beyond the
 /// view of each. Only what is written to takes memory.
 fn Page.make_room(mut p: Page) needs { Paper } {
-    let (all, is_ours) = (area_of(p.view), p.role is .Interface(_) | .Tools(_))
-    let need = 3 * (all + if is_ours { 0 } else { page.MOST_SPARE / 4 * 5 })
+    let (all, is_ours) = (area_of(p.view) + page.pixels_of(p.view).0.to_u64() * TWICE.to_u64(), p.role is .Interface(_) | .Tools(_))
+    let need = 3 * (all + if is_ours { 0 } else { page.most_beyond(p.view) })
     // One box scrolls by itself at the most. A process that waits for its page has this already.
     let belts = std.num.max(if is_ours { 0u64 } else { all + page.MOST_ON_BELT }, p.sheet.belts)
     if p.process.is_none() || p.sees == .None || p.sheet.fd < 0 || need <= p.sheet.room && p.laid.room <= p.sheet.laid { return }
@@ -1042,9 +1128,6 @@ priv fn Page.flush(mut p: Page) -> bool needs { std.os.Libc } {
 }
 
 fn Page.send(mut p: Page, message: page.In) {
-    // This counts in a frame too, even when it shares the process of its parent.
-    if message is .Paste(_) | .Compose { .. } | .Respell(_) | .Files { dropped: true, .. } | .Access(.Fill { .. }) | .Access(.Write { .. })
-        || message is .Key(k) && (k.text != "" || k.key is "Enter" | "Backspace" | "Delete") { p.is_written = true }
     if p.host != 0 { return p.queue.push(message.clone()) }
     let c = std.mem.replace(mut p.process, .None)
     if move c is .Some(c) {
@@ -1066,6 +1149,7 @@ fn Page.stop(mut p: Page) needs { std.os.Libc, std.sys.ProcSys, Sockets } {
     p.in_parts = InParts {}
     if move std.mem.replace(mut p.process, .None) is .Some(c) { c.stop() }
     p.chip.stop()
+    p.easel.stop()
 }
 
 /// Whether a page is still there.
@@ -1197,14 +1281,14 @@ pub fn Browser.open_interface(mut b: Browser, window: u32, html: str, view: page
 
 /// Starts a page of ours, whose scripts get `odin`. Its document is still to come, as the body of request 0.
 /// Answers 0 when it can't start.
-fn Browser.open_trusted(mut b: Browser, role: Role, view: page.View, address: str, scripts: Vec<str>) -> u32 needs { Machine } {
+fn Browser.open_trusted(mut b: Browser, role: Role, view: page.View, address: str, scripts: Vec<str>, kept: str = "") -> u32 needs { Machine } {
     let number = b.start_page(role, view, if role is .Interface(_) { .Clear } else { .None }) ?? return 0
     let i = b.page(number) ?? return 0
     b.pages[i].is_open = true
     b.pages[i].url = address.clone()
     b.pages[i].send(.Open(page.Opening {
-        url: address.clone(), referrer: "", cookies: page.SeenCookies {}, local: [], session: [], history_length: 1, state: .None, scroll_y: 0.0,
-        user_agent: USER_AGENT, languages: b.languages.clone(), zone_offset: zone_minutes(), zone_name: b.zone_name.clone(), scripts: scripts.clone(), trusted: true,
+        url: address.clone(), referrer: "", cookies: page.SeenCookies {}, local: [], session: [], history_length: 1, state: .None, scroll: (0.0, 0.0),
+        user_agent: USER_AGENT, languages: b.languages.clone(), zone_offset: zone_minutes(), zone_name: b.zone_name.clone(), scripts: scripts.clone(), kept: kept.clone(), trusted: true,
     }))
     b.pages[i].send(.Head(text_head(address, "text/html;charset=utf-8")))
     number
@@ -1229,7 +1313,7 @@ pub fn Browser.open_tools_page(mut b: Browser, window: u32, html: str, view: pag
     b.pages[i].is_open = true
     b.pages[i].url = "about:devtools"
     b.pages[i].send(.Open(page.Opening {
-        url: "about:devtools", referrer: "", cookies: page.SeenCookies {}, local: [], session: [], history_length: 1, state: .None, scroll_y: 0.0,
+        url: "about:devtools", referrer: "", cookies: page.SeenCookies {}, local: [], session: [], history_length: 1, state: .None, scroll: (0.0, 0.0),
         user_agent: USER_AGENT, languages: b.languages.clone(), zone_offset: zone_minutes(), zone_name: b.zone_name.clone(), scripts: [], trusted: true,
     }))
     b.pages[i].send(.Head(text_head("about:devtools", "text/html;charset=utf-8")))
@@ -1367,7 +1451,7 @@ fn Browser.drop_page(mut b: Browser, number: u32) needs { Machine } {
 fn Browser.end_process(mut b: Browser, i: u64) needs { Machine } {
     if !(b.pages[i].reached is .Some(.Loaded)) && !(b.pages[i].kind is .Worker) { driver.note(mut b, b.pages[i].number, "", .Aborts) }
     // Others in this process hear that, too.
-    b.rest_chip(b.pages[i].number)
+    b.leave_card(b.pages[i].number)
     b.leave_process_to_others(i)
     if b.pages[i].fd() >= 0 { std.sys.Poll.deregister(mut b.poll, b.pages[i].fd()) ?? () }
     b.net.forget(b.pages[i].number)
@@ -1378,6 +1462,7 @@ fn Browser.end_process(mut b: Browser, i: u64) needs { Machine } {
     b.pages[i].stop()
     // Nobody may ask it any more.
     b.pages[i].is_open = false
+    if !b.pages[i].guests.is_empty() { b.invite_guests(i) }
     let number = b.pages[i].number
     b.leave_shared(number)
     b.end_questions(number)
@@ -1390,6 +1475,7 @@ fn Browser.end_process(mut b: Browser, i: u64) needs { Machine } {
     if b.page(number) is .Some(i) { b.leave_service(i) }
     b.leave_databases(number)
     b.leave_windows(number)
+    b.panels.retain({ x => x.page != number && x.face != number })
     if b.tabs.any({ t => t.wish is .Some(w) && w.page == number }) { b.news.push(.Tabs) }
     for t in mut b.tabs {
         if t.dialog is .Some(d) && d.page == number { t.dialog = .None }
@@ -1402,7 +1488,7 @@ fn Browser.end_process(mut b: Browser, i: u64) needs { Machine } {
 /// Ends the process of a page that got nothing, and leaves its number to the network.
 fn Browser.retire(mut b: Browser, i: u64) needs { Machine } {
     if b.pages[i].fd() >= 0 { std.sys.Poll.deregister(mut b.poll, b.pages[i].fd()) ?? () }
-    b.rest_chip(b.pages[i].number)
+    b.leave_card(b.pages[i].number)
     b.pages[i].stop()
     b.forget_page(i)
 }
@@ -1428,7 +1514,7 @@ fn Browser.hear_page(mut b: Browser, number: u32, e: std.sys.PollEvent) needs { 
 
 /// Deals with what a page sent, for as long as its turn lasts.
 priv fn Browser.obey_all(mut b: Browser, number: u32) needs { Machine } {
-    let until = std.sys.Clock.now() + PAGE_TURN
+    let (until, leads) = (std.sys.Clock.now() + PAGE_TURN, false)
     loop {
         let i = b.page(number) ?? return
         let c = std.mem.replace(mut b.pages[i].process, .None)
@@ -1436,7 +1522,15 @@ priv fn Browser.obey_all(mut b: Browser, number: u32) needs { Machine } {
         let next = try c.next()
         b.pages[i].process = .Some(c)
         match move next {
-            .Ok(.Some(x)) => b.obey_speaker(number, move x)
+            .Ok(.Some(x)) => {
+                let goes = !leads && x.message is .Navigate(_)
+                b.obey_speaker(number, move x)
+                // What it said together with that still counts, however long it took here: in the next turn another page may be in its place.
+                if goes {
+                    until = std.sys.Clock.now() + PAGE_TURN
+                    leads = true
+                }
+            }
             .Ok(.None) => {
                 b.pages[i].is_behind = false
                 let ended = b.pages[i].ended.clone()
@@ -1476,15 +1570,15 @@ priv fn Browser.lose_one(mut b: Browser, number: u32, why: str) needs { Machine 
     let role = b.pages[i].role
     let dropped_asks = [a.0 for a in b.asks if a.1 == number]
     for id in dropped_asks { let _ = b.tools_asks_binary.remove(id) }
-    b.asks.retain({ a => a.1 != number })
+    if role is .Plugin { b.lose_plugin(number, why) } else { b.asks.retain({ a => a.1 != number }) }
     if role is .Spare { b.spares_fail = true }
     if role is .Interface(window) { b.news.push(.FaceGone { window, why: why.clone() }) }
     if role is .Tools(window) {
         b.reset_tools_window(window)
         b.news.push(.ToolsGone { window, why: why.clone() })
     }
-    if role is .Plugin { b.lose_plugin(number, why) }
     b.fail_runs(number, "The page crashed: $why")
+    if b.panel(number) is .Some(k) { return b.close_panel(k, "The plugin stopped") }
     if role is .Child(_) {
         if b.top_of(number) is .Some((top, tab)) {
             let text = "A frame or a Worker crashed: $why"
@@ -1578,6 +1672,9 @@ fn Browser.add_tab(mut b: Browser, select: bool, user: u32 = 0, from: u32 = 0, w
     let (hides_from, hides_until) = if is_users { (1u64, std.u64.MAX) } else { (0u64, 0u64) }
     let _ = try b.tabs.insert(at, Tab { id, window: b.fronts[k].id, page: 0, live: 0, url: "about:blank", title: "", session: Map.new(), told: Set.new(), user: whose, agent, beside: from, space: place, hides_from, hides_until })
     let old = b.fronts[k].active
+    // Whoever goes on in a new tab comes back to the page it is from, and not to those that wait behind.
+    let there = b.fronts[k].id
+    if select && from != 0 { for x in mut b.tabs { if x.id != id && x.window == there && x.beside == from { x.beside = 0 } } }
     if select || old == 0 {
         b.bring_up(id)
         // Whoever only wanted to look something up in a tab at the end comes back to this one.
@@ -1633,6 +1730,8 @@ fn Browser.bring_up(mut b: Browser, id: u32) needs { Machine } {
     }
     b.leave_full(was)
     b.fronts[k].active = id
+    // What a page asks there and nobody answered is over, or it would wait until somebody comes back: `ask_user`.
+    if !b.is_driven { for x in before { if !b.is_up(x) && b.tab(x) is .Some(o) && b.tabs[o].dialog is .Some(d) && d.page != 0 { b.answer(x, .None) } } }
     b.hide(before)
     // Their pictures have to be whole before the pages hear that somebody sees them.
     for i in b.row_with(t) { if b.page(b.tabs[i].page) is .Some(n) { b.unpack(n) } }
@@ -1680,8 +1779,9 @@ pub fn Browser.cover(b: Browser, number: u32) -> Option<view paint.Bitmap> from 
     .Some(b.pages[i].cover)
 }
 
-fn Browser.is_shown(b: Browser, id: u32) -> bool {
-    let t = b.tab(id) ?? return false
+fn Browser.is_shown(b: Browser, id: u32) -> bool { b.tab(id) is .Some(t) && b.is_shown_at(t) }
+
+fn Browser.is_shown_at(b: Browser, t: u64) -> bool {
     let k = b.front_at(b.tabs[t].window)
     (b.shows_at(k, t) || b.all_shown) && !b.fronts[k].is_away
 }
@@ -1713,6 +1813,7 @@ pub fn Browser.close_tab(mut b: Browser, id: u32) needs { Machine } {
         t = b.tab(id) ?? return
     }
     if b.fronts[b.front_at(b.tabs[t].window)].came_alone && b.tabs[t].opener is .Some((by, _)) && b.page(by) is .Some(i) { b.pages[i].stays_put = true }
+    driver.note_close(mut b, id)
     b.note_past(t)
     b.end_print(t)
     b.end_plea(t)
@@ -1731,6 +1832,8 @@ pub fn Browser.close_tab(mut b: Browser, id: u32) needs { Machine } {
         b.let_leave(number)
     }
     for number in [p.number for p in b.pages if p.role == .Resting(id)] { b.drop_page(number) }
+    // One that was on its way never comes now.
+    for r in [r.id for r in b.runs if r.tab == id && r.stage is .Loading] { b.finish(r, id, "The page went away before it answered.", [], true) }
     // Its small window went with it, and that was a tab as well.
     t = b.tab(id) ?? return
     let k = b.front_at(b.tabs[t].window)
@@ -1739,7 +1842,8 @@ pub fn Browser.close_tab(mut b: Browser, id: u32) needs { Machine } {
         b.fronts[k].active = 0
         let next = b.next_of(t)
         if opener is .Some(o) && b.tab(o) is .Some(x) && b.tabs[x].window == b.fronts[k].id { next = o }
-        if next != id { b.select(next) }
+        // Its window stays where it is: somebody may be in another one.
+        if next != id { b.bring_up(next) }
         b.hide(row)
     }
     let from = b.tabs[t].beside
@@ -1789,9 +1893,9 @@ pub fn Browser.move_tab(mut b: Browser, id: u32, to: u64) needs { Machine } {
         let mine = [i for i in 0..b.tabs.len() if b.tabs[i].window == x.window]
         let _ = try b.tabs.insert(if to < mine.len() { mine[to] } else { b.tabs.len() }, x)
     }
-    // Away from those that it stood beside it is alone.
-    if row != 0 && b.tab(id) is .Some(t) && !(t > 0 && b.tabs[t - 1].row == row || t + 1 < b.tabs.len() && b.tabs[t + 1].row == row) { b.leave_row(id) }
-    b.sort_tabs()
+    // Away from those that it stood beside it is alone. Above the page they go along, or whoever drags one a little too far would take them apart.
+    if b.has_side && row != 0 && b.tab(id) is .Some(t) && !(t > 0 && b.tabs[t - 1].row == row || t + 1 < b.tabs.len() && b.tabs[t + 1].row == row) { b.leave_row(id) }
+    b.sort_tabs(id)
     b.news.push(.Tabs)
 }
 
@@ -1805,6 +1909,8 @@ fn Browser.view_of(b: Browser, id: u32) -> page.View {
         let g = b.guise(t)
         if g.size is .Some((width, height)) { v = page.View { width, height, outer: g.size, ..v } }
         v.is_little = b.little(b.tabs[t].window).is_some()
+        // Among other tabs it is one of them.
+        v.is_popup = b.tabs[t].is_popup && (!b.has_window(t) || b.size_of(b.tabs[t].window).is_some())
         v.scale = g.ratio ?? v.scale
         if g.screen is .Some((width, height)) { v = page.View { screen_width: width, screen_height: height, ..v } }
         let has_scheme = false
@@ -1836,7 +1942,7 @@ fn Browser.view_of(b: Browser, id: u32) -> page.View {
         v = page.View { width: (v.width - b.tabs[t].tools_left - b.tabs[t].tools_right).max(1.0), height: (v.height - b.tabs[t].tools_below).max(1.0), ..v }
         if b.tabs[t].row != 0 {
             let row = b.places_in_row(t, v.width)
-            for (x, _, wide) in row { if x == id { v = page.View { width: wide, beside: row.len() > 1, ..v } } }
+            for (x, at, wide) in row { if x == id { v = page.View { width: wide, inset_x: v.inset_x + at, beside: row.len() > 1, ..v } } }
         }
     }
     page.View { width: v.width / zoom, height: v.height / zoom, scale: v.scale * zoom, zoom, fine: std.os.linux() && v.scale > 1.0, ..v }
@@ -1895,11 +2001,18 @@ fn Browser.sheet_size(b: Browser, number: u32) -> Option<(u32, u32)> {
 }
 
 /// That picture, for `Display.show_page`.
-fn Browser.sheet_picture(mut b: Browser, number: u32) -> Option<SheetPicture> {
+fn Browser.sheet_picture(mut b: Browser, number: u32) -> Option<SheetPicture> needs { Paper } {
     let (_, i) = (b.sheet_size(number)?, b.page(number)?)
-    let (l, is_lent, by, in_box) = (b.pages[i].shows, b.pages[i].coast.stands && !b.pages[i].coast.is_read, b.pages[i].coast.by, b.pages[i].coast.is_in_box())
-    let box: Option<BoxPicture> = if b.pages[i].box.at is .Some((x, y)) { .Some(BoxPicture { lies: b.pages[i].box.lies.moved(if in_box { by } else { 0 }), x, y, new: std.mem.take(mut b.pages[i].box_spots) }) } else { .None }
-    .Some(SheetPicture { page: number, fd: b.pages[i].sheet.fd, lies: l.moved(if in_box { 0 } else { by }), new: std.mem.take(mut b.pages[i].spots), stays: b.pages[i].coast.staying(l), came: b.pages[i].coast.came, is_lent, box: move box })
+    let (l, is_lent, by, in_box) = (b.pages[i].shows, b.may_paint_there(number), b.pages[i].coast.by, b.pages[i].coast.is_in_box())
+    let (lies, new, are_there) = (l.moved(if in_box { 0 } else { by }), std.mem.take(mut b.pages[i].spots), b.pages[i].go_round)
+    b.pages[i].sheet.go_round(lies, mut new, mut are_there[0])
+    let box: Option<BoxPicture> = if b.pages[i].box.at is .Some((x, y)) {
+        let x = BoxPicture { lies: b.pages[i].box.lies.moved(if in_box { by } else { 0 }), x, y, new: std.mem.take(mut b.pages[i].box_spots) }
+        b.pages[i].sheet.go_round(x.lies, mut x.new, mut are_there[1])
+        .Some(move x)
+    } else { .None }
+    b.pages[i].go_round = are_there
+    .Some(SheetPicture { page: number, fd: b.pages[i].sheet.fd, address: b.pages[i].sheet.address, lies, new: move new, stays: b.pages[i].coast.staying(l), came: b.pages[i].coast.came, is_lent, box: move box })
 }
 
 /// Whether there is a page with this number.
@@ -1912,6 +2025,9 @@ fn Page.picture_size(p: Page) -> (u32, u32) { if p.sheet.lies.across > 0 { (p.sh
 
 /// How large the picture of a page is, or (0, 0).
 pub fn Browser.picture_size(b: Browser, number: u32) -> (u32, u32) { if b.page(number) is .Some(i) { b.pages[i].picture_size() } else { (0, 0) } }
+
+/// Whether a page may be painting its next picture where the last one lies, so that nobody should begin to read that: `page.In.HasSheet`.
+pub fn Browser.may_paint_there(b: Browser, number: u32) -> bool { b.page(number) is .Some(i) && b.pages[i].coast.stands && !b.pages[i].coast.is_read }
 
 /// Whether there is a picture of a page.
 pub fn Browser.has_picture(b: Browser, number: u32) -> bool { if b.page(number) is .Some(i) { b.pages[i].has_picture() } else { false } }
@@ -1940,7 +2056,11 @@ pub fn Browser.is_as_large(b: Browser, number: u32) -> bool {
 pub fn Browser.send(mut b: Browser, number: u32, message: page.In) needs { std.sys.Clock } {
     let i = b.page(number) ?? return
     // Not letting go of a key: whoever opens a page with Enter may still hold that when the page is there, and has done nothing in it.
-    if message is .Mouse(page.Mouse { kind: .Down, .. }) | .Key(page.KeyPress { down: true, .. }) | .Paste(_) | .Access(.Press(_)) | .Little { .. } | .CopyImage(_) | .CanvasImage(_) { b.touch(i) }
+    if message is .Mouse(page.Mouse { kind: .Down, .. }) | .Key(page.KeyPress { down: true, .. }) | .Paste(_) | .Access(.Press(_)) | .Little { .. } | .CopyImage(_) | .CanvasImage(_) {
+        // Alt and Left, or the button at the side of the mouse, are for getting out of a page. It hears of them, but nobody did anything in it.
+        let leads_out = match message { .Key(e) => e.mods & (page.CONTROL | page.ALT | page.META) != 0 || e.key is "Alt" | "AltGraph" | "Control" | "Meta" | "Shift", .Mouse(m) => m.button is 3 | 4, _ => false }
+        b.touch(i, !leads_out)
+    }
     if message is .MouseLeft {
         b.pages[i].has_mouse = false
         b.pages[i].held = []
@@ -1972,14 +2092,14 @@ pub fn Browser.send(mut b: Browser, number: u32, message: page.In) needs { std.s
 /// A page that had the mouse for itself gave it back, and wasn't told to.
 pub fn Browser.got_mouse(mut b: Browser, number: u32) { if b.page(number) is .Some(i) { b.pages[i].gave_mouse = true } }
 
-/// Somebody does something in the page at that place.
-fn Browser.touch(mut b: Browser, i: u64) needs { std.sys.Clock } {
+/// Somebody does something in the page at that place. `is_deed`: they want to be there, as far as the history goes.
+fn Browser.touch(mut b: Browser, i: u64, is_deed: bool = true) needs { std.sys.Clock } {
     b.pages[i].touched = std.sys.Clock.now()
     b.pages[i].acted = true
     if !std.mem.replace(mut b.pages[i].may_sound, true) {
         for n in b.children_of(b.pages[i].number) { if b.page(n) is .Some(k) && b.pages[k].is_open && b.lets_sound(n) { b.pages[k].send(.MaySound) } }
     }
-    if b.tab(b.tab_with(b.pages[i].number)) is .Some(t) { b.tabs[t].note_use() }
+    if is_deed && b.tab(b.tab_with(b.pages[i].number)) is .Some(t) { b.tabs[t].note_use() }
 }
 
 /// When it is time to say that a page which shows doesn't answer.
@@ -2001,6 +2121,13 @@ fn Browser.rest_mouse(mut b: Browser, i: u64, x: f32, y: f32, tells: bool = true
     if tells { b.pages[i].send(.MouseRests { x, y }) }
 }
 
+/// Something of ours is closed that a page heard nothing of. If it had the mouse before, that is there now, or not in it any more.
+fn Browser.give_mouse_back(mut b: Browser, number: u32, at: Option<(f32, f32)>) needs { std.sys.Clock } {
+    let i = b.page(number) ?? return
+    if !b.pages[i].has_mouse { return }
+    if at is .Some((x, y)) { b.rest_mouse(i, x, y) } else { b.send(number, .MouseLeft) }
+}
+
 /// Answers what a tab asks; `None` cancels it. `password`: together with the name that a server wants.
 pub fn Browser.answer(mut b: Browser, id: u32, text: Option<str>, password: str = "") needs { Machine } {
     let t = b.tab(id) ?? return
@@ -2020,7 +2147,10 @@ pub fn Browser.answer(mut b: Browser, id: u32, text: Option<str>, password: str 
     let asker = if b.tabs[t].dialog is .Some(d) { d.page } else { 0 }
     if asker != 0 && b.tabs[t].dialog is .Some(d) { driver.note(mut b, asker, "", .Answers { kind: d.kind, text: text.clone() }) }
     b.tabs[t].dialog = .None
-    if asker == 0 && b.tabs[t].again.is_none() { return b.answer_leave(id, text.is_some()) }
+    if asker == 0 && b.tabs[t].again.is_none() {
+        b.news.push(.Tabs)
+        return b.answer_leave(id, text.is_some())
+    }
     if b.tabs[t].again is .Some((at, reload_all)) {
         if text.is_some() { b.revisit(id, at, reload_all, reload_all) } else { b.tabs[t].again = .None }
         return b.news.push(.Tabs)
@@ -2034,6 +2164,7 @@ pub fn Browser.answer(mut b: Browser, id: u32, text: Option<str>, password: str 
 /// Shows an address that somebody typed. If only what is behind the # is another, the page that is there scrolls to it.
 pub fn Browser.visit(mut b: Browser, id: u32, address: str, lead: Option<net.Initiator> = .None) needs { Machine } {
     let t = b.tab(id) ?? return
+    b.tabs[t].is_brought = false
     if b.tabs[t].going.is_some() || b.tabs[t].crashed != "" || !b.moves_page(b.tabs[t].live, typed(address)) { b.load(id, .None, typed(address), .Push, false, lead) }
 }
 
@@ -2077,12 +2208,14 @@ fn Browser.load_now(mut b: Browser, id: u32, from: Option<u32>, move n: page.Nav
     let view = b.view_of(id)
     // It needs no process of its own when it goes into that of the page that opened the tab.
     let origin = if (try url.parse(n.url, .None)) is .Ok(u) { u.origin() } else { "null" }
-    let found: Option<u32> = if b.host_by_opener(id, origin).is_some() { .Some(b.add_page(.Tab(id), view)) } else { b.take_page(.Tab(id), view) }
+    let found: Option<u32> = if b.host_by_opener(id, b.tabs[t].live, origin).is_some() { .Some(b.add_page(.Tab(id), view)) } else { b.take_page(.Tab(id), view) }
     let .Some(number) = found else { return b.stay(id, "A new page could not start", true) }
     let lead: Option<net.Initiator> = if kept is .Some(k) { .Some(k.clone()) } else if from is .Some(f) { b.initiator_of(f) } else { .None }
     if b.tabs[t].visit() is .Some(v) { fill_again(mut n, v.url, v.form) }
     let form = form_of(n)
-    b.tabs[t].going = .Some(Going { page: number, url: n.url.clone(), how, form, is_lent: !n.lent.is_empty(), source: n.source.clone(), mark: Mark.new(n.state), by_page: from.is_some() || kept.is_some(), via: lead.clone() })
+    // The file of what is to be printed ends once something else is in its tab, so nobody comes back to it.
+    let ends = how is .Push && b.tabs[t].print is .Some(p) && !p.is_at(n.url)
+    b.tabs[t].going = .Some(Going { page: number, url: n.url.clone(), how: if ends { .Replace } else { how }, form, is_lent: !n.lent.is_empty(), source: n.source.clone(), mark: Mark.new(n.state), by_page: from.is_some() || kept.is_some(), via: lead.clone() })
     if b.tabs[t].opener.is_none() { b.tabs[t].goal = n.url.clone(); b.tabs[t].goal_from = lead.clone() }
     b.tabs[t].loading = true
     b.tabs[t].crashed = ""
@@ -2205,11 +2338,15 @@ fn Browser.revisit(mut b: Browser, id: u32, at: u64, reload: bool, reload_all: b
 }
 
 /// Back or forward as the user wants it, with 1 or -1: to the next entry where they were on purpose.
-pub fn Browser.step(mut b: Browser, id: u32, way: i32) needs { Machine } {
+pub fn Browser.step(mut b: Browser, id: u32, way: i32, behind: bool = false) needs { Machine } {
     let t = b.tab(id) ?? return
     let n = way
     while b.entry_from(t, n) is .Some(to) {
-        if !b.tabs[t].visits[to].passed { return b.go_to(id, to) }
+        if !b.tabs[t].visits[to].passed {
+            if behind { return b.duplicate(id, .Some(to)) }
+            b.tabs[t].come_back(to)
+            return b.go_to(id, to)
+        }
         n += way
     }
 }
@@ -2233,6 +2370,8 @@ fn Browser.go_to(mut b: Browser, id: u32, to: u64, asked: bool = false) needs { 
     }
     let (frames, moves) = b.steps_to(t, to)
     if !asked && b.first_to_ask(t, to, frames) is .Some(number) { return b.set_out(id, number, 0, false, .Step(to)) }
+    // Whoever goes back doesn't want the page any more that is still on its way.
+    if b.tabs[t].going.is_some() && !b.is_leaving(id) && b.give_up(id) { b.stay(id, "Went back or forward instead", false) }
     for (parent, child) in frames { if b.child(parent, child) is .Some(i) { b.tabs[t].note_frame(parent, child, b.showing(i)) } }
     b.tabs[t].at = to
     // The page of the tab first: it can know what happens in its frames.
@@ -2240,7 +2379,7 @@ fn Browser.go_to(mut b: Browser, id: u32, to: u64, asked: bool = false) needs { 
     if moves && b.page(b.tabs[t].live) is .Some(i) {
         let _ = b.net.move_page(b.pages[i].number, v.url)
         b.pages[i].url = v.url.clone()
-        b.pages[i].send(.Traverse { url: v.url.clone(), state: v.state.clone(), scroll_y: v.scroll_y, key: v.mark.key.clone() })
+        b.pages[i].send(.Traverse { url: v.url.clone(), state: v.state.clone(), scroll: v.scroll, key: v.mark.key.clone() })
         driver.note(mut b, b.pages[i].number, v.url, .Moves)
     }
     b.go_in_frames(id, frames)
@@ -2262,7 +2401,8 @@ priv fn Browser.hear_network(mut b: Browser) needs { Machine } {
 
 /// Something from the network, or in its place, for a page.
 fn Browser.hear_for(mut b: Browser, number: u32, move m: page.In) needs { Machine } {
-    let i = b.page(number) ?? return if number == b.newer.asks { b.hear_newer(m) } else if number == b.guessed.asks { b.hear_guesses(move m) } else { b.hear_download(number, move m) }
+    let i = b.page(number) ?? return if number == b.newer.asks { b.hear_newer(m) } else if number == b.guessed.asks { b.hear_guesses(move m) }
+    else if b.plugin_loads.find_index({ r => r.number == number }) is .Some(k) { b.hear_plugin_load(k, move m) } else { b.hear_download(number, move m) }
     if b.pages[i].waits_until != 0 { b.pages[i].heard.push(m) }
     else if b.pages[i].role is .Resting(id) && m is .Leave(_) { b.swap_pages(id, number, b.pages[i].returns_to) }
     else if !b.pages[i].is_open {
@@ -2273,6 +2413,7 @@ fn Browser.hear_for(mut b: Browser, number: u32, move m: page.In) needs { Machin
         }
     } else if is_icon(m) { b.hear_icon(number, move m) }
     else if m is .Call { id, news: .Found { ask, all } } { b.tell_place(number, id, ask, all) }
+    else if b.pages[i].manifest.is_some() && m is .Body { id: 0, .. } | .Failed { id: 0, .. } { b.hear_manifest(i, move m) }
     else {
         // Even a compressed reply of known length can be empty.
         if !b.pages[i].heard.is_empty() && m is .Body { id: 0, .. } | .Failed { id: 0, .. } {
@@ -2292,11 +2433,20 @@ fn Browser.arrive(mut b: Browser, number: u32, move m: page.In) needs { Machine 
     let .Tab(id) = b.pages[at].role else { return }
     match move m {
         .Head(h) => {
+            if (try url.parse(h.url, .None)) is .Ok(from) && net.outside_of(h.status, h.headers, from) is .Some(address) {
+                driver.note(mut b, number, h.url, .Fails("The server leads to another program"))
+                return b.led_outside(id, number, from.origin(), address)
+            }
             if h.status == 204 || h.status == 205 {
                 let why = "${if b.tab(id) is .Some(t) && !b.is_told(t, h.url) { joined_site(h.url) } else { start_of(h.url) }} answered without a new page (${h.status})"
                 driver.note(mut b, number, h.url, .Fails(why.clone()))
                 b.give_up(id)
                 return b.stay(id, why, false)
+            }
+            // What comes in the place of a file that isn't there is no file to keep.
+            if h.status >= 400 && is_download(h) {
+                b.net.abort(number, 0)
+                return b.arrive(number, .Failed { id: 0, message: "The server answered ${h.status} and sent no page" })
             }
             if is_download(h) {
                 // The page never saw a thing of it. What comes for its number is for the file now.
@@ -2326,7 +2476,7 @@ fn Browser.arrive(mut b: Browser, number: u32, move m: page.In) needs { Machine 
                 b.pages[i].coop = opener_policy(h)
                 b.pages[i].embedder = net.Embedder.of(h.url, h.headers)
                 b.pages[i].is_isolated = keeps_apart(h) && !b.is_opaque(number)
-                b.pages[i].is_secret = h.headers.any({ x => x.0 == "cache-control" && std.text.lower(x.1).contains("no-store") })
+                b.pages[i].is_secret = forbids_keeping(h)
                 b.net.set_embedder(number, b.pages[i].embedder)
             }
             if b.shuns_opener(id, number, h) { let _ = b.forget_opener(id) }
@@ -2367,7 +2517,7 @@ fn Browser.arrive(mut b: Browser, number: u32, move m: page.In) needs { Machine 
             let print: Option<str> = if message.contains("its certificate") && !is_form && b.is_seen(b.pages[i].number) && !b.is_driven { b.net.doubted_at(url) } else { .None }
             let plain = if !is_form && b.pages[i].role is .Tab(_) && b.no_scheme.contains(url) { b.net.plain_way(url, message) } else { "" }
             b.pages[i].plain = plain.clone()
-            b.pages[i].send_error(url, b.why_none(url, message), !is_form, print, !b.net.has_proxy(), plain != "")
+            b.pages[i].send_error(url, b.why_none(url, message), !is_form, print, !b.net.has_proxy(b.tabs[t].user), plain != "")
         }
         _ => {}
     }
@@ -2383,6 +2533,10 @@ fn Browser.begin_page(mut b: Browser, number: u32, move h: page.Head) {
     if h.status >= 400 {
         if h.headers.any({ x => x.0 == "content-length" && x.1.trim() == "0" }) { return b.pages[i].empty_error(h) }
         return b.pages[i].heard.push(.Head(h))
+    }
+    if b.pages[i].role is .Tab(id) && h.status == 200 && h.url.ends_with("/plugin.json") && b.tabs[b.tab(id) ?? return].agent == 0 && b.may_install() && PluginSource.read(h.url).is_some() {
+        b.pages[i].manifest = .Some(PluginFile { head: h })
+        return
     }
     b.pages[i].send(.Head(h))
 }
@@ -2406,10 +2560,17 @@ fn Browser.why_none(b: Browser, url: str, message: str) -> str {
 }
 priv const BY_SCRIPT: str = "by a script"
 
+/// Whether it is text that people want in another program: an invitation in their calendar, a card in their address book, a table, a way on a map. Chrome saves these of 267 types of
+/// text, and of 471 of XML all but the first three here: `tools/stall/kindscan.py` asked it.
+fn is_for_others(kind: str) -> bool {
+    kind.ends_with("+xml") && !(kind is "application/xhtml+xml" | "application/rss+xml" | "application/atom+xml" | "image/svg+xml")
+        || kind is "text/calendar" | "text/x-vcalendar" | "text/vcard" | "text/x-vcard" | "text/directory" | "text/csv" | "text/x-csv" | "text/tab-separated-values" | "text/rtf"
+}
+
 /// Whether pages can show files of this type.
 fn can_show(kind: str) -> bool {
-    kind.starts_with("text/") || kind.starts_with("image/") || media.plays(kind) != .No || kind.ends_with("+xml")
-        || kind.ends_with("json") || kind.ends_with("/xml") || kind.ends_with("javascript") || kind == "application/pdf" || kind == page.MIXED
+    !is_for_others(kind) && (kind.starts_with("text/") || web.shows_type(kind) || media.plays(kind) != .No || kind.ends_with("+xml")
+        || kind.ends_with("json") || kind.ends_with("/xml") || kind.ends_with("javascript") || kind == "application/pdf" || kind == page.MIXED)
 }
 
 /// Whether an answer is a file to keep instead of a document to show.
@@ -2431,11 +2592,16 @@ fn text_head(url: str, media_type: str) -> page.Head {
 /// let in. `direct`: the page of a tab without a proxy. `plain`: whether the user may go on without
 /// encryption.
 fn Page.send_error(mut p: Page, url: str, message: str, again: bool, print: Option<str> = .None, direct: bool = false, plain: bool = false) {
+    p.send_own(url, error_page(url, message, again, print, direct, plain))
+}
+
+/// Sends a page of ours in the place of what is at this address. All that it can do is to lead to one of our own addresses: `steer`.
+fn Page.send_own(mut p: Page, url: str, html: str) {
     p.is_error = true
     p.send(.Head(page.Head {
         id: 0, url: url.clone(), redirected: false, status: 0, status_text: "", headers: [("content-type", "text/html;charset=utf-8")], visibility: .Basic,
     }))
-    p.send(.Body { id: 0, data: std.bytes.of_str(error_page(url, message, again, print, direct, plain)), done: true })
+    p.send(.Body { id: 0, data: std.bytes.of_str(html), done: true })
 }
 
 /// The Odin trident mark of `brand/mark.svg`, 512 wide and high.
@@ -2455,7 +2621,24 @@ priv fn may_need_wifi(address: str, message: str, problem: Option<(str, str)>) -
     message == "Could not connect to $host: connection refused" || problem is .Some((name, reason)) && name == host && reason == "name"
 }
 
-/// The page that says why there is none, in the colours of the interface.
+/// A page of ours, in the colours of the interface.
+fn own_page(title: str, style: str, body: str) -> str {
+    """
+        <!doctype html><html lang=en><meta name=viewport content="width=device-width"><meta name=color-scheme content="light dark"><title>$title</title><style>
+        :root { --ground: #f4f1ee; --ink: #161312; --soft: #665e59 }
+        @media (prefers-color-scheme: dark) { :root { --ground: #1a1716; --ink: #f4f1ee; --soft: #a39b97 } }
+        body { max-width: 600px; margin: 0 auto; padding: max(84px, 22vh) 20px 40px; background: var(--ground); color: var(--ink); font: 16px/1.5 system-ui }
+        h1 { margin: 26px 0 12px; font-size: 24px; line-height: 1.25 }
+        p { margin: 0 0 8px; overflow-wrap: anywhere }
+        .soft { color: var(--soft) }
+        a { display: inline-block; margin-top: 18px; padding: 7px 18px; border-radius: 9px; background: var(--ink); color: var(--ground); text-decoration: none }
+        :focus-visible { outline: 2px solid var(--ink); outline-offset: 2px }
+        .second { margin-left: 8px; background: none; box-shadow: inset 0 0 0 1px var(--soft); color: var(--ink) }
+        $style</style>$body
+        """
+}
+
+/// The page that says why there is none.
 priv fn error_page(url: str, message: str, again: bool, print: Option<str> = .None, direct: bool = false, plain: bool = false) -> str {
     let u = page.escaped(url)
     let problem = net.certificate_problem(message)
@@ -2471,29 +2654,22 @@ priv fn error_page(url: str, message: str, again: bool, print: Option<str> = .No
     } else if direct && again && may_need_wifi(url, message, problem) {
         hint.push("<p class=soft>On public Wi-Fi, check your computer's Wi-Fi settings for a sign-in request, then try again here.")
     }
-    """
-        <!doctype html><html lang=en><meta name=viewport content="width=device-width"><meta name=color-scheme content="light dark"><title>Can't open $u</title><style>
-        :root { --ground: #f4f1ee; --ink: #161312; --soft: #665e59 }
-        @media (prefers-color-scheme: dark) { :root { --ground: #1a1716; --ink: #f4f1ee; --soft: #a39b97 } }
-        body { max-width: 600px; margin: 0 auto; padding: max(84px, 22vh) 20px 40px; background: var(--ground); color: var(--ink); font: 16px/1.5 system-ui }
+    own_page("Can't open $u", """
         svg { display: block; width: 44px; fill: #d99b26 }
-        h1 { margin: 26px 0 12px; font-size: 24px; line-height: 1.25 }
-        p { margin: 0 0 8px; overflow-wrap: anywhere }
-        .soft { color: var(--soft) }
-        a { display: inline-block; margin-top: 18px; padding: 7px 18px; border-radius: 9px; background: var(--ink); color: var(--ground); text-decoration: none }
-        a:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px }
-        .second { margin-left: 8px; background: none; box-shadow: inset 0 0 0 1px var(--soft); color: var(--ink) }
         /* In a small frame there is only room for the reason. */
         @media (max-width: 340px), (max-height: 340px) { body { padding: 10px; font-size: 13px } svg, .soft, a { display: none } h1 { margin: 0 0 4px; font-size: 14px } }
-        </style><svg viewBox="0 0 512 512" aria-hidden=true><path d="$MARK"/></svg>
+        """, """
+        <svg viewBox="0 0 512 512" aria-hidden=true><path d="$MARK"/></svg>
         <h1>$heading</h1><p>${page.escaped(what)}.<p class=soft>$hint<p class=soft>$u$link
-        """
+        """)
 }
 
 /// Where the link of an error page leads that lets a device in. Nobody else gets there.
 const LET_IN: str = "odin:let-in"
 /// Where the one leads that goes on without encryption.
 const GO_PLAIN: str = "odin:plain"
+/// Where the page of a plugin leads to ask for it.
+const ASK_PLUGIN: str = "odin:plugin"
 
 /// Where an address of the bar leads. `is_ours`: nobody typed its `https:`. If its server has no encryption the user may open it once without that.
 pub fn Browser.with_scheme(mut b: Browser, address: str, is_ours: bool) -> str {
@@ -2607,6 +2783,7 @@ priv fn Browser.commit(mut b: Browser, id: u32, number: u32, address: str, statu
     b.tabs[t].live = number
     b.tabs[t].stale_until = std.sys.Clock.now() + STALE
     b.forget_notes(t, address)
+    if site_of(b.tabs[t].url) != site_of(address) { b.tabs[t].kept_icon = "" }
     b.tabs[t].url = address.clone()
     b.tabs[t].title = ""
     b.tabs[t].icon = []
@@ -2626,7 +2803,7 @@ priv fn Browser.commit(mut b: Browser, id: u32, number: u32, address: str, statu
     b.tabs[t].origin_failed = false
     b.tabs[t].trouble = ""
     b.tabs[t].safety = if b.net.is_let_in(address) { .LetIn } else if b.net.is_rusty(address, b.tabs[t].user) { .Rusty } else { safety_of(address) }
-    if !b.settle_page(number, b.host_by_opener(id, origin)) { return b.lose_page(number, "its process could not start") }
+    if !b.settle_page(number, b.host_by_opener(id, old, origin)) { return b.lose_page(number, "its process could not start") }
     b.fit(i)
     b.pages[i].is_open = true
     b.pages[i].url = address.clone()
@@ -2660,16 +2837,20 @@ priv fn Browser.commit(mut b: Browser, id: u32, number: u32, address: str, statu
         url: address.clone(), referrer, cookies: b.net.page_cookies(number),
         local: b.profile.storage(storage), session: entries_of(b.tabs[t].session, storage), local_shelf: storage.clone(), session_shelf: "$id $storage",
         history_length: b.tabs[t].visits.len().to_u32(), state: if v is .Some(x) { x.state.clone() } else { .None },
-        scroll_y: if v is .Some(x) { x.scroll_y } else { 0.0 }, typed: move typed, restart_at, user_agent: costume.user_agent.clone(), languages: costume.languages.clone(),
-        zone_offset: zone_minutes(), zone_name: costume.zone_name.clone(), costume, scripts: b.scripts_for(address), trusted: false,
+        scroll: if v is .Some(x) { x.scroll } else { (0.0, 0.0) }, typed: move typed, restart_at, user_agent: costume.user_agent.clone(), languages: costume.languages.clone(),
+        zone_offset: zone_minutes(), zone_name: costume.zone_name.clone(), costume, scripts: b.scripts_for(address), sheets: b.sheets_for(i), trusted: false,
         waited: b.pages[i].waited(), came, acted: b.pages[i].acted, may_sound: b.pages[i].may_sound, is_behind: !b.tabs[t].was_shown && b.has_window(t), place: b.place_in(t), name: b.pages[i].name.clone(), has_opener: b.tabs[t].opener.is_some() && !b.tabs[t].is_cut, shows_screens: b.shows_screens && b.has_window(t), has_little: b.has_window(t),
         may_open: b.lets_pages_open(), has_keys: b.has_keys(), driven: driver.words_for(b, number), controller: b.controller_state(b.pages[i].controller),
         seen: if b.options.window && !b.is_driven && b.profile.folder != "" && is_ours(b.tabs[t].user) { .Some(b.profile.seen_from(origin)) } else { .None },
         top: number, sandbox: b.pages[i].sandbox.clone(), policies: b.pages[i].policies.clone(), isolated: b.pages[i].is_isolated,
     }))
+    if b.tabs[t].print is .Some(p) && p.is_fixed && p.sheets != "" { b.pages[i].send(.Preview(p.sheets.clone())) }
     b.pass_windows(old, number)
     b.pass_cast(number, old)
     b.tell_opener(id)
+    b.show_frames(number)
+    // It has none yet, and the page before it had.
+    b.tell_frames(number, .None)
     b.pages[i].send(.Shown(b.is_shown(id)))
     if !b.is_shown(id) || b.is_beside(id) { b.pages[i].send(.Focused(false)) }
     if b.page(old) is .Some(o) {
@@ -2678,6 +2859,7 @@ priv fn Browser.commit(mut b: Browser, id: u32, number: u32, address: str, statu
         let keeps = b.tabs[t].page == old && b.pages[o].has_picture()
         if b.does_rest(old) { b.put_to_rest(id, old, words) } else if keeps { b.end_process(o) } else { b.drop_page(old) }
     }
+    b.end_strange_rests()
     // The small window of the old one went with it, and that was a tab as well.
     t = b.tab(id) ?? return
     if b.page(b.tabs[t].page).is_none() { b.tabs[t].page = number }
@@ -2729,11 +2911,13 @@ fn Browser.who_at(b: Browser, number: u32) -> net.Who {
 fn Browser.costume(b: Browser, t: u64, i: u64) -> page.Costume {
     let (g, origin) = (b.guise(t), b.pages[i].origin.clone())
     let path = if (try url.parse(b.pages[i].url, .None)) is .Ok(u) { u.path.clone() } else { "" }
+    let said: Vec<(str, str)> = [(x.2.clone(), x.3.clone()) for x in b.grants if x.0 == b.tabs[t].user && x.1 == origin && x.2 != "clipboard-read"]
+    said.push(("clipboard-read", b.grant(t, origin, "clipboard-read")))
     page.Costume {
         user_agent: g.agent ?? b.net.agent_at(origin, path, b.tabs[t].user), languages: if g.language is .Some(x) { [x.clone()] } else { b.languages.clone() }, zone_name: g.zone ?? b.zone_name,
         touches: g.touches, turn: g.turn.clone(), features: g.features ?? [], is_offline: g.offline ?? b.routes.offline, is_mute: g.mute ?? false,
         emulate_focused: g.emulate_focused ?? false,
-        grants: if b.options.window && !b.is_driven { [(x.clone(), if x == PLACE && b.place_for(i).is_some() { "granted" } else if (is_capture(x) || x == PLACE) && !b.lets_use(b.pages[i].number, x) { "denied" } else { b.grant(t, origin, x) }) for x in WISHES] } else { [(x.2.clone(), x.3.clone()) for x in b.grants if x.0 == b.tabs[t].user && x.1 == origin] },
+        grants: if b.options.window && !b.is_driven { [(x.clone(), if x == PLACE && b.place_for(i).is_some() { "granted" } else if (is_capture(x) || x == PLACE) && !b.lets_use(b.pages[i].number, x) { "denied" } else { b.grant(t, origin, x) }) for x in WISHES] } else { said },
     }
 }
 
@@ -2768,6 +2952,7 @@ fn Browser.dress_all(mut b: Browser, k: u64 = 0) {
 /// What the storage of a page is called, or nothing if it has none. A file has no origin, and one of its own by its path: others can come
 /// from anywhere.
 fn Browser.storage_for(b: Browser, t: u64, number: u32, address: str, origin: str) -> str {
+    if origin == "null" && b.page(number) is .Some(i) && b.maker_of(i) is .Some(k) { return b.pages[k].storage.clone() }
     let name = if origin != "null" { origin.clone() } else if address.starts_with("file:") && !b.is_opaque(number) { address.split("#")[0].split("?")[0].clone() } else { "" }
     if name == "" { "" } else { b.of_user(t, name) }
 }
@@ -2820,16 +3005,50 @@ fn safety_of(address: str) -> Safety {
     if u.scheme == "https" { .Https } else if u.scheme != "http" || net.is_here(u.host ?? "") { .Local } else { .Http }
 }
 
+/// So many open tabs come before what the history knows.
+const MOST_OPEN: u64 = 5
+
 /// What to go to for a text in the address bar, best first: open tabs, then the history.
 pub fn Browser.suggest(b: Browser, text: str, most: u64) -> Vec<Suggestion> needs { std.sys.Clock, std.sys.Fs } {
     if text.trim() == "" && !b.profile.lists_places { return [] }
     let out = b.profile.suggest(text, most)
     for s in mut out {
-        // Best one in the space where somebody types.
-        let there = [i for i in 0..b.tabs.len() if b.tabs[i].url == s.url && b.tabs[i].is_own()]
+        // Best one in the space where somebody types. What is pinned in a space is only there, maybe with other sign-ins.
+        let at = b.space_with(s.folder)
+        let there = [i for i in 0..b.tabs.len() if b.tabs[i].url == s.url && b.tabs[i].is_own() && (at == EVERYWHERE || b.tabs[i].space == at)]
         if !there.is_empty() { s.tab = b.tabs[there.find({ i => b.is_here(i) }) ?? there[0]].id }
     }
-    out
+    if text.trim() == "" { return out }
+    // The history knows what somebody often went to. It leaves out most of what is open as soon as many places fit.
+    let (open, rest): (Vec<Suggestion>, Vec<Suggestion>) = ([], [])
+    for s in move out { if s.tab != 0 { open.push(s) } else { rest.push(s) } }
+    for t in move b.open_tabs(text) { if open.len() < MOST_OPEN && !open.any({ s => s.url == t.url }) { open.push(Suggestion { folder: "", ..t }) } }
+    open.append_move(rest)
+    open
+}
+
+/// The tabs of the user that have each of these words in their title or address, in whichever window, or in the name that somebody gave to a pinned one. What is called just that comes first,
+/// then what begins with it, and of those that fit as well the one that they left last. Its `folder` is the space, where there are several.
+pub fn Browser.open_tabs(b: Browser, text: str) -> Vec<Suggestion> needs { std.sys.Fs } {
+    let typed = text.trim().lower()
+    let words = [x.clone() for x in typed.split(" ") if x != ""]
+    let (found, plain): (Vec<(u8, u64, Suggestion)>, js.Normalizer) = ([], js.Normalizer.new())
+    let places = if b.keeps() && b.tabs.any({ t => t.home != "" }) { b.places_at_side() } else { [] }
+    for t in b.tabs {
+        // As its row at the side has it.
+        let (title, own) = (t.name(), if places.find_index({ p => p.0 == t.space && p.1 == t.home }) is .Some(i) { places[i].2.clone() } else { "" })
+        let shown = if own == "" || own == title { title.clone() } else if t.is_gone() { "$own / $title" } else { own.clone() }
+        let (names, address) = ([x.lower() for x in [own, title] if x != ""], t.url.lower())
+        for i in 0..names.len() { if !names[i].is_ascii() { names.push(plain.bare(names[i])) } }
+        if !t.is_own() || t.is_drawn() || !words.all({ w => address.contains(w) || names.any({ n => n.contains(w) }) }) { continue }
+        let fit: u8 = if names.contains(typed) { 3 } else if names.any({ n => n.starts_with(typed) }) { 2 } else if words.all({ w => names.any({ n => n.contains(w) }) }) { 1 } else { 0 }
+        let left = if b.is_up(t.id) { 0 } else if b.page(t.live) is .Some(i) { b.pages[i].left_at } else { 1 }
+        let space = if b.profile.spaces.len() > 1 && b.profile.spaces.find({ s => s.id == t.space }) is .Some(s) { s.name.clone() } else { "" }
+        let icon = if t.kept_icon != "" { t.kept_icon.clone() } else { b.profile.icon(site_of(t.url)) }
+        found.push((fit, left, Suggestion { url: t.url.clone(), title: shown, tab: t.id, icon, folder: space }))
+    }
+    js.sort_by(mut found, { a, b => if a.0 == b.0 { b.1.cmp(a.1) } else { b.0.cmp(a.0) } })
+    [x.2.clone() for x in found]
 }
 
 /// What is missing of the host that somebody begins to type, and its address, if they often go there.
@@ -2848,11 +3067,10 @@ pub fn Browser.forget(mut b: Browser, address: str) needs { Machine } {
 pub fn Browser.keep_icon(mut b: Browser, address: str, icon: str) needs { Machine } {
     // What is pinned may lead to another site.
     if !b.tabs.any({ t => t.is_own() && (t.home == address || site_of(t.url) == site_of(address)) }) { return }
-    let site = site_of(address)
-    let had = b.profile.icon(site) != ""
-    for alone in [false, true] { if (!alone || b.is_at_side(address)) && b.profile.takes_icon(address, icon, alone) is .Some(file) { b.keep(file, std.bytes.of_str(icon)) } }
-    // What rests at the side had none so far.
-    if had || !b.places_at_side().any({ p => site_of(p.1) == site }) { return }
-    b.kept_at += 1
-    b.news.push(.Tabs)
+    for alone in [false, true] { if (!alone || b.is_at_side(address)) && b.profile.takes_icon(address, icon, alone) is .Some(file) { b.keep(file, std.bytes.of_str(icon), 0, .None) } }
+    if !is_drawn_icon(icon) { return }
+    for t in mut b.tabs {
+        if t.url == address { t.kept_icon = icon.clone() }
+        if site_of(t.url) == site_of(address) { t.is_odd = t.kept_icon != icon }
+    }
 }

@@ -55,6 +55,7 @@ const each = Array.prototype.values
 // --- What an element knows about its film
 
 const states = new WeakMap
+const looks = (el, state) => $.filmLooks(el, !state.stands, state.seeks, state.muted)
 const stateOf = el => {
   let state = states.get(el)
   if (!state) states.set(el, state = {
@@ -64,7 +65,10 @@ const stateOf = el => {
     run: {}, network: EMPTY, ready: 0, duration: NaN, width: 0, height: 0, error: null,
     // `starts`: how many jumps listeners don't know about yet, and `held`: the last one is over already.
     // `begun`: how many times `play` is still on its way to them.
-    paused: true, ended: false, over: false, seeking: false, starts: 0, held: false, begun: 0, auto: true, covered: true, from: 0, until: Infinity,
+    stands: true, seeks: false, ended: false, over: false, starts: 0, held: false, begun: 0, auto: true, covered: true, from: 0, until: Infinity,
+    // Style sheets go by these and by `muted`.
+    get paused() { return this.stands }, set paused(paused) { this.stands = paused; looks(el, this) },
+    get seeking() { return this.seeks }, set seeking(seeking) { this.seeks = seeking; looks(el, this) },
     // Where its address says that it begins, if `from` is that.
     cut: 0,
     // The `<source>` elements that are still to be tried, or null. The promises of `play()`. What was played.
@@ -74,7 +78,7 @@ const stateOf = el => {
     // It waits until somebody is near. Whether it is in the page.
     isFar: false, here: false, resumes: false,
     // Until somebody says something else, it is silent if the attribute says so.
-    said: undefined, get muted() { return this.said ?? has(el, 'muted') }, set muted(muted) { this.said = muted },
+    said: undefined, get muted() { return this.said ?? has(el, 'muted') }, set muted(muted) { this.said = muted; looks(el, this) },
     told: 0, volume: 1, rate: 1, defaultRate: 1, pitch: true, frames: 0, dropped: 0, calls: new Map, lastCall: 0,
   })
   return state
@@ -257,7 +261,7 @@ const attach = (el, state, source) => {
 // A new film gets to know what is set already.
 const ready = (el, state) => {
   tellVolume(el, state)
-  $.coverFilm(el, state.covered && has(el, 'poster'))
+  $.coverFilm(el, state.covered)
   roll(el, state)
   if (state.from) $.seekFilm(el, state.from)
 }
@@ -422,7 +426,8 @@ const look = (el, slept, shown, sound) => {
   if (!now) return
   const [there, duration, width, height, isOver, seeks, isLoading, frames, dropped, moves, broken, lost] = now
   const { run, ready: had } = state, said = type => fire(el, type)
-  let ready = there > CURRENT && tracks()?.isPending(el) ? CURRENT : there
+  // What was enough is until it stands still. Otherwise `canplaythrough` would come once more soon after `play()`.
+  let ready = there > CURRENT && tracks()?.isPending(el) ? CURRENT : there === FUTURE && had === ENOUGH ? had : there
   if (broken || lost && !isLoading && there < ENOUGH) return state.error ? undefined : fail(el, state, broken || lost, had ? broken ? 3 : 2 : 4)
   state.frames = frames
   state.dropped = dropped
@@ -931,7 +936,7 @@ const members = {
     $.when(resolved(), () => {
       const shown = this.currentSrc
       const isHere = () => this.ownerDocument === window.document
-      const look = () => settle(isHere() && shown !== '' && this.currentSrc === shown && (this.naturalWidth || this.naturalHeight))
+      const look = () => settle(isHere() && shown !== '' && this.currentSrc === shown && $.imageSize(this)?.some(x => x))
       if (named() !== asked || !isHere()) $.later(settle, false)
       else if (this.complete) $.later(look)
       else for (const type of ['load', 'error']) this.addEventListener(type, look, { once: true })
@@ -974,7 +979,7 @@ const members = {
     const state = stateOf(this), { source } = state, { duration } = source ?? state, all = $.filmRanges(this)
     if (source?.live) return new TimeRanges(KEY, [Math.min(source.live[0], all[0] ?? Infinity), Math.max(source.live[1], all[all.length - 1] ?? 0)])
     if (duration < Infinity) return new TimeRanges(KEY, [0, duration])
-    return duration && all.length ? new TimeRanges(KEY, [0, all[all.length - 1]]) : noTimes
+    return duration && all.length ? new TimeRanges(KEY, [all[0], all[all.length - 1]]) : noTimes
   },
   get videoWidth() { return stateOf(this).width },
   get videoHeight() { return stateOf(this).height },
@@ -1044,9 +1049,11 @@ const setVolume = (el, volume, muted) => {
 const watch = (el, state) => {
   const wait = now => {
     if (!state.calls.size) return
-    const [mediaTime = -1, came] = $.filmState(el)?.slice(12) ?? []
-    if (mediaTime === state.shot || mediaTime < 0 || !state.width) return window.requestAnimationFrame(wait)
+    const [mediaTime = -1, came, isFull] = $.filmState(el)?.slice(12) ?? []
+    // While a Worker is still behind there is one picture each second.
+    if (mediaTime === state.shot || mediaTime < 0 || !state.width || isFull && now < state.called + 1000) return window.requestAnimationFrame(wait)
     state.shot = mediaTime
+    state.called = now
     const { calls, width, height } = state, presentedFrames = state.shots = (state.shots ?? 0) + 1
     state.calls = new Map
     for (const f of [...calls.values()]) $.call(f, undefined, now, { presentationTime: now, expectedDisplayTime: now, width, height, mediaTime, presentedFrames, ...state.source?.about?.(came) })

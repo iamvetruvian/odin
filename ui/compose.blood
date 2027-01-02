@@ -46,8 +46,35 @@ fn Held.lay(h: Held, mut row: [u32], x: u32, y: u32) {
     for i in 0..(p.x1 - p.x0).to_u64() { row[(p.x0 - x).to_u64() + i] = over(row[(p.x0 - x).to_u64() + i], h.pixels[from + i]) }
 }
 
+/// The open list of a field in a frame that has too little room for it: the page of that frame, and where the field is in the window, in its pixels.
+struct Hung {
+    page: u32
+    field: Part
+    /// The list, which lies there, once the page has sent it.
+    look: Held = Held { spot: desk.Spot { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }, across: 0, pixels: [] }
+    /// Where its corner is in the view of the frame, and how many pixels of the window one of the CSS pixels there has.
+    from: [f32; 2] = [0.0; 2]
+    by: f32 = 1.0
+    /// The button went down on it, so that the mouse is for the list until that is up.
+    is_pressed: bool = false
+}
+
+/// Whether the list has this pixel of the window.
+fn Hung.has(h: Hung, x: f32, y: f32) -> bool {
+    let p = h.look.part()
+    x >= p.x0.to_f32() && x < p.x1.to_f32() && y >= p.y0.to_f32() && y < p.y1.to_f32()
+}
+
+/// What the view of its frame has there, or would have if it reached so far.
+fn Hung.place(h: Hung, x: f32, y: f32) -> (f32, f32) {
+    if h.look.across == 0 { return (-1.0, -1.0) }
+    (h.from[0] + (x - h.look.at[0].to_f32()) / h.by, h.from[1] + (y - h.look.at[1].to_f32()) / h.by)
+}
+
 /// Shows where a page doesn't reach, on a light and on a dark desktop.
 const GROUND: [u32; 2] = [0xFFFF_FFFF, 0xFF12_1212]
+/// `--bar` of `interface.blood` on both, and in a private window.
+const OF_BAR: [u32; 3] = [0xFFF4_F1EE, 0xFF1A_1716, 0xFF2A_1018]
 
 fn Part.of(x: u32, y: u32, width: u32, height: u32) -> Part {
     Part { x0: x, y0: y, x1: x.saturating_add(width), y1: y.saturating_add(height) }
@@ -178,10 +205,10 @@ priv fn draw_edge(mut row: [u32], x: u32, y: u32, width: u32, height: u32, free:
     }
 }
 
-/// Where that line is on a page whose picture slides, as far as it doesn't show the same there afterwards. It is only on one that reaches to the edge.
+/// Where that line and the lower corners are on a page whose picture slides, as far as they don't show the same there afterwards. They are only on one that reaches to the edge.
 priv fn edges(right: i32, down: i32, sheet: Part, width: u32, height: u32, free: u32 = 0, round: [u32; 2] = [0, 0]) -> Vec<Part> {
     let out: Vec<Part> = []
-    if down != 0 && sheet.y1 == height { out.push(Part { y0: height - 1, ..sheet }) }
+    if sheet.y1 == height { out.push(Part { y0: std.num.max(height.saturating_sub(std.num.max(round[1], 1)), sheet.y0), ..sheet }) }
     if right != 0 && sheet.x0 == 0 { out.push(Part { x1: 1, ..sheet }) }
     if right != 0 && sheet.x1 == width { out.push(Part { x0: width - 1, ..sheet }) }
     if (down != 0 || right != 0) && free != 0 {

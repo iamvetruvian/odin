@@ -1,0 +1,184 @@
+/// A plugin gets the number of a document, never a tab or a process to follow through a change of page.
+namespace odin
+
+const PAGE_GONE: str = "The page is gone"
+
+/// What a plugin asks of a page.
+struct GuestAsk { run: u32, who: u32, page: u32, name: str, params: str }
+
+/// So long a page that nobody sees has the turn at the most.
+const GUEST_TURN: u64 = SECOND
+/// As a browser with all the tabs that it can have (`MAX_TABS`) starts, each plugin has something to ask in each.
+const MOST_GUESTS_WAIT: u64 = 2000
+/// Whoever has so many waiting all the time asks without a pause.
+const MANY_WAIT: u64 = 10
+
+/// Hands on what plugins ask. A page that somebody sees hears it at once, and all others one after the other: a plugin that asks a hundred tabs without a pause has all of them at work at the same time otherwise,
+/// and the window waits for a processor as they do.
+fn Browser.let_guests(mut b: Browser, now: u64) {
+    let (is_taken, k, seen): (bool, u64, Vec<u32>) = (now < b.guest_until && b.guest_calls.any({ c => c.0 == b.guest_run }), 0, [p.page for p in b.panels])
+    // Looked up once: hundreds of tabs may have hundreds of these waiting.
+    if !b.guest_line.is_empty() { for t in 0..b.tabs.len() { if b.is_shown_at(t) { seen.append_move(b.all_in(b.tabs[t].live)) } } }
+    while k < b.guest_line.len() {
+        let is_seen = seen.contains(b.guest_line[k].page)
+        if !is_seen && is_taken {
+            k += 1
+            continue
+        }
+        let GuestAsk { run, who, page: n, name, params } = move b.guest_line.try_remove(k) ?? return
+        if !is_seen {
+            is_taken = true
+            b.guest_run = run
+            b.guest_until = now + GUEST_TURN
+        }
+        b.guest_calls.push((run, who, n))
+        if b.page(n) is .Some(i) { b.pages[i].send(.Do { id: run, command: .Guest { who, name, params } }) }
+    }
+    for i in 0..b.plugins.len() {
+        let who = b.plugins[i].page
+        if who == 0 || b.guest_line.count({ a => a.who == who }) < MANY_WAIT { b.plugins[i].presses = 0 } else if b.plugins[i].presses == 0 { b.plugins[i].presses = now }
+    }
+}
+
+/// When the next one has the turn although there is no answer yet.
+fn Browser.next_guest(b: Browser) -> u64 { if b.guest_line.is_empty() { std.u64.MAX } else { b.guest_until } }
+
+fn Browser.refresh_guests(mut b: Browser) {
+    for i in 0..b.pages.len() { if b.pages[i].reached.is_some() { b.invite_guests(i) } }
+}
+
+/// The same page may be there when the plugin starts, is switched off, or comes back with Back.
+fn Browser.invite_guests(mut b: Browser, i: u64) {
+    if b.plugins.is_empty() && b.pages[i].guests.is_empty() { return }
+    let n = b.pages[i].number
+    let now = [p.page for p in b.plugins if p.page != 0 && b.receives(i, p)]
+    let was = std.mem.replace(mut b.pages[i].guests, now.clone())
+    for who in was {
+        if now.contains(who) { continue }
+        b.pages[i].guest_wishes.retain({ w => w.0 != who })
+        let runs = [a.0 for a in b.guest_calls if a.1 == who && a.2 == n]
+        runs.append_move([a.run for a in b.guest_line if a.who == who && a.page == n])
+        for run in runs { b.told(run, "{\"error\":\"$PAGE_GONE\"}") }
+        b.guest_calls.retain({ a => a.1 != who || a.2 != n })
+        b.guest_line.retain({ a => a.who != who || a.page != n })
+        if b.stranger(who).is_some() { b.tell_page(who, "{\"name\":\"gone\",\"data\":$n}") }
+        if b.pages[i].is_open {
+            let id = b.take_number()
+            b.pages[i].send(.Do { id, command: .Guest { who, name: "leave", params: "{}" } })
+        }
+    }
+    for who in now {
+        if was.contains(who) { continue }
+        if b.panel(n) is .Some(k) {
+            let front = b.panels[k].front
+            let is_known = b.page(front) is .Some(f) && b.pages[f].guests.contains(who)
+            b.tell_page(who, "{\"name\":\"panel\",\"data\":{\"page\":$n,\"url\":${quoted(b.panels[k].url)},\"front\":${if is_known { front } else { 0 }}}}")
+            continue
+        }
+        let frame = b.pages[i].role is .Child(_)
+        b.tell_page(who, "{\"name\":\"page\",\"data\":{\"page\":$n,\"url\":${quoted(b.pages[i].url)},\"frame\":$frame}}")
+    }
+}
+
+/// Whether a plugin may see a page: one that its `pages` name, or its own panel.
+priv fn Browser.receives(b: Browser, i: u64, p: Plugin) -> bool { if b.panel(b.pages[i].number) is .Some(k) { b.pages[i].is_open && b.panels[k].plugin == p.page } else { b.admits(i, p) } }
+
+priv fn Browser.has_guest(b: Browser, i: u64, who: u32) -> bool {
+    b.pages[i].guests.contains(who) && b.stranger(who) is .Some(k) && b.receives(i, b.plugins[k])
+}
+
+/// These are not command runs: they give no right to open a tab, copy or save anything.
+fn Browser.ask_as_guest(mut b: Browser, run: u32, who: u32, move name: str, p: Params) -> str needs { Machine } {
+    if !(name is "read" | "put" | "on" | "off" | "click" | "fill" | "film" | "close") { return "No such page command" }
+    let n = if p.all.get_view("page") is .Some(v) { v.as_u64() ?? 0 } else { 0u64 }
+    // It only knows pages that it had.
+    if n > std.u32.MAX.to_u64() { return PAGE_GONE }
+    let i = b.page(n.to_u32()) ?? return PAGE_GONE
+    if !b.has_guest(i, who) { return PAGE_GONE }
+    if name == "close" {
+        b.close_panel(b.panel(n.to_u32()) ?? return "Only a panel can be closed", "")
+        b.told(run, "{}")
+        return ""
+    }
+    let params = p.all.encode()
+    let waiting = b.guest_line.fold(0u64, { sum, a => sum + a.params.len() })
+    if params.len() > PLUGIN_BYTES || waiting > 4 * PLUGIN_BYTES || b.guest_calls.len() >= 64 || b.guest_line.len() >= MOST_GUESTS_WAIT { return "Too much for a plugin to ask of a page" }
+    if name == "on" || name == "off" {
+        if p.all.get_view("id") is .Some(v) && v.as_u64() is .Some(id) {
+            b.pages[i].guest_wishes.retain({ w => !(w.0 == who && w.1 == id) })
+            let kind = p.text("kind") ?? ""
+            if name == "on" && kind is "appears" | "input" {
+                // Without its place here it would count as a click.
+                if b.pages[i].guest_wishes.len() >= 1000 { return "Too much for a plugin to ask of a page" }
+                b.pages[i].guest_wishes.push((who, id, kind == "appears"))
+            }
+        }
+    }
+    b.guest_line.push(GuestAsk { run, who, page: n.to_u32(), name, params })
+    b.let_guests(std.sys.Clock.now())
+    ""
+}
+
+fn Browser.guest_reply(mut b: Browser, number: u32, id: u32, reply: page.Reply) -> bool {
+    let k = b.guest_calls.find_index({ a => a.0 == id }) ?? return false
+    if b.guest_calls[k].2 != number { return true }
+    let (_, who, _) = b.guest_calls.try_remove(k) ?? return true
+    let why = "No answer from the page"
+    if b.page(number) is .Some(i) && b.has_guest(i, who) {
+        if reply is .Text(text) && text.len() <= PLUGIN_BYTES && (try std.json.Value.parse(text)) is .Ok(v) {
+            b.told(id, "{\"result\":${v.encode()}}")
+            return true
+        }
+        if reply is .Failed(reason) { why = one_line(cut(reason, 200)) }
+    }
+    b.told(id, "{\"error\":${quoted(why)}}")
+    true
+}
+
+fn Browser.guest_heard(mut b: Browser, i: u64, who: u32, text: str) needs { std.sys.Clock } {
+    if text.len() > PLUGIN_BYTES || !b.has_guest(i, who) { return }
+    let v = std.json.Value.parse(text) ?? return
+    let id = v.get_view("id") ?? return
+    let wish = id.as_u64() ?? return
+    let kept = b.pages[i].guest_wishes.find({ w => w.0 == who && w.1 == wish })
+    let appears = kept is .Some(w) && w.2
+    if !appears && !b.is_real(b.pages[i].number) { return }
+    // Whoever types on a website wants nothing of the plugin.
+    if kept.is_none() || !appears && b.panel(b.pages[i].number).is_some() {
+        let now = std.sys.Clock.now()
+        if b.stranger(who) is .Some(k) { b.plugins[k].acted = now }
+        if b.page(who) is .Some(j) { b.pages[j].files = 0 }
+    }
+    b.tell_page(who, "{\"name\":\"heard\",\"data\":{\"page\":${b.pages[i].number},\"it\":${v.encode()}}}")
+}
+
+/// A command gets just the words selected in front, even without `pages`. Check again when they arrive.
+priv fn Browser.selected_here(b: Browser, r: u64, n: u32) -> Option<u64> {
+    let (who, _, _) = b.runs[r].selecting?
+    let k = b.stranger(who)?
+    let (top, tab) = b.top_of(n)?
+    let (i, t) = (b.page(n)?, b.tab(tab)?)
+    if tab != b.runs[r].tab || tab != b.active() || b.tabs[t].live != top || b.tabs[t].agent != 0 || b.doing(b.runs[r].id).is_some() || b.is_private() { return .None }
+    if !b.pages[i].is_open || b.pages[i].kind is .Worker || !b.plugins[k].on_here(b.tabs[t].url) || !b.plugins[k].on_here(b.pages[i].origin) { return .None }
+    .Some(i)
+}
+
+fn Browser.ask_selected(mut b: Browser, r: u64, n: u32) -> bool {
+    let i = b.selected_here(r, n) ?? return false
+    b.runs[r].asked.push(n)
+    b.pages[i].send(.Do { id: b.runs[r].id, command: .Selected })
+    true
+}
+
+fn Browser.selected_for_plugin(mut b: Browser, r: u64, n: u32, reply: page.Reply) {
+    let here = b.selected_here(r, n)
+    if here.is_some() && reply is .InFrame(child) && b.child(n, child) is .Some(k) && b.ask_selected(r, b.pages[k].number) { return }
+    let (who, name, args) = std.mem.replace(mut b.runs[r].selecting, .None) ?? return
+    let id = b.runs[r].id
+    if b.stranger(who).is_none() { return b.finish(id, b.runs[r].tab, "The plugin was stopped", [], true) }
+    let selection = if here.is_some() && reply is .Text(text) { cut(text, PLUGIN_BYTES) } else { "" }
+    let page = if here is .Some(i) && b.has_guest(i, who) { ",\"page\":$n,\"url\":${quoted(b.pages[i].url)}" } else { "" }
+    if b.page(who) is .Some(i) { b.pages[i].files = 0 }
+    b.runs[r].asked.push(who)
+    b.tell_page(who, "{\"name\":${quoted("command $name")},\"reply\":$id,\"data\":{\"args\":$args,\"selection\":${quoted(selection)}$page}}")
+}

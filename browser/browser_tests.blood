@@ -18,16 +18,29 @@ fn with_lab(window: bool, body: (mut Browser) -> ()) needs { Machine, std.sys.En
     assert made.is_ok()
 }
 
+/// One that never started.
+fn no_process() -> Process { Process { pid: 1 << 30, fd: -1, errors: -1, inbox: std.bytes.Bytes.new(), outbox: std.buf.new<u8>(), sent: 0 } }
+
 /// A page of this address that is there already.
 fn Browser.pretend(mut b: Browser, role: Role, child: u32, address: str) -> u32 needs { Machine } {
     let number = b.take_number()
     let origin = if (try url.parse(address, .None)) is .Ok(u) { u.origin() } else { "null" }
-    let c = Process { pid: 1 << 30, fd: -1, errors: -1, inbox: std.bytes.Bytes.new(), outbox: std.buf.new<u8>(), sent: 0 }
+    let c = no_process()
     b.pages.push(Page { number, window: number, role, process: .Some(c), view: DEFAULT_VIEW, picture: blank_picture(), url: address.clone(), origin: origin.clone(), storage: if origin == "null" { "" } else { origin }, left_at: std.sys.Clock.now(), is_open: true, child, kind: if role is .Child(_) { .Frame } else { .Page } })
     if role is .Tools(window) && b.fronts.find_index({ f => f.id == window }) is .Some(fk) {
         b.fronts[fk].tools_ready = true
     }
     number
+}
+
+/// It has painted a picture as large as that.
+fn Browser.pretend_picture(mut b: Browser, number: u32, across: u32, high: u32) needs { Machine } {
+    let i = b.page(number) ?? return
+    b.pages[i].sheet = Sheet.new()
+    b.pages[i].sees = .Frames
+    b.pages[i].make_room()
+    b.pages[i].sheet.lies = Lies { across, high }
+    b.pages[i].shows = b.pages[i].sheet.lies
 }
 
 /// A tab with a page of this address, for this user and in this window.
@@ -206,8 +219,10 @@ test "no page leads a tab to a document that is in its address, though it can sa
             b.say(top, .Navigate(to.clone()))
             b.say(top, .Navigate(page.Navigation { new_tab: true, window: 9, ..to.clone() }))
             assert b.tabs.len() == 1 && b.tabs[0].going.is_none() && b.sent(top).any({ m => m is .WindowGone(9) })
-            b.say(top, .Navigate(typed("data:application/zip,PK")))
-            assert b.tabs[0].going is .Some(g) && g.url.contains("zip")
+            for kind in ["application/zip", "text/csv;charset=utf-8"] {
+                b.say(top, .Navigate(typed("data:$kind,PK")))
+                assert b.tabs[0].going is .Some(g) && g.url.contains(kind)
+            }
             // Whoever uses the browser goes wherever they want.
             b.visit(id, to.url)
             assert b.tabs[0].going is .Some(g) && g.url == to.url
@@ -230,6 +245,12 @@ test "a website leads to no file, and one that it named has no place in a tab ei
             let (id, file) = b.pretend_tab("file:///a/b.html")
             b.say(file, .Navigate(typed("file:///a/c.html")))
             assert b.tabs[b.tab(id) ?? 0].going is .Some(g) && g.url == "file:///a/c.html"
+            // So does what one of them opened without an address.
+            let (id, blank) = b.pretend_tab("about:blank")
+            let i = b.page(blank) ?? 0
+            b.pages[i].made_at = "file:///a/b.html"
+            b.say(blank, .Navigate(typed("file:///a/c.html")))
+            assert b.tabs[b.tab(id) ?? 0].going is .Some(g) && g.url == "file:///a/c.html"
         }
     } }
 }
@@ -243,7 +264,103 @@ test "without a click a page prints itself only once" {
             b.send(top, press(.Down))
             b.say(top, .Save { name: "x.pdf", data: [1], printed: true, url: "" })
             assert b.downloads.len() == 2
+            // Many pages print through a frame of theirs, each time that somebody clicks on "Print".
+            let frame = b.pretend(.Child(top), 5, "https://a.example/bill")
+            for i in 0..3u64 {
+                b.send(top, press(.Down))
+                b.say(frame, .Save { name: "x.pdf", data: [1], printed: true, url: "" })
+                assert b.downloads.len() == 3 + i
+            }
             for d in b.downloads { std.sys.Fs.remove(d.path) ?? () }
+        }
+    } }
+}
+
+test "a click in a page counts for the frames of the same website in it, and opens one tab" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (id, top) = b.pretend_tab("https://a.example/mail")
+            let (own, other) = (b.pretend(.Child(top), 5, "https://a.example/editor"), b.pretend(.Child(top), 6, "https://b.example/ad"))
+            let picks = page.Out.Pick { many: false, accept: "", folder: false }
+            b.send(top, press(.Down))
+            for (frame, may) in [(own, true), (other, false)] {
+                let _ = b.take_news()
+                b.say(frame, .Copy(page.Clip { text: "x" }))
+                b.say(frame, picks.clone())
+                let news = b.take_news()
+                assert news.any({ n => n is .Copy(_) }) == may && news.any({ n => n is .Pick { .. } }) == may
+            }
+            // Files are picked in front of the page that wants them, and not of another tab.
+            let (front, _) = b.pretend_tab("https://c.example/")
+            b.say(top, picks.clone())
+            assert b.active() == front && !b.take_news().any({ n => n is .Pick { .. } }) && b.sent(top).any({ m => m is .Picked(all) && all.is_empty() })
+            b.select(id)
+            for (page, real) in [(own, true), (top, false)] {
+                b.say(page, .Navigate(page.Navigation { new_tab: true, ..typed("https://a.example/new") }))
+                assert (b.active() != id) == real && !b.is_real(own) && !b.is_real(top)
+                b.select(id)
+            }
+            // Whoever uses a click, no other page of the tab has it any more.
+            let all = [b.page(top) ?? return, b.page(own) ?? return, b.page(other) ?? return]
+            for i in all {
+                for k in all { b.pages[k].touched = std.sys.Clock.now() }
+                b.use_up(i)
+                for k in all { assert b.pages[k].touched == 0 }
+            }
+        }
+    } }
+}
+
+test "frame handoff stays with the origin where the user is typing" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (_, top) = b.pretend_tab("https://a.example/")
+            let first = b.pretend(.Child(top), 1, "https://b.example/number")
+            let next = b.pretend(.Child(top), 2, "https://b.example/date")
+            let other = b.pretend(.Child(top), 3, "https://b.example:444/date")
+            let (p, i, j) = (b.page(top) ?? 0, b.page(first) ?? 0, b.page(next) ?? 0)
+            b.say(top, .ChildInput { id: 1, input: page.In.packed(.Focused(true)) })
+            b.say(next, .Focus(.Here))
+            assert b.sent(top).any({ m => m is .ChildFocus { id: 2, to: .Wish, .. } })
+            b.pages[i].touched = std.sys.Clock.now()
+            b.say(next, .Focus(.Here))
+            assert b.sent(top).any({ m => m is .ChildFocus { id: 2, to: .Here, from: 1 } })
+            assert b.pages[p].touched == 0 && b.pages[j].touched == 0 && !b.is_real(next)
+            b.say(next, .Focus(.Next))
+            assert b.sent(top).is_empty()
+            b.say(other, .Focus(.Here))
+            assert b.sent(top).any({ m => m is .ChildFocus { id: 3, to: .Wish, .. } })
+            let _ = b.pretend(.Child(first), 1, "https://c.example/")
+            b.say(first, .ChildInput { id: 1, input: page.In.packed(.Focused(true)) })
+            b.say(next, .Focus(.Here))
+            assert b.sent(top).any({ m => m is .ChildFocus { to: .Wish, .. } })
+            b.say(first, .ChildInput { id: 1, input: page.In.packed(.Focused(false)) })
+            b.pages[j].sandbox = .Some("allow-scripts")
+            b.say(next, .Focus(.Here))
+            assert b.sent(top).any({ m => m is .ChildFocus { to: .Wish, .. } })
+            b.pages[j].sandbox = .None
+            b.pages[i].origin = "null"
+            b.pages[j].origin = "null"
+            b.say(next, .Focus(.Here))
+            assert b.sent(top).any({ m => m is .ChildFocus { to: .Wish, .. } })
+            b.pages[i].origin = "https://b.example"
+            b.pages[j].origin = "https://b.example"
+            b.say(top, .ChildInput { id: 1, input: page.In.packed(.FocusGone) })
+            b.say(next, .Focus(.Here))
+            assert b.sent(top).any({ m => m is .ChildFocus { to: .Wish, .. } })
+            b.say(top, .ChildInput { id: 1, input: page.In.packed(.TabEdge(false)) })
+            b.say(next, .Focus(.Here))
+            assert b.sent(top).any({ m => m is .ChildFocus { id: 2, to: .Here, from: 1 } })
+            let (_, second) = b.pretend_tab("https://a.example/")
+            b.say(next, .Focus(.Here))
+            assert b.sent(top).any({ m => m is .ChildFocus { to: .Wish, .. } })
+            let there = b.pretend(.Child(second), 2, "https://b.example/date")
+            b.say(there, .Focus(.Here))
+            assert b.sent(second).any({ m => m is .ChildFocus { to: .Wish, .. } })
+            // Under a test suite nobody types besides its scripts.
+            b.is_driven = true
+            b.say(there, .Focus(.Here))
+            assert b.sent(second).any({ m => m is .ChildFocus { to: .Here, from: 0, .. } })
         }
     } }
 }
@@ -286,7 +403,7 @@ test "a page, a frame of another website, and what they may do to each other" {
             b.say(frame, .Focus(.Here))
             b.say(frame, .Focus(.Next))
             let got = b.sent(top)
-            assert got.len() == 1 && got[0] is .ChildFocus { id: 5, to: .Wish }
+            assert got.len() == 1 && got[0] is .ChildFocus { id: 5, to: .Wish, from: 0 }
             // Where Tab found nothing in it, it passes that on: once, and only as long as nothing else came.
             b.say(top, .ChildInput { id: 5, input: page.In.packed(.TabEdge(false)) })
             for _ in 0..2u64 { b.say(frame, .Focus(.Next)) }
@@ -294,7 +411,7 @@ test "a page, a frame of another website, and what they may do to each other" {
             b.say(top, .ChildInput { id: 5, input: page.In.packed(.FocusGone) })
             b.say(frame, .Focus(.Next))
             let got = b.sent(top)
-            assert got.len() == 1 && got[0] is .ChildFocus { id: 5, to: .Next } && !b.is_real(frame) && b.sent(frame).len() == 3
+            assert got.len() == 1 && got[0] is .ChildFocus { id: 5, to: .Next, from: 0 } && !b.is_real(frame) && b.sent(frame).len() == 3
             b.run_as(7, "type", "{\"text\":\"a\"}")
             for _ in 0..4u64 { b.say(top, .ChildInput { id: 5, input: page.In.packed(.Paste(page.Clip { text: "a" })) }) }
             assert b.sent(frame).len() == 2
@@ -304,7 +421,7 @@ test "a page, a frame of another website, and what they may do to each other" {
             let _ = b.sent(top)
             b.say(frame, .Focus(.Next))
             let got = b.sent(top)
-            assert got.len() == 1 && got[0] is .ChildFocus { id: 5, to: .Next }
+            assert got.len() == 1 && got[0] is .ChildFocus { id: 5, to: .Next, from: 0 }
 
             // Its pictures go to the page around it, its sizes come from there.
             b.obey(frame, Letter { message: .Frame { x: 0, y: 1, width: 1, height: 1 }, pixels: [1, 2, 3, 4] })
@@ -401,6 +518,15 @@ test "a page gets the place of its picture for the next one once no window reads
             b.was_drawn(top)
             b.was_read(top)
             assert b.sent(top).any({ m => m is .HasSheet })
+            // It comes below the window again, which reads the picture that is there first. One that paints already goes on.
+            b.say(top, .Painted)
+            b.lay_below(top, true)
+            b.say(top, .WantsSheet)
+            assert !b.sent(top).any({ m => m is .HasSheet })
+            b.was_read(top)
+            assert b.sent(top).any({ m => m is .HasSheet })
+            b.lay_below(top, true)
+            assert !b.pages[i].coast.is_read
         }
     } }
 }
@@ -529,6 +655,33 @@ test "a frame of another website can't ask in the name of the page around it" {
     } }
 }
 
+/// Has a page ask the user something, and says how often it got a no at once.
+priv fn Browser.refused(mut b: Browser, number: u32, kind: page.DialogKind) -> u64 needs { Machine } {
+    b.say(number, .Dialog { kind, message: "Sure?", initial: "" })
+    b.sent(number).count({ m => m is .Answer(.None) })
+}
+
+test "a page asks only while its tab shows, and none waits behind another" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let ((one, number), (two, _)) = (b.pretend_tab("https://a.example/"), b.pretend_tab("https://a.example/two"))
+            let t = b.tab(one) ?? 0
+            b.select(one)
+            assert b.refused(number, .Confirm) == 0 && b.tabs[t].dialog.is_some()
+            // Who goes elsewhere said no.
+            b.select(two)
+            assert b.tabs[t].dialog.is_none() && b.sent(number).count({ m => m is .Answer(.None) }) == 1
+            assert b.refused(number, .Confirm) == 1 && b.refused(number, .Prompt) == 1 && b.tabs[t].dialog.is_none()
+            // What it only says is there for who comes back, while the page goes on.
+            assert b.refused(number, .Alert) == 1 && b.tabs[t].dialog.is_some()
+            b.select(one)
+            assert b.tabs[t].dialog.is_some()
+            b.answer(one, .Some(""))
+            assert b.tabs[t].dialog.is_none() && !b.sent(number).any({ m => m is .Answer(_) })
+        }
+    } }
+}
+
 test "the picture of a page doesn't stay under the address of one that is slow to paint" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
         with_lab(false) { mut b =>
@@ -561,6 +714,31 @@ test "command lines in one session take turns" {
             b.lose_guest(1)
             assert b.sent(page).any({ m => m is .Do { command: .Audit, .. } }) && b.runs.len() == 1
         }
+    } }
+}
+
+test "the command line keeps its turn while saving a file between steps" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        let sent: Vec<u64> = []
+        for saved in [false, true] { with_lab(false) { mut b =>
+            let (_, page) = b.pretend_tab("https://a.example/")
+            let file = Step { name: "pdf", params: "{}", file: SAVE_THEN.clone() }
+            let next = Script { steps: [Step { name: "text", params: "{}" }] }
+            b.host.guests = [Guest { fd: -1, waits: true, script: .Some(next.clone()) }, Guest { fd: -2, script: .Some(Script { steps: [file], run: 7 }) }]
+            b.news.push(.Answer(Answer { id: 7, text: "", data: [1] }))
+            b.answer_guests()
+            assert b.host.guests[0].waits && b.sent(page).is_empty()
+            if saved {
+                b.host.guests[1].script = .Some(next)
+                b.host.guests[1].waits = true
+                b.begin_waiting()
+                assert b.host.guests[0].waits && !b.host.guests[1].waits && !b.host.guests[1].saving
+            }
+            b.lose_guest(1)
+            assert !b.host.guests[0].waits
+            sent.push(b.sent(page).len())
+        } }
+        assert sent == [1, 2]
     } }
 }
 
@@ -1001,6 +1179,18 @@ test "a page has more than 30 s to say that a promise takes too long" {
     } }
 }
 
+test "a command hears at once that the tab closed while the next page was on its way" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (id, number) = b.pretend_tab("https://a.example/")
+            b.run_as(1, "eval", "{\"script\":\"location = 'next'; close()\"}")
+            b.say(number, .Navigate(typed("https://a.example/next")))
+            b.say(number, .Close)
+            assert b.tab(id).is_none() && b.runs.is_empty() && b.news.any({ n => n is .Answer(a) && a.id == 1 && a.failed && a.text == "The page went away before it answered." })
+        }
+    } }
+}
+
 test "the notes of an agent do not keep every request after it leaves the log" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
         with_lab(false) { mut b =>
@@ -1083,6 +1273,24 @@ test "a target finds the frame with that name, and only what a page may send els
     } }
 }
 
+test "a link in one frame of old documentation on the disk opens in another one, or takes the whole page along" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let going = page.Navigation { new_tab: true, by_user: false, window: 8, ..typed("https://d.example/") }
+            for (address, sandbox, may) in [("file:///docs/menu.html", Option<str>.None, true), ("file:///more/menu.html", .None, true), ("file:///docs/menu.html", .Some("allow-scripts allow-popups"), false), ("data:text/html,x", .None, false), ("https://ads.example/", .None, false)] {
+                let (id, top) = b.pretend_tab("file:///docs/index.html")
+                let (menu, main) = (b.pretend(.Child(top), 1, address), b.pretend(.Child(top), 2, "file:///docs/main.html"))
+                b.pages[b.page(menu) ?? 0].sandbox = sandbox.clone()
+                b.say(main, .Name("main"))
+                b.say(menu, .Navigate(page.Navigation { target: "main", ..going.clone() }))
+                assert b.pages.any({ p => p.role == .Child(top) && p.child == 2 && p.number != main }) == may
+                b.say(menu, .Navigate(page.Navigation { target: "_top", new_tab: false, window: 0, ..going.clone() }))
+                assert b.tabs[b.tab(id) ?? 0].going.is_some() == may
+            }
+        }
+    } }
+}
+
 test "a tab and the page that opened it" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
         with_lab(true) { mut b =>
@@ -1104,6 +1312,13 @@ test "a tab and the page that opened it" {
             assert b.sent(number).any({ m => m is .Posted { from: page.OPENER, origin, .. } && origin == "https://a.example" })
             b.say(number, .Post { to: page.OPENER, data: [2], target: "https://a.example", ports: [] })
             assert b.sent(page_a).any({ m => m is .Posted { from: 9, origin, .. } && origin == "https://b.example" })
+            // It can't close the one that opened it. But after a click it brings that to the front, as with a link that has its name for a target.
+            b.pages[b.page(number) ?? 0].touched = std.sys.Clock.now()
+            b.say(number, .Window { id: page.OPENER, close: true })
+            assert b.tabs.len() == 2 && b.active() == opened
+            b.say(number, .Window { id: page.OPENER, close: false })
+            assert b.active() == id
+            b.select(opened)
             // It closes itself, and whoever clicked in it goes on in the first tab.
             b.run_as(7, "click", "{\"target\":\"a\"}")
             b.say(number, .Close)
@@ -1162,9 +1377,33 @@ test "a script closes a tab: its page may object, once, and its last words arriv
                 b.say(number, .Close)
                 assert !b.sent(number).any({ m => m is .Leave(.Ask) })
                 b.say(number, .Left { may: true })
-                assert b.sent(number).any({ m => m is .Leave(.Go) }) && b.tabs.len() == 1 && b.active() == id
+                let last = b.sent(number)
+                assert last.any({ m => m is .Leave(.Go) }) && !last.any({ m => m is .Shown(_) }) && b.tabs.len() == 1 && b.active() == id
                 b.say(number, .Post { to: page.OPENER, data: [7], target: "https://a.example", ports: [] })
                 assert b.sent(page_a).any({ m => m is .Posted { data, .. } && data == [7] }) == !cut
+                // Other tabs of the website hear from it, too.
+                if cut {
+                    let same = b.pretend(.Child(page_a), 1, "https://b.example/")
+                    b.say(number, .Broadcast { name: "tabs", data: [8] })
+                    assert b.sent(same).any({ m => m is .Broadcast { data, .. } && data == [8] })
+                }
+            }
+        }
+    } }
+}
+
+test "a browser of a test suite writes down its cookies and what its pages store, and nothing else" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        for driven in [true, false] {
+            with_lab(true) { mut b =>
+                b.is_driven = driven
+                b.profile.visited("https://a.example/", "A")
+                let _ = b.profile.store("https://a.example", .Some("k"), .Some("v"))
+                b.save()
+                b.let_keep()
+                for name in ["cookies", GUESTS] { assert (try std.sys.Fs.stat("${b.profile.folder}/$name")).is_ok() }
+                assert (std.sys.Fs.list("${b.profile.folder}/storage") ?? []).len() == 1
+                for name in ["history", "trails", "forms", "lookers"] { assert (try std.sys.Fs.stat("${b.profile.folder}/$name")).is_ok() != driven }
             }
         }
     } }
@@ -1181,9 +1420,9 @@ test "the next page of a website knows the tabs that the one before it opened, a
             b.say(first, .Navigate(typed(head.url)))
             let next = b.arrived(id, "", head)
             b.let_finish(first)
-            let known: Vec<(u32, str, str)> = []
+            let known: Vec<(u32, (str, str), Option<u32>)> = []
             for m in b.sent(next) { if m is .Windows(all) { known = all.clone() } }
-            assert known.len() == 1 && known[0].1 == "help" && known[0].2 == "" && known[0].0 >= page.HANDED
+            assert known.len() == 1 && known[0].1 == ("help", "") && known[0].0 >= page.HANDED && known[0].2.is_none()
             // What it sends there comes into the same tab, and that one still has an opener.
             b.say(popup, .Post { to: page.OPENER, data: [1], target: "*", ports: [] })
             assert b.sent(next).any({ m => m is .Posted { from, .. } && from == known[0].0 }) && !b.sent(popup).any({ m => m is .WindowGone(_) })
@@ -1193,6 +1432,17 @@ test "the next page of a website knows the tabs that the one before it opened, a
             b.say(next, .Navigate(typed("https://c.example/")))
             let other = b.arrived(id, "", page.Head { url: "https://c.example/", ..head.clone() })
             assert !b.sent(other).any({ m => m is .Windows(_) }) && b.sent(popup).any({ m => m is .WindowGone(page.OPENER) })
+            // It comes into the process of a tab of its own website, so that their scripts go on with each other: a list that loads again while a window from it is open.
+            let (tab, list) = b.pretend_tab("https://b.example/list")
+            let pick = b.opens(list, 11, false)
+            assert b.host_of(pick) == list
+            b.say(list, .Navigate(typed("https://b.example/list?again")))
+            let again = b.arrived(tab, "", page.Head { url: "https://b.example/list?again", ..head.clone() })
+            b.let_finish(list)
+            let host = b.host_of(again)
+            assert host == b.host_of(pick) && host != again && host != pick
+            b.hand_over(b.page(again) ?? 0)
+            assert b.sent(host).any({ m => m is .Windows(all) && all.len() == 1 && all[0].2 == .Some(b.pages[b.page(pick) ?? 0].alias) })
         }
     } }
 }
@@ -1642,6 +1892,17 @@ test "messages to the top, and back to whoever sent them" {
             assert from >= 0xC000_0000 && b.sent(frame).is_empty()
             b.say(top, .Post { to: from, data: [2], target: "https://c.example", ports: [] })
             assert b.sent(inner).any({ m => m is .Posted { from: page.TOP, data, .. } && data == [2] })
+            // One in the process of the page around it can write by way of that, whose `top` it has, and the answer comes to itself.
+            let near = b.add_page(.Child(frame), DEFAULT_VIEW)
+            let i = b.page(near) ?? 0
+            assert b.settle_page(near, .Some(frame))
+            b.pages[i].kind = .Frame
+            b.pages[i].origin = "https://b.example"
+            b.pages[i].is_open = true
+            b.say(frame, .PostBy { by: b.pages[i].alias, to: 0, data: [5], target: "*", ports: [] })
+            assert b.sent(top).any({ m => m is .Posted { from, origin, .. } && from == far_number(b.pages[i].window) && origin == "https://b.example" })
+            b.say(frame, .PostBy { by: 12345, to: 0, data: [6], target: "*", ports: [] })
+            assert b.sent(top).any({ m => m is .Posted { from: 5, data, .. } && data == [6] })
             // Others in the tab know it by the same number, and nobody else does.
             b.say(frame, .Post { to: from, data: [3], target: "*", ports: [] })
             assert b.sent(inner).any({ m => m is .Posted { from: 0, data, .. } && data == [3] })
@@ -1709,7 +1970,7 @@ test "every page of a tab hears of the frames in the others" {
             // Some hand whole settings on as a name. Who looks for frames by their names needs less.
             let long = "new".repeat(1000)
             b.say(top, .Frames([(5, long.clone())]))
-            assert frames_heard(mut b, inner) == [(page.TOP, [(0u32, cut(long, 1000))])]
+            assert frames_heard(mut b, inner) == [(page.TOP, [(0u32, page.known_name(long))])]
             let _ = b.sent(top)
             // Another page comes into the frame. The window is the same, but what was in there is gone.
             b.say(top, .Child(page.Child { id: 5, kind: .Frame, url: "https://d.example/", source: .None, module: false, sandbox: .None, name: "x", view: DEFAULT_VIEW }))
@@ -1718,7 +1979,57 @@ test "every page of a tab hears of the frames in the others" {
             assert frames_heard(mut b, top) == [(5u32, [])]
             let told = b.sent(next)
             assert told.any({ m => m is .Open(o) && o.name == long && o.window == far_number(b.pages[b.page(next) ?? 0].window) })
-            assert told.any({ m => m is .Frames { window: 0, frames } && frames == [(page.SELF, cut(long, 1000))] })
+            assert told.any({ m => m is .Frames { window: 0, frames } && frames == [(page.SELF, page.known_name(long))] })
+        }
+    } }
+}
+
+test "a window and the page that opened it know each other's frames, and it lives with one of its own website there" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            // A shop, the hidden frame of the website that people sign in with, and its window.
+            let (_, shop) = b.pretend_tab("https://a.example/")
+            let hidden = b.pretend(.Child(shop), 5, "https://b.example/")
+            let far = far_number(b.pages[b.page(hidden) ?? 0].window)
+            b.say(shop, .Frames([(5, "")]))
+            let number = b.opens(shop, 9, false)
+            assert b.host_of(number) == hidden && b.host_of(hidden) == hidden
+            // What it hears comes by the process of the frame.
+            b.hand_over(b.page(number) ?? 0)
+            assert frames_heard(mut b, hidden) == [(0u32, [(page.SELF, "")]), (page.OPENER, [(far, "")])] && frames_heard(mut b, shop) == [(9u32, [])]
+            b.say(number, .Frames([(page.NOBODY, "x")]))
+            assert frames_heard(mut b, shop) == [(9u32, [(page.NOBODY, "x")])]
+            // One that comes later is known as well, and a message finds it.
+            let late = b.pretend(.Child(hidden), 6, "https://c.example/")
+            b.say(hidden, .Frames([(6, "")]))
+            b.hand_over(b.page(number) ?? 0)
+            assert frames_heard(mut b, hidden) == [(far, [(far_number(b.pages[b.page(late) ?? 0].window), "")])]
+            b.say(number, .Post { to: far_number(b.pages[b.page(late) ?? 0].window), data: [1], target: "https://c.example", ports: [] })
+            assert b.sent(late).any({ m => m is .Posted { origin, .. } && origin == "https://b.example" })
+            // The hidden frame may come only after the window, and lives with that then.
+            let (_, slow) = b.pretend_tab("https://d.example/")
+            let first = b.opens(slow, 11, false)
+            b.say(slow, .Child(page.Child { id: 5, kind: .Frame, url: "https://b.example/", source: .None, module: false, sandbox: .None, name: "", view: DEFAULT_VIEW }))
+            let after = [p.number for p in b.pages if p.role == .Child(slow)][0]
+            assert b.net.place(after, "https://b.example/", .Public, .None, b.who_at(after))
+            b.hear_for(after, .Head(page.Head { id: 0, url: "https://b.example/", redirected: false, status: 200, status_text: "", headers: [], visibility: .Basic }))
+            assert b.host_of(first) == first && b.host_of(after) == first
+            // A button in a frame opens the window of who is paid. That finds the frame in the page around it, by its long name.
+            let (_, till) = b.pretend_tab("https://e.example/")
+            let button = b.pretend(.Child(till), 7, "https://b.example/")
+            let name = "pay".repeat(5000)
+            b.say(till, .Frames([(7, "")]))
+            b.say(till, .Frames([(7, name.clone())]))
+            let _ = b.sent(button)
+            let pay = b.opens(button, 12, false)
+            assert b.host_of(pay) == button
+            b.hand_over(b.page(pay) ?? 0)
+            assert frames_heard(mut b, button).any({ f => f.0 >= page.ELSEWHERE && f.0 == b.called(pay, till) && f.1 == [(page.OPENER, page.known_name(name))] })
+            // Nobody else reaches them, nor does a window that the shop has cut off.
+            let (_, other) = b.pretend_tab("https://b.example/")
+            b.say(other, .Post { to: far, data: [2], target: "*", ports: [] })
+            assert !b.sent(hidden).any({ m => m is .Posted { .. } })
+            assert frames_heard(mut b, b.opens(shop, 10, true)).is_empty()
         }
     } }
 }
@@ -1884,6 +2195,71 @@ test "what is behind a blob: address comes from the page that made it" {
     } }
 }
 
+test "a page hears when one of its Workers is behind, and when it is no longer or gone" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(false) { mut b =>
+            let (_, one) = b.pretend_tab("https://a.example/")
+            let (_, two) = b.pretend_tab("https://b.example/")
+            let workers = [b.pretend(.Child(one), 3, "https://a.example/w"), b.pretend(.Child(one), 4, "https://a.example/w")]
+            for n in workers { b.pages[b.page(n) ?? 0].kind = .Worker }
+            for n in [one, two] { let _ = b.sent(n) }
+            for (which, yes, told) in [(0u64, true, true), (1, true, false), (0, false, false), (1, false, true), (0, true, true)] {
+                b.pages[b.page(workers[which]) ?? 0].is_full = yes
+                assert b.tell_paces() == told && b.sent(one).any({ m => m is .WorkerFull(x) && x == yes }) == told && b.sent(two).is_empty()
+            }
+            b.end_child(workers[0], "")
+            assert b.tell_paces() && b.sent(one).any({ m => m is .WorkerFull(false) })
+        }
+    } }
+}
+
+test "a frame, a Worker and a tab show what another page of the origin has behind a blob: address" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(false) { mut b =>
+            let (tab, one) = b.pretend_tab("https://a.example/")
+            let (_, two) = b.pretend_tab("https://a.example/x")
+            let (_, other) = b.pretend_tab("https://b.example/")
+            for n in [one, two] { assert b.net.place(n, "https://a.example/", .Public, .None, b.who_at(n)) }
+            for n in [one, two, other] { let _ = b.sent(n) }
+            let made = page.Made { type: "text/html", data: [1, 2] }
+            for (id, kind) in [(5u32, page.PageKind.Frame), (6, .Worker), (7, .Frame), (8, .Worker)] {
+                b.say(one, .Child(page.Child { id, kind, url: "blob:https://a.example/1", source: .None, module: false, sandbox: .None, name: "", view: DEFAULT_VIEW }))
+                b.say(one, .Post { to: id, data: [3], target: "*", ports: [] })
+                assert b.sent(two).any({ m => m is .FindBlob { .. } }) && b.sent(other).is_empty() && b.blob_asks.len() == 1
+                let new = b.blob_asks[0].page
+                let ask = b.blob_asks[0].id
+                // The frame and the Worker from before are asked as well.
+                if id < 7 { b.say(two, .Blob { id: ask, found: .Some(made.clone()) }) } else { for n in b.blob_asks[0].left.clone() { b.say(n, .Blob { id: ask, found: .None }) } }
+                assert b.blob_asks.is_empty() && b.sent(one).any({ m => m is .ChildEnded { .. } }) == (id == 8)
+                if id > 6 { continue }
+                // A frame of the same origin is in the process of the page around it.
+                let i = b.page(new) ?? 0
+                let got = if b.pages[i].host != 0 { std.mem.take(mut b.pages[i].queue) } else { b.sent(new) }
+                let type = if id == 5 { "text/html" } else { "text/javascript;charset=utf-8" }
+                assert got.any({ m => m is .Head(h) && h.headers[0].1 == type }) && got.any({ m => m is .Body { data, .. } && data == [1, 2] })
+                assert b.net.origin(new) == "https://a.example"
+                // What the page said to its Worker meanwhile isn't lost.
+                assert got.any({ m => m is .Posted { data, .. } && data == [3] }) == (id == 6)
+            }
+            // Whoever leaves for one that nobody has stays, and hears of no other.
+            for found in [false, true] {
+                b.say(one, .Navigate(typed("blob:https://a.example/1")))
+                assert b.tabs[b.tab(tab) ?? 0].going.is_none() && b.blob_asks.len() == 1
+                let ask = b.blob_asks[0].id
+                if found { b.say(two, .Blob { id: ask, found: .Some(made.clone()) }) } else { for n in b.blob_asks[0].left.clone() { b.say(n, .Blob { id: ask, found: .None }) } }
+                assert b.blob_asks.is_empty()
+            }
+            b.let_finish(one)
+            let t = b.tab(tab) ?? 0
+            assert b.tabs[t].live != one && b.tabs[t].url == "blob:https://a.example/1" && b.net.origin(b.tabs[t].live) == "https://a.example"
+            // One of another website isn't looked for.
+            let _ = b.sent(two)
+            b.say(other, .Child(page.Child { id: 5, kind: .Frame, url: "blob:https://a.example/1", source: .None, module: false, sandbox: .None, name: "", view: DEFAULT_VIEW }))
+            assert !b.sent(two).any({ m => m is .FindBlob { .. } }) && b.blob_asks.is_empty()
+        }
+    } }
+}
+
 test "a file saved from a blob address is found on another page of the same origin" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
         with_lab(false) { mut b =>
@@ -1985,7 +2361,10 @@ priv fn Browser.answer_script(mut b: Browser, script: str) -> u32 needs { Machin
 }
 
 test "files that nothing here can show are kept" {
-    for (kind, shows) in [("video/mp4", true), ("audio/mpeg", true), ("video/x-msvideo", false), ("audio/midi", false), ("image/png", true), ("application/zip", false)] { assert can_show(kind) == shows }
+    for (kind, shows) in [
+        ("video/mp4", true), ("audio/mpeg", true), ("video/x-msvideo", false), ("audio/midi", false), ("image/png", true), ("application/zip", false), ("text/calendar", false), ("text/x-vcard", false), ("text/csv", false), ("text/markdown", true),
+        ("application/gpx+xml", false), ("application/rss+xml", true), ("image/svg+xml", true), ("application/ld+json", true), ("image/heic", false), ("image/tiff", false), ("image/jpg", true),
+    ] { assert "$kind ${can_show(kind)}" == "$kind $shows" }
 }
 
 test "a service worker comes, answers for the network, and makes way for the next" {
@@ -2698,7 +3077,7 @@ test "frames of the same origin share a process" {
                 let got = b.sent(top)
                 let where: Option<(u32, u32)> = if n == own { .Some((0, 7)) } else { .None }
                 assert got.len() == 3 && got[0] is .For(x) && x == n && got[1] is .Start { around, .. } && around == where && got[2] is .For(0)
-                assert b.top_is_near(i) == (n == inner)
+                assert b.near_top(i) == (if n == inner { .Some(0) } else { .None })
             }
             assert b.host_for(inner, "https://b.example") == .Some(far)
 
@@ -2718,14 +3097,116 @@ test "frames of the same origin share a process" {
             assert got.len() == 3 && got[0] is .For(x) && x == own && got[1] is .Drop
 
             // A process can make an empty page by itself, but not two under one name.
-            let blank = page.Child { id: 9, kind: .Frame, url: "about:blank", source: .None, module: false, view: DEFAULT_VIEW, sandbox: .None, name: "", near: 0x8000_0001 }
+            let blank = page.Child { id: 9, kind: .Frame, url: "about:blank", source: .None, module: false, view: DEFAULT_VIEW, sandbox: .Some("allow-same-origin allow-scripts allow-forms"), name: "pay".repeat(5000), near: 0x8000_0001 }
             b.say(top, .Child(blank.clone()))
             let i = b.pages.find_index({ p => p.alias == 0x8000_0001 }) ?? 0
+            // Payment frames read their settings out of it.
+            assert b.pages[i].name == blank.name
             b.hand_over(i)
             let got = b.sent(top)
             assert got.len() == 4 && got[1] is .Met { .. } && got[2] is .Sees(.Frames) && b.pages[i].origin == "https://a.example"
-            b.say(top, .Child(page.Child { id: 10, ..blank }))
+            // What a script writes into `sandbox` later counts for what comes next, whether that is more or less.
+            let empty = b.pages[i].number
+            b.pages[i].is_open = true
+            for (words, want) in [(Option<str>.Some("allow-scripts"), "allow-scripts"), (.None, "nothing"), (.Some(""), "")] {
+                b.say(top, .Sandbox { id: 9, sandbox: words.clone() })
+                b.say(empty, .Navigate(typed("https://c.example/")))
+                b.let_finish(empty)
+                assert std.text.join([(p.sandbox ?? "nothing").clone() for p in b.pages if p.child == 9 && p.url == "https://c.example/"], ",") == want
+                assert b.pages[b.page(empty) ?? 0].sandbox == .Some("allow-same-origin allow-scripts allow-forms")
+            }
+            b.say(top, .Child(page.Child { id: 10, ..blank.clone() }))
             assert b.tabs[b.tab(id) ?? 0].crashed != "" && b.page(inner).is_none()
+
+            // One that comes into the process of the page around it finds there what that has stored.
+            let (tab, shop) = b.pretend_tab("https://d.example/")
+            let k = b.page(shop) ?? 0
+            b.pages[k].storage = "https://d.example"
+            let _ = b.profile.store("https://d.example", .Some("k"), .Some("v"))
+            if b.tab(tab) is .Some(t) { b.tabs[t].session.insert("https://d.example", Store.of([("a", "b")])) }
+            b.net.place(shop, "https://d.example/", .Public, .None, b.who_at(shop))
+            // The page of a tab that the process made itself has the second under another name.
+            for (child, alias) in [(5u32, 0u32), (6, 0x8000_0001)] {
+                b.pages[b.page(shop) ?? 0].alias = alias
+                b.say(shop, .Child(page.Child { id: child, url: "about:srcdoc", source: .Some(page.Made.html("x")), sandbox: .None, near: 0, ..blank.clone() }))
+                for p in 0..b.pages.len() { if b.pages[p].child == child && b.pages[p].host == shop { b.hand_over(p) } }
+                let own = [o.clone() for m in b.sent(shop) if m is .Open(o)]
+                assert own.len() == 1 && own[0].local.is_empty() && own[0].local_shelf == "https://d.example" && own[0].session.is_empty() == (alias == 0)
+            }
+
+        }
+    } }
+}
+
+test "a frame in one of another website hears what its process calls the page of its tab" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            // That lives with the page which opened it, or has the process for itself.
+            let (_, opener) = b.pretend_tab("https://a.example/")
+            let (_, window) = b.pretend_tab("https://a.example/window")
+            let k = b.page(window) ?? 0
+            b.pages[k].host = opener
+            b.pages[k].alias = window
+            for (top, name) in [(window, window), (opener, 0)] {
+                let far = b.pretend(.Child(top), 1, "https://b.example/")
+                let inner = b.add_page(.Child(far), DEFAULT_VIEW)
+                assert b.host_for(inner, "https://a.example") == .Some(opener) && b.settle_page(inner, .Some(opener)) && b.near_top(b.page(inner) ?? 0) == .Some(name)
+            }
+            // Another tab of this origin is in the process, and so is one that the process made itself.
+            let (_, third) = b.pretend_tab("https://a.example/third")
+            let t = b.page(third) ?? 0
+            b.pages[t].host = opener
+            b.pages[t].alias = third
+            let (_, made) = b.pretend_tab("https://a.example/made")
+            let m = b.page(made) ?? 0
+            b.pages[m].host = opener
+            b.pages[m].alias = 0x8000_0001
+            for (top, name) in [(third, third), (made, 0x8000_0001u32), (window, window), (opener, 0)] {
+                let far = b.pretend(.Child(top), 1, "https://b.example/")
+                let inner = b.add_page(.Child(far), DEFAULT_VIEW)
+                assert b.host_for(inner, "https://a.example") == .Some(opener) && b.settle_page(inner, .Some(opener)) && b.near_top(b.page(inner) ?? 0) == .Some(name)
+            }
+        }
+    } }
+}
+
+/// Whether what a frame shows lives in the process of the file around it, and has what that stored.
+priv fn Browser.is_with(b: Browser, file: u32, child: u32) -> bool {
+    let i = b.child(file, child) ?? return false
+    let same = b.pages[i].storage == "file:///a/b.html"
+    assert same == (b.pages[i].host == file)
+    same
+}
+
+test "what a file makes itself belongs to it, but not what others put into its frames, nor on the way back" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (id, file) = b.pretend_tab("file:///a/b.html")
+            let k = b.page(file) ?? 0
+            b.pages[k].storage = "file:///a/b.html"
+            b.net.place(file, "file:///a/b.html", .Public, .None, b.who_at(file))
+            for (child, url) in [(1u32, "https://ads.example/1"), (2, "https://ads.example/2")] {
+                let n = b.pretend(.Child(file), child, url)
+                b.net.place(n, url, .Public, .Some(file), b.who_at(n))
+            }
+            for (child, url, sandbox, want) in [(3u32, "about:srcdoc", Option<str>.None, true), (4, "about:srcdoc", .Some("allow-scripts"), false), (5, "data:text/html,x", .None, false)] {
+                b.say(file, .Child(page.Child { id: child, kind: .Frame, url: url.clone(), source: .Some(page.Made.html("x")), module: false, sandbox: sandbox.clone(), name: "", view: DEFAULT_VIEW }))
+                assert b.is_with(file, child) == want
+            }
+            // Who leads which frame where. 0 is the file. No page can say what is in there.
+            for (by, child, url, want) in [(1u32, 2u32, "about:blank", false), (0, 2, "about:blank", true), (5, 5, "about:srcdoc", false), (3, 3, "about:blank", true)] {
+                let to = b.pages[b.child(file, child) ?? 0].number
+                let from = if by == 0 { file } else { b.pages[b.child(file, by) ?? 0].number }
+                b.say(from, .Navigate(page.Navigation { window: if by == child { 0 } else { b.called(from, to) }, source: .Some(page.Made.html("evil")), ..typed(url) }))
+                let i = b.child(file, child) ?? 0
+                assert b.pages[i].number != to && b.is_with(file, child) == want
+                assert b.pages[i].source.is_none()
+                let was = b.showing(i)
+                b.move_frame(id, was.document, file, typed("about:blank"))
+                assert b.is_with(file, child)
+                b.move_frame(id, b.pages[b.child(file, child) ?? 0].number, file, typed(url), .Some(was))
+                assert b.is_with(file, child) == want
+            }
         }
     } }
 }
@@ -2759,7 +3240,7 @@ test "frames of the same origin beside each other share a process, too" {
                 b.pages[i].origin = "https://b.example"
                 b.pages[i].is_open = true
                 b.hand_over(i)
-                assert b.sent(one).any({ m => m is .Start { around: .None, .. } }) && !b.top_is_near(i)
+                assert b.sent(one).any({ m => m is .Start { around: .None, .. } }) && b.near_top(i).is_none()
                 next.push(n)
             }
             // The others stay when one of them goes, also the first. A crash ends all of them.
@@ -2807,7 +3288,7 @@ test "a tab of the same origin lives with the page that opened it, and goes on w
 
             // The first tab closes, and its process stays for the others. What unpacked films there doesn't.
             let at = b.page(page_a) ?? 0
-            b.pages[at].chip = Sense { process: .Some(Process { pid: 1 << 30, fd: -1, errors: -1, inbox: std.bytes.Bytes.new(), outbox: std.buf.new<u8>(), sent: 0 }) }
+            b.pages[at].chip = Sense { process: .Some(no_process()) }
             b.pages[at].trays = Sheet.of_trays(false)
             b.close_tab(id)
             let heir = b.pages[b.page(number) ?? 0].host
@@ -3066,7 +3547,8 @@ test "a broken page sends the newer things with a sheet, casts, announcements, m
             b.say(number, .Under(under.to_vec()))
             b.say(number, .Painted)
             b.pages[i].coast.by = -2
-            assert b.row(number, 7, 2, mut row) == 1 && row[0] == 0xAA00_004F
+            // On Linux the first rows lie there twice, in front of that.
+            assert b.row(number, 7, 2, mut row) == 1 && row[0] == 0xAA00_000F + l.below().0.to_u32()
             let pic = b.sheet_picture(number) ?? return assert false
             assert pic.stays.len() == 2 && pic.stays.all({ a => a.from < 512 && a.from + a.height.to_u64() * a.across.to_u64() <= 512 })
             // The pages does not show what was not painted below it, and nothing outside its memory.
@@ -3195,8 +3677,8 @@ priv fn nonsense(mut r: std.rand.Rng) -> page.Out {
         11 => .Copy(page.Clip { text: address })
         12 => .Dialog { kind: .Prompt, message: address, initial: "" }
         13 => .Reached(.Loaded)
-        14 => .Scrolled { key: "k", y: sizes[r.below(6)] }
-        15 => .Found { count: id, at: id, y: 1.0e9 }
+        14 => .Scrolled { key: "k", at: (sizes[r.below(6)], sizes[r.below(6)]) }
+        15 => if r.below(2) == 0 { .Found { count: id, at: id, y: 1.0e9 } } else { .FindIn(id) }
         16 => .Pick { many: true, accept: address, folder: true }
         17 => .Save { name: "../../$address", data: [1], printed: r.below(2) == 0, url: "" }
         18 => .Ask { id, text: "{\"name\":\"open\",\"params\":{\"url\":\"about:blank\"}}" }
@@ -3204,7 +3686,7 @@ priv fn nonsense(mut r: std.rand.Rng) -> page.Out {
         20 => .ChildView { id, view }
         21 => .ChildInput { id, input: if r.below(8) == 0 { page.In.packed(.Shown(true)) } else if r.below(8) == 0 { [1, 2, 3] } else { pack(press(.Down)) } }
         22 => .ChildGone(id)
-        23 => .Post { to: id, data: [1], target: address, ports: [id, 0x8000_0001] }
+        23 => if r.below(2) == 0 { .Post { to: id, data: [1], target: address, ports: [id, 0x8000_0001] } } else { .PostBy { by: id, to: id, data: [1], target: address, ports: [id] } }
         30 => .Sound { id, rate: r.below(1 << 32).to_u32(), at: 0.0 / 0.0, haste: .Soon(0.0 / 0.0), volume: 0.0 / 0.0, samples: [1, 2, 3] }
         31 => .Silence(id)
         25 => .Shift { x: if r.below(2) == 0 { std.i32.MIN } else { std.i32.MAX }, y: 1, but: [page.Patch { x: id, y: id, width: 3, height: id }], pane: if r.below(2) == 0 { .None } else { .Some((id, 7)) } }
@@ -3299,7 +3781,7 @@ priv fn nonsense(mut r: std.rand.Rng) -> page.Out {
         79 => if r.below(2) == 0 { .SocketText { id, text: address } } else { .SocketData { id, data: [1] } }
         80 => .Media(.Some(page.Media { plays: r.below(2) == 0, title: address }))
         81 => .Spell { language: name, words: [address] }
-        82 => .Frames([(id, address), (page.SELF, "")])
+        82 => if r.below(2) == 0 { .Frames([(id, address), (page.SELF, "")]) } else { .Sandbox { id, sandbox: if r.below(2) == 0 { .Some(name) } else { .None } } }
         83 => .Drawn { width: sizes[r.below(6)], height: sizes[r.below(6)], ratio: sizes[r.below(6)] }
         84 => {
             let area = page.ItemArea { x: sizes[r.below(6)], y: sizes[r.below(6)], width: sizes[r.below(6)], height: sizes[r.below(6)] }
@@ -3331,7 +3813,7 @@ priv fn nonsense(mut r: std.rand.Rng) -> page.Out {
         108 => .Selected(address)
         109 => .Serve { id, part: if r.below(2) == 0 { page.Served.Pass } else { page.Served.Body { data: [1, 2], done: r.below(2) == 0 } } }
         110 => if r.below(2) == 0 { .Preconnect(address) } else { .Place { ask: r.below(40).to_u32(), area: page.ItemArea { x: sizes[r.below(6)], y: sizes[r.below(6)], width: sizes[r.below(6)], height: sizes[r.below(6)] } } }
-        111 => .Access(if r.below(3) == 0 { .Announcement { item: if r.below(2) == 0 { 0 } else { page.FIRST_ITEM }, text: if r.below(3) == 0 { "é".repeat(r.below(15_000)) } else { address.clone() }, high: r.below(2) == 0 } } else { .Place { ask: id, area: .None } })
+        111 => .Access(if r.below(4) == 0 { .Arrived } else if r.below(3) == 0 { .Announcement { item: if r.below(2) == 0 { 0 } else { page.FIRST_ITEM }, text: if r.below(3) == 0 { "é".repeat(r.below(15_000)) } else { address.clone() }, high: r.below(2) == 0 } } else { .Place { ask: id, area: .None } })
         112 => .HoldBody { id, on: r.below(2) == 0 }
         113 => {
             let parts: Vec<(u64, u64)> = []
@@ -3637,6 +4119,33 @@ test "a page that leads a tab stays with it when it goes again, and when it was 
     } }
 }
 
+test "the copy on Back or Forward skips the same entries as the button and keeps both ends of the history" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (id, _) = b.pretend_tab("https://a.example/")
+            let t = b.tab(id) ?? 0
+            for url in ["blob:https://a.example/1", "https://b.example/", "https://c.example/", "https://d.example/"] {
+                let document = b.take_number()
+                b.tabs[t].arrive(.Push, url, .None, document)
+            }
+            b.tabs[t].at = 2
+            b.tabs[t].visits[1].passed = true
+            b.tabs[t].visits[3].passed = true
+            for (way, at) in [(-1i32, 0u64), (1, 3)] {
+                b.step(id, way, true)
+                let i = b.tab(b.last_tab) ?? 0
+                assert b.active() == id && b.tabs[t].at == 2 && b.tabs[i].id != id && b.tabs[i].at == at
+                assert [v.url.clone() for v in b.tabs[i].visits] == ["https://a.example/", "https://b.example/", "https://c.example/", "https://d.example/"]
+            }
+            // A visit that can't be copied must not open another address in its place.
+            b.tabs[t].visits[1].passed = false
+            let last = b.last_tab
+            b.step(id, -1, true)
+            assert b.last_tab == last && b.active() == id
+        }
+    } }
+}
+
 test "the page that led a history entry stays with it in back, copies, reopened tabs and another space" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
         with_lab(true) { mut b =>
@@ -3746,6 +4255,36 @@ test "a page that leads a tab or a file keeps its address and space with it" {
             b.retry_download(did)
             let nk = b.downloads.len() - 1
             assert b.downloads[nk].lead is .Some(x) && x.url == "file:///a/b.html" && x.space is .Local
+        }
+    } }
+}
+
+test "the hanging list of a page behind another tab is ignored, and what any page says of it is cut and checked" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (first, _) = b.pretend_tab("https://a.example/")
+            let (second_tab, second) = b.pretend_tab("https://a.example/two")
+            b.select(first)
+            let look = page.Small { across: 2, pixels: Vec.filled(4, 0xFFFF_0000) }
+            b.news = []
+            b.say(second, .Hangs { above: false, x: 10.0, y: 20.0, width: 30.0, look: look.clone() })
+            assert !b.news.any({ n => n is .Hangs { .. } })
+            b.select(second_tab)
+            b.news = []
+            b.say(second, .Hangs { above: true, x: 10.0, y: 20.0, width: 30.0, look: look.clone() })
+            assert b.news.len() == 1 && b.news[0] is .Hangs { page, above, x, y, width, look: kept } && page == second && above && (x, y, width) == (10.0, 20.0, 30.0) && kept.across == 2 && kept.pixels.len() == 4
+            b.news = []
+            b.say(second, .Hangs { above: false, x: std.f32.NAN, y: std.f32.INFINITY, width: -std.f32.INFINITY, look: look.clone() })
+            assert b.news.len() == 1 && b.news[0] is .Hangs { x, y, width, look: kept, .. } && (x, y, width) == (0.0, 0.0, 0.0) && kept.across == 2
+            b.news = []
+            b.say(second, .Hangs { above: false, x: 40000.0, y: -40000.0, width: 4321.0, look: look.clone() })
+            assert b.news.len() == 1 && b.news[0] is .Hangs { x, y, width, .. } && (x, y, width) == (0.0, 0.0, 4321.0)
+            let too_many: Vec<u32> = Vec.filled(2 * page.MOST_HELD.to_u64() + 2, 1u32)
+            for bad in [page.Small { across: 2, pixels: Vec.filled(3, 1u32) }, page.Small { across: page.MOST_HELD + 1, pixels: Vec.filled(page.MOST_HELD.to_u64() + 1, 1u32) }, page.Small { across: 2, pixels: too_many }, page.Small {}] {
+                b.news = []
+                b.say(second, .Hangs { above: false, x: 1.0, y: 2.0, width: 3.0, look: bad.clone() })
+                assert b.news.len() == 1 && b.news[0] is .Hangs { look: kept, .. } && kept.across == 0 && kept.pixels.is_empty()
+            }
         }
     } }
 }

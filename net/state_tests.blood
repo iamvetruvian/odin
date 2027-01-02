@@ -170,12 +170,12 @@ test "the cache" {
             assert ask(net, mut l, move r).body == "x"
             let before = count(seen).0
             assert ask(net, mut l, request(5, fresh)).body == "x" && count(seen).0 == before + 1
-            // Asking the server for a part, or with a condition, leaves the whole file in the cache.
-            for h in [("Range", "bytes=0-"), ("If-None-Match", "\"old\"")] {
+            // Asking the server for a part, or with a condition, leaves the whole file in the cache. A part may come from the cache of somebody on the way.
+            for (name, value, says) in [("Range", "bytes=0-", ""), ("If-None-Match", "\"old\"", "no-cache")] {
                 let r = request(10, fresh)
-                r.headers = [h.clone()]
+                r.headers = [(name.clone(), value.clone())]
                 let before = count(seen).0
-                assert ask(net, mut l, move r).body == "x" && count(seen).0 == before + 1
+                assert ask(net, mut l, move r).body == "x" && count(seen).0 == before + 1 && field(last(seen), "cache-control") == says && field(last(seen), "pragma") == says
                 assert ask(net, mut l, request(10, fresh)).body == "x" && count(seen).0 == before + 1
             }
             // A request that says no-store forgets what was there.
@@ -263,6 +263,35 @@ test "the cache" {
             net.clear_cookies("")
             let _ = ask(net, mut l, request(10, "$site${say([("cache-control", "max-age=60"), ("set-cookie", "once=1")])}"))
             assert net.cookies().is_empty()
+        }
+    }
+}
+
+test "a page knows whether its server still knows the user by the same" {
+    provide { std.sys.Host, std.os.Libc, odin.Win32, Names, std.tasks.PoolTasks } {
+        assert online { net, mut l, site, _ =>
+            let _ = open(net, mut l, 1, "$site${say([("set-cookie", "login=1; HttpOnly"), ("set-cookie", "lang=sv"), ("set-cookie", "here=1; Path=/say")])}")
+            net.set_page_cookie(1, "seen=1")
+            let _ = open(net, mut l, 2, "$site/say")
+            assert net.move_page(1, "$site/elsewhere") && net.has_same_login(1) && net.has_same_login(2)
+            for (line, same) in [("login=2; HttpOnly", false), ("login=1; HttpOnly", true), ("lang=; Max-Age=0", false), ("lang=sv", true), ("more=1", false), ("more=; Max-Age=0", true), ("far=1; Path=/far", true)] {
+                let _ = ask(net, mut l, request(3, "$site${say([("set-cookie", line.clone())])}"))
+                assert net.has_same_login(1) == same && net.has_same_login(2) == same
+            }
+            // Only the second one came when scripts had begun to count.
+            net.set_page_cookie(1, "seen=2")
+            assert net.has_same_login(1) && net.has_same_login(2)
+            net.set_page_cookie(1, "seen=; Max-Age=0")
+            assert net.has_same_login(1) && !net.has_same_login(2) && !net.has_same_login(9)
+            // What the server set stays its own, also when a script writes it. Of one from the disk nobody knows, until a script does.
+            net.set_page_cookie(1, "lang=en")
+            assert !net.has_same_login(1)
+            for (line, same) in [("old=2", false), ("old=3", true)] {
+                if !same { assert net.set_cookie(Cookie { name: "old", value: "1", domain: "localhost", host_only: true, path: "/", secure: false, http_only: false, same_site: .Lax, expires: .None }) }
+                let _ = open(net, mut l, 4, "$site/")
+                net.set_page_cookie(4, line)
+                assert net.has_same_login(4) == same
+            }
         }
     }
 }
@@ -486,6 +515,7 @@ test "how long answers stay fresh" {
         ([("expires", hour.clone())], 3600), ([("expires", hour.clone()), ("date", "Thu, 24 Dec 2026 10:30:00 GMT")], 1800),
         ([("expires", hour.clone()), ("cache-control", "max-age=1")], 1), ([("expires", "0")], 0), ([], 0),
         ([("expires", hour), ("age", "-9223372036854775808")], 3600), ([("cache-control", "max-age=-9223372036854775808"), ("age", "9")], 0),
+        ([("cache-control", "max-age=60; public")], 60), ([("cache-control", "max-age=99999999999999999999")], YEAR), ([("cache-control", "no-cache=\"Set-Cookie\", max-age=60")], 60),
     ]
     for (headers, seconds) in cases { assert lifetime(Answer { status: 200, reason: "", headers: headers.clone(), keeps: true }, now) == seconds }
 
@@ -499,6 +529,8 @@ test "how long answers stay fresh" {
     assert good_until(answered(200, [changed.clone(), ("cache-control", "no-cache")]), .Public, now, false) == now
     assert good_until(answered(200, [changed.clone(), ("cache-control", "max-age=5")]), .Public, now, false) == now + 5
     assert good_until(answered(302, [changed.clone()]), .Public, now, false) == now && good_until(answered(301, []), .Public, now, true) == now + DAY
+    // What isn't there now may be there the next moment.
+    assert Stored.of("me", "x", answered(404, [changed.clone()]), [], .Public, now).is_none() && Stored.of("me", "x", answered(404, [("cache-control", "max-age=5")]), [], .Public, now) is .Some(s) && s.stale == now + 5
 
     // A page is kept for who comes back to it within the hour, whatever the server says of its age, but not one that nobody may keep, nor from a server near here.
     let page = answered(200, [("cache-control", "private, max-age=0")])
@@ -641,6 +673,16 @@ test "a website that asks for it hears how pages shall look, with the page that 
     }
 }
 
+test "only a redirect within one origin waits for the rest of the answer" {
+    let q = Quest.document(trip("http://a.example/one"), .None, .None)?
+    let a = Answer { status: 302, reason: "", headers: [], keeps: true }
+    assert q.follow("/two", a)? == SECOND
+    assert q.follow("http://b.example/three", a)? == 0
+    assert q.follow("http://b.example:80/four", a)? == SECOND
+    assert q.follow("http://b.example:8080/five", a)? == 0
+    assert q.follow("http://a.example/one", a)? == 0
+}
+
 test "the user's window tries https once for public http pages, and can forget who needs http" {
     provide { std.sys.Host, std.os.Libc, odin.Win32, Names } {
         let poller = std.sys.Poll.open()?
@@ -662,16 +704,16 @@ test "the user's window tries https once for public http pages, and can forget w
         let redirect = Answer { status: 301, reason: "", headers: [], keeps: false }
         let page = Quest.document(trip("https://b.example:443/web"), .None, .None, true)?
         assert net.try_https(mut page).is_none()
-        page.follow("http://b.example/web/", redirect)?
+        assert page.follow("http://b.example/web/", redirect)? == 0
         assert net.try_https(mut page).is_some() && page.to.text() == "https://b.example/web/"
-        page.follow("http://b.example/web/?x", redirect)?
+        assert page.follow("http://b.example/web/?x", redirect)? == 0
         assert net.try_https(mut page).is_some() && page.to.text() == "https://b.example/web/?x"
-        page.follow("http://b.example/web/#there", redirect)?
+        assert page.follow("http://b.example/web/#there", redirect)? == 0
         assert net.try_https(mut page).is_none() && page.to.scheme == "http"
         let q = Quest.document(trip("http://a.example/x"), .None, .None, true)?
         let again = q.clone()
         assert net.try_https(mut q).is_some()
-        q.follow("http://a.example/x", Answer { status: 302, reason: "", headers: [], keeps: false })?
+        assert q.follow("http://a.example/x", Answer { status: 302, reason: "", headers: [], keeps: false })? == 0
         assert net.try_https(mut q).is_none() && net.try_https(mut again).is_none()
         net.clear_https("b.example")
         net.clear_https("", now + 60)
@@ -710,15 +752,18 @@ test "stopping and waiting" {
             let _ = open(net, mut l, 1, "$site/")
             assert is_calm(net, mut l) && net.log(1).len() == 1
 
-            net.hold(1, true)
-            net.fetch(1, request(6, "$site${say([("body", "held")])}"))
-            assert is_calm(net, mut l) && last(seen).contains("held")
-            net.hold_body(1, 6, true)
-            net.hold(1, false)
-            assert ask(net, mut l, request(7, "$site/")).body == "ok"
-            assert !l.inbox.any({ x => x.1 is .Body { id: 6, .. } })
-            net.hold_body(1, 6, false)
-            assert finish(net, mut l, 1, 6).body == "held"
+            // For a script, and for a film.
+            for (id, purpose) in [(6u32, page.Purpose.Fetch), (8, .Media)] {
+                net.hold(1, true)
+                net.fetch(1, page.Request { purpose, ..request(id, "$site${say([("body", "held$id")])}") })
+                assert is_calm(net, mut l) && last(seen).contains("held$id")
+                net.hold_body(1, id, true)
+                net.hold(1, false)
+                assert ask(net, mut l, request(id + 1, "$site/")).body == "ok"
+                assert !l.inbox.any({ x => x.1 is .Body { id: got, .. } && got == id })
+                net.hold_body(1, id, false)
+                assert finish(net, mut l, 1, id).body == "held$id"
+            }
         }
     }
 }
@@ -771,6 +816,33 @@ test "two hundred requests in a row open one poller" {
     }
 }
 
+test "whoever watches hears of requests in the order in which a page asked for them, whichever thread is first" {
+    let w = Watch { line: [1, 2, 3] }
+    let wish = Wish { hop: 0, url: "", method: "GET", headers: [], purpose: .Fetch, is_document: false, is_frame: false }
+    for (id, is_over, want) in [(3u64, false, ""), (3, true, ""), (1, false, "1"), (2, false, "2,3,3"), (4, false, "4")] {
+        w.add(id, Sighting { page: 1, id, time: 0.0, begun: 0.0, wish: wish.clone(), what: if is_over { .Failed("") } else { .Sent } })
+        let told = [("${x.id}") for x in w.take()]
+        assert std.text.join(told, ",") == want
+    }
+}
+
+test "whoever watches hears of the cache only when no request went out" {
+    provide { std.sys.Host, std.os.Libc, odin.Win32, Names, std.tasks.PoolTasks } {
+        assert online { net, mut l, site, _ =>
+            let _ = open(net, mut l, 1, "$site/")
+            net.watch(true, 0, 0, 0)
+            for (keeps, want) in [("max-age=60", true), ("no-cache", false)] {
+                let address = "$site${say([("etag", "\"v1\""), ("cache-control", keeps.clone()), ("body", "z")])}"
+                let _ = net.take_seen()
+                for _ in 0..2 { assert ask(net, mut l, request(2, address)).body == "z" }
+                let told: Vec<bool> = []
+                for s in net.take_seen() { if s.what is .Answered(t) { told.push(t.from_cache) } }
+                assert told == [false, want]
+            }
+        }
+    }
+}
+
 test "a request that somebody holds back waits for its word" {
     provide { std.sys.Host, std.os.Libc, odin.Win32, Names, std.tasks.PoolTasks } {
         assert online { net, mut l, site, seen =>
@@ -780,6 +852,7 @@ test "a request that somebody holds back waits for its word" {
             assert hears(net, mut l, seen, 2) && l.inbox.is_empty()
             let all = net.take_seen()
             assert all.len() == 2 && all[0].phase() == HOLD_SENT && all[1].phase() == HOLD_ANSWERED
+            assert all[0].wish.headers.any({ h => h.0 == "Host" && site.ends_with(h.1) })
             // It has gone out long ago, so what somebody says about that is too late.
             assert !net.give_word(all[0].id, HOLD_SENT, .Go) && is_calm(net, mut l)
             assert net.give_word(all[0].id, HOLD_ANSWERED, .Answer { status: .Some(201), reason: .None, headers: .None, body: .Some(std.bytes.of_str("made up")) })
@@ -800,11 +873,44 @@ test "a request that somebody holds back waits for its word" {
             let id = all[all.len() - 1].id
             assert net.give_word(id, HOLD_SENT, .Change { url: .None, method: .Some("POST"), headers: .None, cookies: .None, body: .Some(std.bytes.of_str("new")) })
             assert finish(net, mut l, 1, 5).body == "ok" && net.body_of(id, true) is .Some(b) && b == std.bytes.of_str("new")
+            // Where somebody leads a request instead is nothing that the page sees, until the server there leads on.
+            for (to, want) in [(say([("body", "other")]), "$site/"), (say([("status", "302"), ("location", "$site${say([("body", "other")])}")]), "$site${say([("body", "other")])}")] {
+                net.navigate(2, .None, trip("$site/"))
+                assert is_calm(net, mut l)
+                let all = net.take_seen()
+                assert net.give_word(all[all.len() - 1].id, HOLD_SENT, .Change { url: .Some("$site$to"), method: .None, headers: .None, cookies: .None, body: .None })
+                let _ = is_calm(net, mut l)
+                for s in net.take_seen() { if s.what is .Sent && s.wish.hop > 0 { let _ = net.give_word(s.id, HOLD_SENT, .Go) } }
+                let got = finish(net, mut l, 2, 0)
+                assert got.body == "other" && got.head.url == want && net.document(net.key(2) ?? 0) is .Some(d) && d.url.text() == want
+            }
+
+            // Nobody is asked again about an answer that they made up.
+            net.watch(true, HOLD_SENT | HOLD_ANSWERED, 0, 0)
+            net.fetch(1, request(7, "$site/"))
+            assert is_calm(net, mut l)
+            let all = net.take_seen()
+            assert net.give_word(all[all.len() - 1].id, HOLD_SENT, .Answer { status: .None, reason: .None, headers: .None, body: .Some(std.bytes.of_str("made up")) })
+            assert finish(net, mut l, 1, 7).body == "made up" && net.take_seen().any({ s => s.what is .Answered(_) && s.phase() == 0 })
 
             // Nobody watches any more.
             net.watch(false, 0, 0, 0)
             let _ = net.take_seen()
             assert ask(net, mut l, request(4, "$site/")).body == "ok" && net.take_seen().is_empty()
+
+            // So does the question whether a server takes a request at all, which has a number of its own.
+            net.watch(true, HOLD_SENT, 0, 0)
+            let asked = count(seen).0
+            net.fetch(1, page.Request { headers: [("x-one", "1")], ..request(6, "${site.replace("localhost", "127.0.0.1")}/") })
+            let _ = is_calm(net, mut l)
+            for method in ["OPTIONS", "GET"] {
+                let all = net.take_seen()
+                let last: view Sighting = all[all.len() - 1]
+                assert last.wish.method == method && last.wish.is_preflight == (method == "OPTIONS")
+                assert net.give_word(last.id, HOLD_SENT, .Answer { status: .Some(200), reason: .None, headers: .Some([("access-control-allow-origin", "*"), ("access-control-allow-headers", "x-one")]), body: .Some(std.bytes.of_str("mine")) })
+                let _ = is_calm(net, mut l)
+            }
+            assert finish(net, mut l, 1, 6).body == "mine" && count(seen).0 == asked
 
             // Answers that somebody made up have cookies like others.
             for hold in [HOLD_ANSWERED, HOLD_LOGIN] {
@@ -813,8 +919,10 @@ test "a request that somebody holds back waits for its word" {
                 net.fetch(1, request(10 + hold, "$site${say([("login", "secret")])}"))
                 assert hears(net, mut l, seen, before + 1)
                 let all = net.take_seen()
-                assert net.give_word(all[all.len() - 1].id, hold, .Answer { status: .Some(200), reason: .None, headers: .Some([("set-cookie", "made$hold=1")]), body: .Some([]) })
-                assert finish(net, mut l, 1, 10 + hold).head.status == 200 && net.cookies().any({ c => c.name == "made$hold" })
+                assert net.give_word(all[all.len() - 1].id, hold, .Answer { status: .Some(200), reason: .None, headers: .Some([("set-cookie", "made$hold=1"), ("content-length", "9")]), body: .Some([]) })
+                let got = finish(net, mut l, 1, 10 + hold)
+                // That it is longer than it is doesn't count.
+                assert got.head.status == 200 && header(got.head.headers, "content-length") == .Some("0") && net.cookies().any({ c => c.name == "made$hold" })
             }
             // A page that they made up for an address on this computer gets to its servers.
             net.watch(true, HOLD_SENT, 0, 0)
@@ -1036,7 +1144,14 @@ test "what needs no server" {
             assert saved.failed == "" && saved.body == "0123456789"
             net.set_page_cookie(1, "a=1")
             assert net.page_cookies(1).text == "" && net.cookies().is_empty()
-            assert net.move_page(1, "$at/a%20b.html#y") && !net.move_page(1, "$at/notes.txt")
+            assert net.move_page(1, "$at/a%20b.html#y") && net.move_page(1, "$at/a%20b.html?q=1#z") && !net.move_page(1, "$at/notes.txt") && !net.move_page(1, "$at/notes.txt?q=1")
+            // What it makes itself has what belongs to it, but not in a sandbox.
+            for good in [true, false] {
+                assert net.adopt(8, 1, "about:srcdoc")
+                if !good { net.close_origin(8) }
+                net.fetch(8, page.Request { mode: .NoCors, purpose: .Image, ..request(1, "$at/i.svg") })
+                assert finish(net, mut l, 8, 1).failed == if good { "" } else { "Websites can't open files" }
+            }
             let list = open(net, mut l, 1, at).body
             assert list.contains("<a href=\"$at/a%20b.html\">a b.html</a>") && list.contains("$at/more/\">more/</a>")
             // Windows has no such names.
@@ -1277,7 +1392,7 @@ test "a name and a password go where they belong" {
         assert online { net, mut l, site, seen =>
             // "me:pass word"
             let secret = "Basic bWU6cGFzcyB3b3Jk"
-            let path = say([("login", secret), ("body", "in")])
+            let path = say([("login", secret.clone()), ("body", "in")])
             let stranger = open(net, mut l, 1, "$site$path")
             assert stranger.head.status == 401 && count(seen).0 == 1
             // The address that comes back doesn't have them any more.
@@ -1315,6 +1430,13 @@ test "a name and a password go where they belong" {
             for credentials in [page.Credentials.Include, .SameOrigin] {
                 let _ = ask(net, mut l, page.Request { credentials, mode: .NoCors, ..request(2, "$other$path") })
                 assert field(last(seen), "authorization") == ""
+            }
+            // A WebSocket says it, too, but not that of another website.
+            net.set_login(site, "me", "pass word", 0)
+            assert open(net, mut l, 1, "$site$path").head.status == 200 && open(net, mut l, 2, "$other/").head.status == 200
+            for (tab, said) in [(1u32, secret), (2, "")] {
+                net.open_socket(tab, 9, "${site.replace("http", "ws")}/socket", [])
+                assert hear_socket(net, mut l, 9) == "opened " && field(last(seen), "authorization") == said && hear_socket(net, mut l, 9) == "text welcome"
             }
         }
     }

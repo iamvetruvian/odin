@@ -60,6 +60,9 @@ pub enum WindowHelper {
     /// `(text, html, picture)`: puts it on the clipboard: what the text looks like, if that is more, and the bytes of a picture. False if those
     /// are none.
     CopyText
+    /// Whether the browser takes that: only what somebody wanted with a click or a key a moment ago, `Browser.is_real`. A page that doesn't know says "Copied" for
+    /// nothing. Where nobody can be asked for anything, as in tests, it takes everything.
+    MayCopy
     /// `(html)`: what a page can read of pasted HTML.
     ClipboardHtml
     /// `(number, text)`: `Out.Ask`
@@ -156,7 +159,7 @@ pub fn opened(mut p: page.Page) {
     p.web.api.history_length = p.opening.history_length
     p.web.api.first_entry = p.opening.entries.get_cloned(p.opening.entry.to_u64())
     p.web.api.state = .None
-    p.web.api.forgets_scroll = p.opening.scroll_y < 0.0
+    p.web.api.forgets_scroll = p.opening.scroll.1 < 0.0
     open_storages(mut p)
     p.web.api.name = p.opening.name.clone()
     if p.opening.has_opener && !has_window(p, page.OPENER) { p.web.api.windows.push(Opened { id: page.OPENER }) }
@@ -166,6 +169,8 @@ pub fn opened(mut p: page.Page) {
     init_touch(mut p)
     if p.opening.kind == .Frame { forget_under(mut p) }
     if p.opening.trusted { for i in 0..PARTS.len() { if PARTS[i].trusted { add_globals(mut p, i) } } }
+    // The `fetch` of a plugin comes with this, also for one that doesn't touch `odin` before.
+    if p.opening.kept != "" { let _ = part_value(mut p, "odin", "odin") }
     // Scripts may have looked at the window before this document came into it.
     tell_entries(mut p, "read", [js.TRUE])
 }
@@ -176,8 +181,9 @@ pub fn note_moment(mut p: page.Page, m: Moment) { p.web.api.moments[Moment.index
 /// Another document comes into the window, and `load` with it.
 pub fn load_anew(mut p: page.Page) { for m in [Moment.LoadStart, Moment.LoadEnd, Moment.Shown] { p.web.api.moments[Moment.index(m)] = 0.0 } }
 
-/// Whether where a script goes now takes the place of this page in the history: nobody wants to come back to one that leads on while it loads.
-fn leads_on(p: page.Page) -> bool { p.web.api.moments[Moment.index(.Shown)] == 0.0 && !user_is_active(p) }
+/// Whether where a script goes now takes the place of this page in the history: nobody wants to come back to one that leads on while it loads. The click that led
+/// here is none in it: `site/js/moves`.
+pub fn leads_on(p: page.Page) -> bool { p.web.api.moments[Moment.index(.Shown)] == 0.0 && !user_is_active(p, p.started) }
 
 /// The same for what happens once. Answers whether it was now.
 pub fn note_first(mut p: page.Page, m: Moment) -> bool {
@@ -235,8 +241,8 @@ priv fn window_get(mut p: page.Page, f: WindowGet) -> js.Value fails { js.Throw 
         .Name => text_value(mut p, p.web.api.name.clone())
         .Origin => text_value(mut p, page_origin(p))
         .IsSecureContext => js.Value.bool(is_secure(p))
-        .InnerWidth => js.Value.num(v.width.to_f64().round())
-        .InnerHeight => js.Value.num(v.height.to_f64().round())
+        .InnerWidth => js.Value.num(size_of_page(p, v.width))
+        .InnerHeight => js.Value.num(size_of_page(p, v.height))
         .OuterWidth | .OuterHeight => {
             let g = p.phone.glass
             let (width, height) = g.outer ?? (g.width, g.height)
@@ -317,7 +323,8 @@ priv fn window_do(mut p: page.Page, f: WindowDo, a: js.Args) -> js.Value fails {
         }
         .Close => {
             tell_fields(mut p, true)
-            p.out.push(.Close)
+            // What it is about to print comes first.
+            if p.loader.prints { p.loader.closes = true } else { p.out.push(.Close) }
         }
         .Open => { return open_window(mut p, a)? }
         .Find => {
@@ -347,7 +354,7 @@ priv fn find_next(mut p: page.Page, text: str, exact: bool, back: bool, wraps: b
     let here = selected(p)
     let (first, last, next): (Option<dom.Span>, Option<dom.Span>, Option<dom.Span>) = (.None, .None, .None)
     for (from, to) in find_places(mut p, text).places {
-        if p.dom.kind(from.node) != .Text || p.dom.kind(to.node) != .Text || p.dom.root(from.node) != dom.DOCUMENT || exact && from.node == to.node && p.dom.nodes[from.node.i].text[from.at.to_u64()..to.at.to_u64()] != text { continue }
+        if p.dom.kind(from.node) != .Text || p.dom.kind(to.node) != .Text || p.dom.root(from.node) != dom.DOCUMENT || exact && from.node == to.node && p.dom.nodes[from.node.i].text.get_view(from.at.to_u64(), to.at.to_u64()) != .Some(text) { continue }
         let s = dom.Span { from: dom.Point { node: from.node, at: dom.unit_of(p.dom.nodes[from.node.i].text, from.at.to_u64()) }, to: dom.Point { node: to.node, at: dom.unit_of(p.dom.nodes[to.node.i].text, to.at.to_u64()) } }
         if first.is_none() { first = .Some(s) }
         last = .Some(s)
@@ -490,7 +497,7 @@ priv fn window_help(mut p: page.Page, f: WindowHelper, a: js.Args) -> js.Value f
                 js.Value.num(v.width.to_f64()), js.Value.num(v.height.to_f64()), js.Value.num(p.density().to_f64()),
                 js.Value.bool(v.dark), js.Value.bool(v.reduced_motion), js.Value.bool(v.touch), js.Value.num(left), js.Value.num(top),
                 js.Value.num(screen.0.to_f64()), js.Value.num(screen.1.to_f64()), js.Value.num(seen.x.to_f64()), js.Value.num(seen.y.to_f64()),
-                js.Value.num(seen.w.to_f64()), js.Value.num(seen.h.to_f64()), js.Value.num(if p.opening.kind == .Page { v.zoomed.to_f64() } else { 1.0 }),
+                js.Value.num(seen.w.to_f64()), js.Value.num(seen.h.to_f64()), js.Value.num(if p.opening.kind == .Page { v.zoomed.to_f64() } else { 1.0 }), js.Value.bool(v.is_popup),
             ]).value()
         }
         .TouchPoints => js.Value.num(p.opening.costume.touches ?? if p.view.touch { 5.0 } else if p.view.fingers { 10.0 } else { 0.0 })
@@ -514,6 +521,7 @@ priv fn window_help(mut p: page.Page, f: WindowHelper, a: js.Args) -> js.Value f
             copy(mut p, text, html, move image)
             js.TRUE
         }
+        .MayCopy => js.Value.bool(user_is_active(p) || !has_user(p))
         .AskBrowser => {
             let id = js.to_uint32(mut p, x)?
             p.out.push(.Ask { id, text: text_arg(mut p, a, 1)? })
@@ -823,7 +831,7 @@ priv fn change_history(mut p: page.Page, a: js.Args) fails { js.Throw } {
 }
 
 /// The user went back or forward within the document: `In.Traverse`.
-pub fn traversed(mut p: page.Page, address: str, move state: Option<Vec<u8>>, scroll_y: f32) {
+pub fn traversed(mut p: page.Page, address: str, move state: Option<Vec<u8>>, scroll: (f32, f32)) {
     let old = page_address(p)
     p.opening.url = address.clone()
     p.opening.state = move state
@@ -832,7 +840,7 @@ pub fn traversed(mut p: page.Page, address: str, move state: Option<Vec<u8>>, sc
     p.vm.put(init, "state", history_state(mut p))
     send_later(mut p, "popstate", init)
     // Its listeners still find the page where the user left it, and keep that for the way back. Those of `hashchange` don't.
-    p.later(.Call { f: p.vm.new_native("", 1, .Web(.Api(.Entry(.RestoreScroll)))).value(), this: js.UNDEFINED, args: [js.Value.num(scroll_y.to_f64())] })
+    p.later(.Call { f: p.vm.new_native("", 2, .Web(.Api(.Entry(.RestoreScroll)))).value(), this: js.UNDEFINED, args: [js.Value.num(scroll.0.to_f64()), js.Value.num(scroll.1.to_f64())] })
     let from = parse_url(old)
     let to = parse_url(address)
     if from is .Some(f) && to is .Some(t) && (f.fragment == t.fragment || f.without_fragment() != t.without_fragment()) { return }
@@ -848,6 +856,9 @@ priv fn send_later(mut p: page.Page, type: str, init: js.Object) {
     p.later(.Call { f: p.web.hooks[Hook.index(.Dispatch)], this: js.UNDEFINED, args })
 }
 
+/// Whether somebody is there who could be asked for something, and no test suite or agent alone.
+pub fn has_user(p: page.Page) -> bool { permission(p, "notifications").is_some() }
+
 priv fn permission(p: page.Page, name: str) -> Option<str> {
     let i = p.opening.costume.grants.find_index({ g => g.0 == name })?
     .Some(p.opening.costume.grants[i].1.clone())
@@ -855,8 +866,8 @@ priv fn permission(p: page.Page, name: str) -> Option<str> {
 
 /// Puts a text on the clipboard, how it looks in its page if that is more, and a picture.
 priv fn copy(mut p: page.Page, text: str, html: str, move image: Vec<u8>) {
-    p.near.copied = page.Clip { text: text.clone(), html: html.clone() }
-    p.out.push(.Copy(page.Clip { text: text.clone(), html: html.clone(), image }))
+    p.near.copied = page.Clip { text: text.clone(), html: html.clone(), image }
+    p.out.push(.Copy(p.near.copied.clone()))
 }
 
 /// `In.CopyImage`

@@ -106,6 +106,9 @@ test "Restart asks only about what would end" {
             b.newer.found = "1.2.3"
             assert b.restart_question(false) == ("", false)
             assert b.restart_question(true) == ("Restart with 1.2.3?\nPrivate windows will close.", false)
+            b.captures.takers.push(Taker { page: 1, id: 2, is_ear: true, device: "x" })
+            assert b.restart_question(false) == ("Restart with 1.2.3?\nCalls and recordings will stop.", false)
+            b.captures.takers = []
             b.downloads.push(Download { url: "", path: "", number: 12, tab: 0 })
             b.agents.push(Agent { id: 2 })
             assert b.restart_question(false) == ("Restart with 1.2.3?\nRestarting now will stop your downloads.", true)
@@ -124,13 +127,15 @@ test "Restart asks only about what would end" {
             b.downloads = []
             let (_, number) = b.pretend_tab("https://a.example/")
             let i = b.page(number) ?? 0
+            // Files and keys don't count as writing until the page says so.
             for dropped in [false, true] {
                 b.send(number, .Files { x: 9.0, y: 9.0, files: [upload("", std.bytes.of_str("blue"))], dropped })
-                assert b.pages[i].is_written == dropped
+                assert !b.pages[i].is_written
             }
-            // Even a page where we only pressed Enter may have writing. It has stopped answering.
-            b.pages[i].is_written = false
             b.send(number, .Key(page.KeyPress { down: true, key: "Enter", code: "Enter", text: "", mods: 0, repeat: false }))
+            assert !b.pages[i].is_written && b.restart_question(false) == ("", false)
+            b.say(number, .Wrote)
+            assert b.pages[i].is_written
             b.pages[i].process = .None
             asked = b.restart_question(false).0
         }
@@ -148,7 +153,7 @@ test "only the live page answers once for its own draft" {
             let (t, i) = (b.tab(id) ?? 0, b.page(number) ?? 0)
             b.tabs[t].status = 200
             let child = b.pretend(.Child(number), 1, "https://a.example/")
-            for n in [number, child] { b.send(n, .Paste(page.Clip { text: "blue" })) }
+            for n in [number, child] { b.say(n, .Wrote) }
             let bytes = key.len() + 20
             b.ask_fields(false)
             let first = b.newer.writing.ask
@@ -253,10 +258,14 @@ test "the AppImage helper is left with empty memory" {
     }
 }
 
-/// An archive with a folder, a text and this program.
+/// A Linux archive as in `tools/pack.py`, and a text whose name starts like the program's.
 priv fn packed(script: str) -> Vec<u8> {
     let out: Vec<u8> = []
-    for (name, text) in [("bin/", ""), ("bin/odin.txt", "x"), ("bin/odin", script.clone())] {
+    for (name, text) in [
+        ("bin/", ""), ("bin/odin.txt", "x"), ("bin/odin", script.clone()),
+        ("share/doc/odin/LICENSE", "new"), ("share/doc/odin/UNICODE-LICENSE.txt", "new"), ("share/doc/odin/HYPHENS-LICENSE.txt", "new"),
+        ("share/applications/odin.desktop", "Name=Odin\nExec=odin %U\nExec=odin --private\n"), ("share/icons/hicolor/16x16/apps/odin.png", "icon"),
+    ] {
         let head = Vec.zeroed_u8(512)
         let size = std.bytes.of_str("0000000${text.len() / 512}${text.len() / 64 % 8}${text.len() / 8 % 8}${text.len() % 8}")
         for i in 0..name.len() { head[i] = std.bytes.of_str(name)[i] }
@@ -285,6 +294,29 @@ test "a newer program takes the place of the old one once it has shown that it r
         assert put_in_place(path, packed(script), false) == "" && (std.sys.Fs.read_text(path) ?? "") == script && runs(path)
         assert put_in_place("$folder/none/odin", packed(script), false) != ""
         std.sys.Fs.remove_tree(folder) ?? ()
+    }
+}
+
+test "the notices beside bin/odin follow a working update, but only where installed and writable" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets } {
+        let root = "/tmp/odin share-${std.sys.Clock.wall().ns}"
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let (path, doc, entry) = ("$root/bin/odin", "$root/share/doc/odin", "$root/share/applications/odin.desktop")
+        for folder in ["$root/bin", doc.clone(), "$root/share/applications", "$root/share/icons/hicolor/16x16/apps"] { std.sys.Fs.make_dir_all(folder)? }
+        let (notice, fixed, link) = ("$doc/HYPHENS-LICENSE.txt", "$doc/LICENSE", "$doc/UNICODE-LICENSE.txt")
+        for file in [path.clone(), notice.clone(), fixed.clone()] { std.sys.Fs.write_atomic(file, "old")? }
+        let fd = std.sys.Fs.open(fixed, .ReadWrite)?
+        std.os.fchmod(fd.borrow().raw_fd(), 0o444) ?? ()
+        std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.symlink(fixed, link)?
+        std.sys.Fs.write_atomic(entry, "Exec=\"$path\" %U\n")?
+        assert put_in_place(path, packed("#!/bin/sh\nexit 1\n"), false) != "" && std.sys.Fs.read_text(notice)? == "old"
+        assert put_in_place(path, packed("#!/bin/sh\nexit 0\n"), false) == "" && std.sys.Fs.read_text(notice)? == "new"
+        assert std.sys.Fs.read_text(fixed)? == "old" && std.sys.Fs.lstat(link)?.kind is .Symlink
+        assert !std.sys.Fs.exists("$root/share/icons/hicolor/16x16/apps/odin.png")?
+        assert std.sys.Fs.read_text(entry)? == "Name=Odin\nExec=\"$path\" %U\nExec=\"$path\" --private\n"
     }
 }
 

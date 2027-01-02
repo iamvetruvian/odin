@@ -15,12 +15,14 @@ fn Driver.script_command(mut d: Driver, mut b: odin.Browser, mut t: Task) -> Ste
             let (tabs, users) = d.scope_of(b, t.params)?
             let id = new_id()
             b.preloads.push(Preload { id: id.clone(), text: t.params.encode(), tabs, users })
+            tell_preloads(mut b)
             .Done("{\"script\":\"$id\"}")
         }
         "script.removePreloadScript" => {
             let id = text_at(t.params, "script")
             let k = b.preloads.find_index({ x => x.id == id }) ?? fail Failure { code: "no such script", message: "There is no preload script $id" }
             let _ = b.preloads.try_remove(k)
+            tell_preloads(mut b)
             .Done("{}")
         }
         "script.getRealms" => {
@@ -69,8 +71,13 @@ priv fn Driver.aim(d: Driver, b: odin.Browser, mut t: Task) -> (u32, str) fails 
 fn Driver.scope_of(d: Driver, b: odin.Browser, params: std.json.Value) -> (Vec<u32>, Vec<u32>) fails { Failure } {
     let (contexts, users) = (texts(params, "contexts"), users_in(b, params)?)
     if !contexts.is_empty() && !users.is_empty() { fail bad("Either \"contexts\" or \"userContexts\"") }
+    let places = [place_of(b, x)? for x in contexts]
     let tabs: Vec<u32> = []
-    for x in contexts { tabs.push(window_only(place_of(b, x)?)?.tab) }
+    for p in places {
+        // Playwright 1.66 names the frames beside their window, and means the whole page.
+        if p.around != 0 && places.any({ w => w.around == 0 && w.tab == p.tab }) { continue }
+        tabs.push(window_only(p)?.tab)
+    }
     (tabs, users)
 }
 
@@ -83,7 +90,7 @@ fn Driver.next_tick_of(mut d: Driver, mut b: odin.Browser, mut t: Task) -> Step 
     if t.tick < t.ticks.len() {
         d.lose_ticks(b, t, false)
         t.tick += 1
-        return .Ask(d.need_page(b, t.place)?, "tick", "${d.hands(t.place.tab)},\"tick\":${t.ticks[t.tick - 1]}")
+        return .Ask(d.need_page(b, t.place)?, "tick", "${d.hands(t.place.tab)},\"tick\":${t.ticks[t.tick - 1]},\"goesOn\":${t.tick < t.ticks.len()}")
     }
     if t.name == "input.releaseActions" { let _ = d.devices.remove(t.place.tab) }
     .Done("{}")
@@ -106,4 +113,9 @@ pub fn words_for(b: odin.Browser, number: u32) -> Option<str> {
     let place = place_at(b, number) ?? return .Some("")
     let scripts = [x.text.clone() for x in b.preloads if x.tabs.is_empty() && x.users.is_empty() || x.tabs.contains(place.tab) || x.users.contains(user_at(b, place.tab))]
     .Some("{\"here\":\"${place.name()}\",\"page\":$number,\"scripts\":[${std.text.join(scripts, ",")}]}")
+}
+
+/// The pages there are know which scripts come first in the windows that they open themselves.
+priv fn tell_preloads(mut b: odin.Browser) {
+    for i in 0..b.pages.len() { if words_for(b, b.pages[i].number) is .Some(words) { b.pages[i].send(.Driven(words)) } }
 }

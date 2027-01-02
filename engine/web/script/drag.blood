@@ -16,7 +16,7 @@ const { List, TypeError, define, need, KEY, illegal, Object } = $.use('base')
 const { fire } = $.use('events')
 
 const MOVE = 0, DOWN = 1, UP = 2, GONE = 3
-// `page.MOST_HELD`
+// For a picture that isn't on the page, which can be a whole photo: less than `page.MOST_HELD`.
 const MOST_HELD = 800
 
 // A store is open for writing during `dragstart`, `copy` and `cut`, then for reading at `drop` and
@@ -158,8 +158,11 @@ class DataTransfer {
   }
   setDragImage(image, x, y) {
     need(arguments, 3, 'execute \'setDragImage\' on \'DataTransfer\'')
-    if (!$.isElement(image)) throw new TypeError('Failed to execute \'setDragImage\' on \'DataTransfer\': parameter 1 is not of type \'Element\'.')
-    if (this.#store.mode === 'write') this.#store.image = [image, x | 0, y | 0, $.isConnected(image) ? undefined : $.use('canvas').pictureOf(image, MOST_HELD)]
+    const isFar = !!$.farWindow(image)
+    if (!isFar && !$.isElement(image)) throw new TypeError('Failed to execute \'setDragImage\' on \'DataTransfer\': parameter 1 is not of type \'Element\'.')
+    // shortcut: of another page only an image or a canvas goes along with the mouse, paint other elements there once people miss that
+    const picture = isFar || !$.isConnected(image) ? $.use('canvas').pictureOf(image, MOST_HELD) : undefined
+    if (this.#store.mode === 'write' && (picture || !isFar)) this.#store.image = [image, x | 0, y | 0, picture]
   }
 
   static {
@@ -344,7 +347,7 @@ const takePart = (dataTransfer, tell, source, isText, isPicture) => {
       return effect
     },
     isOver: el => el === target,
-    along: (x, y) => $.pullAlong($.hit(x, y), x, y, 20),
+    along: (x, y) => $.pullAlong($.hit(x, y), x, y),
   }
 }
 

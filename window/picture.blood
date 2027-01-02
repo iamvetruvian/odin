@@ -95,11 +95,12 @@ pub fn Display.begin(mut d: Display, w: Window, x: u32, y: u32, width: u32, heig
     let rows = std.num.min(height, d.windows[i].height.saturating_sub(y)).to_u64()
     if width == 0 || rows == 0 { return }
     let (window, ink) = (content_of(d.windows[i]), ink_of(d, d.windows[i]))
+    if std.mem.replace(mut d.windows[i].is_blank, false) { request(mut d, CHANGE_WINDOW, 0, [window, 0x1, 0], []) }
     d.drawing = Drawing { window, x, y, width, rows, across: width, ink }
     if !(std.os.target() is .MacOs | .Windows) {
         if d.way.find(w.id) is .Some(t) { return begin_leaf(mut d, t) }
         if d.free_edges(w) != 0 {
-            let r = (ROUND.to_f32() * d.windows[i].scale).ceil().to_u64()
+            let r = (d.round().to_f32() * d.windows[i].scale).ceil().to_u64()
             d.drawing.upper = r
             d.drawing.lower = d.windows[i].height.to_u64().saturating_sub(r)
         }
@@ -137,6 +138,7 @@ priv fn put_row(mut d: Display, g: Drawing, pixels: [u32]) needs { odin.Paper } 
     d.drawing.row += 1
     if g.from is .Some(from) {
         let _ = odin.Paper.put(from + g.row * g.across * 4, pixels[..g.width], g.width * 4)
+        if d.way.is_on { d.note_row(g.window, g.x.to_u64(), g.y + g.row.to_u32(), pixels[..g.width], from + g.row * g.across * 4 - g.x.to_u64() * 4) }
         return
     }
     let room = std.num.max((d.max_request - 28) / (g.width * 4), 1)

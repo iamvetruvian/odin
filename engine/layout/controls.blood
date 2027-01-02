@@ -5,7 +5,7 @@ namespace layout
 /// The size of an element's content before CSS has a say. 0 for a part that isn't known; with only a
 /// `ratio` it takes the width there is. `ratio`
 /// is width divided by height, or 0.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Natural {
     pub width: f32
     pub height: f32
@@ -96,15 +96,15 @@ pub fn natural_size(d: dom.Dom, c: css.Css, mut fonts: font.Fonts, images: Image
         if down { return Natural { width: if ratio > 0.0 { height * ratio } else { 300.0 }, height, ratio }.times(s.zoom) }
     }
     let picture = Picture { plain: c.style(n).unturned, ..images.of(n) }
-    // A film is as large as its poster until it shows a picture of its own.
-    let has_begun = picture.is_missing() || images.nodes.get_view(n.i).is_some()
+    // A film is as large as its poster until it begins, as in Chrome, whether it shows a picture of its own by then or not.
+    let has_begun = picture.is_missing() || images.begun.contains(n.i) || images.nodes.get_view(n.i).is_some()
     if kind == .Video && has_begun && images.films.get_cloned(n.i) is .Some(size) { return with_ratio(size.0.to_f32(), size.1.to_f32()).times(c.style(n).zoom) }
     if (kind is .Image | .Video || picture.shot.is_some()) && !picture.is_missing() {
         let x = picture.size()
         // What a view transition shows of an element can be without any height.
         if picture.shot.is_some() { x = Natural { width: x.width.max(SPECK), height: x.height.max(SPECK), ..x } }
         // A drawing that says nothing is as large as an `<svg>` that says nothing.
-        if x.width == 0.0 && x.height == 0.0 && x.ratio == 0.0 { x = Natural { width: 300.0, height: 150.0, ratio: 0.0 } }
+        if x.width == 0.0 && x.height == 0.0 && x.ratio == 0.0 { x = if c.style(n).aspect_ratio is .Some(ratio) { Natural { ratio, ..x } } else { Natural { width: 300.0, height: 150.0, ratio: 0.0 } } }
         return x.times(c.style(n).zoom)
     }
     let s = c.style(n).to_owned()
@@ -119,7 +119,8 @@ pub fn natural_size(d: dom.Dom, c: css.Css, mut fonts: font.Fonts, images: Image
     // which would make a field twice as wide as its text.
     let k = metrics.grid
     let in_zeros = metrics.average > metrics.zero_width * 1.7 || (fonts.families[q.families].get_view(0) is .Some(name) && counts_zeros(name))
-    let letter = if in_zeros { metrics.zero_width } else { metrics.average.max(pixel_near(metrics.average, k)) }
+    // Only what is counted in zeros has the space between letters in it, as in Chrome.
+    let letter = if in_zeros { metrics.zero_width + s.letter_spacing } else { metrics.average.max(pixel_near(metrics.average, k)) }
     let (width, height) = match kind {
         .Field | .Area if s.fits_text => {
             let shown = control_text(d, c, n)
@@ -136,13 +137,14 @@ pub fn natural_size(d: dom.Dom, c: css.Css, mut fonts: font.Fonts, images: Image
             let one = with_ratio(whole_attr(d, n, "width", 0, 300.0), whole_attr(d, n, "height", 0, 150.0))
             return Natural { width: one.width.max(SPECK), height: one.height.max(SPECK), ..one }.times(z)
         }
-        .Svg => { return svg_size(d, n, size / z, s.aspect_ratio.is_some()).times(z) }
+        .Svg => { return svg_size(d, n, size / z, s.aspect_ratio).times(z) }
         .Image => {
             let alt = alt_text(d, n)
             let is_awaited = images.awaited.contains(n.i)
             // There is a frame around the sign if the style says how large it is, whatever that comes to.
-            if !is_awaited && has_size(d, s) && d.is_tag(n, .Img) && (d.has_attr(n, "src") || d.has_attr(n, "srcset")) {
-                (20.0f32 * z, 20.0f32 * z)
+            if !is_awaited && has_size(d, s) && d.is_tag(n, .Img) && has_sign(d, n) {
+                let side = 18.0 * z + 2.0 * pixel_below(z, k)
+                (side, side)
             } else if is_awaited || alt == "" && (d.has_attr(n, "alt") || d.attr_or_empty(n, "src").trim() == "") {
                 // One on its way takes no room, nor does one that nobody misses.
                 (0.0f32, 0.0f32)
@@ -236,7 +238,7 @@ const TICK_TOP: f32 = 7.0
 const TICK_HIGH: f32 = 4.0
 
 /// A length in pixels where a percentage counts for nothing.
-priv fn plain_px(c: css.Css, l: css.Length) -> f32 { in_64ths(bounded(c.px(l, 0.0))) }
+priv fn plain_px(c: css.Css, l: css.Length) -> f32 { length_px(c, l, 0.0) }
 
 /// How high a slider is, or a field for a colour: as its groove, or the frame in it, with the margins, and that as the handle, or the colour, if its
 /// style doesn't say how high.
@@ -322,12 +324,12 @@ priv fn text_width(mut fonts: font.Fonts, s: css.Style, text: str, apart: bool =
             if c is ' ' | '\t' | 0xA0 { out += s.word_spacing }
         }
     }
-    up_to_64ths(out)
+    up_to_64ths(out, fonts.grid)
 }
 
 /// What stands in the place of a picture that is missing. A button always has something, unless it says that it wants nothing.
 fn alt_text(d: dom.Dom, n: dom.NodeId) -> str {
-    if !d.is_tag(n, .Input) { return d.attr_or_empty(n, "alt") }
+    if !d.is_tag(n, .Input) { return d.attr_or_empty(n, if d.has_attr(n, "alt") || !d.is_tag(n, .Img) { "alt" } else { "title" }) }
     for name in ["alt", "title", "value"] { if d.has_attr(n, name) { return d.attr_or_empty(n, name) } }
     "Submit"
 }
@@ -341,16 +343,18 @@ priv fn whole_attr(d: dom.Dom, n: dom.NodeId, name: str, least: i32, otherwise: 
 /// How large a page is that is an SVG file.
 pub fn svg_page_size(d: dom.Dom) -> Option<Natural> {
     let root = d.html()
-    if root.is_some() && d.nodes[root.i].tag == .Svg { .Some(svg_size(d, root, 16.0, false)) } else { .None }
+    if root.is_some() && d.nodes[root.i].tag == .Svg { .Some(svg_size(d, root, 16.0, .None)) } else { .None }
 }
 
-/// `width`, `height` and `viewBox` of an `<svg>`. `shaped`: its style has a ratio, which is the shape of one that says nothing.
-priv fn svg_size(d: dom.Dom, n: dom.NodeId, em: f32, shaped: bool) -> Natural {
+/// `width`, `height` and `viewBox` of an `<svg>`. `shape`: the ratio that its style has, which is that of one that says nothing.
+priv fn svg_size(d: dom.Dom, n: dom.NodeId, em: f32, shape: Option<f32>) -> Natural {
     let (width, height) = (svg_length(d.shown_or_empty(n, "width"), em), svg_length(d.shown_or_empty(n, "height"), em))
     if width > SPECK && height > SPECK { return with_ratio(width, height) }
     let ratio = if paint.view_box(d, n) is .Some(v) && !v.is_empty() { v.w / v.h } else { 0.0f32 }
-    if ratio == 0.0 && !shaped { return Natural { width: if width > 0.0 { width } else { 300.0 }, height: if height > 0.0 { height } else { 150.0 }, ratio } }
-    if ratio == 0.0 { return Natural { width, height, ratio } }
+    if ratio == 0.0 {
+        let .Some(own) = shape else { return Natural { width: if width > 0.0 { width } else { 300.0 }, height: if height > 0.0 { height } else { 150.0 }, ratio } }
+        return Natural { width, height, ratio: own }
+    }
     // With only a shape, both sides stay unknown. A height of 0 beside a width gives way to the shape.
     Natural { width: if width > 0.0 { width } else { height * ratio }, height: if height > SPECK || width == 0.0 { height } else { width / ratio }, ratio }
 }
@@ -373,6 +377,9 @@ priv fn svg_length(text: str, em: f32) -> f32 {
         "cm" => 96.0 / 2.54
         "mm" => 96.0 / 25.4
         "q" => 96.0 / 101.6
+        // Formulas say it so. Measured in Chrome with .work/exp/tmp/lang/frames/exs.js.
+        "ex" => em * 0.459
+        "ch" => em * 0.5
         _ => return 0.0
     }
     if number < 0.0 { 0.0 } else { (number * k).max(SPECK) }
@@ -413,7 +420,7 @@ pub fn control_text(d: dom.Dom, c: css.Css, n: dom.NodeId) -> Shown {
         }
         .Moment => { for slot in moment_slots(d, n) { out.text.push(slot.text) } }
         .Menu => {
-            let option = d.selected_option(n)
+            let option = if d.led[0] == n { d.led[1] } else { d.selected_option(n) }
             if option.is_some() { out.text = d.option_label(option) }
         }
         .List => {
@@ -460,12 +467,13 @@ priv fn moment_slots(d: dom.Dom, n: dom.NodeId) -> Vec<Slot> {
     let out: Vec<Slot> = []
     if kind == .Week { out.push(fixed_slot("Week ")) }
     let is_first = true
-    for (part, digits) in d.moment(n).parts {
+    let m = d.moment(n)
+    for (part, digits) in m.parts {
         let empty: str = match part { .Month => if kind == .Month { "---------" } else { "mm" }, .Day => "dd", .Year => if kind is .Month | .Week { "----" } else { "yyyy" }, .Milli => "---", _ => "--" }
         let before: str = match kind { .Month => " ", .Week => ", ", _ => if d.moments.find_index({ x => x.0 == part }) is .Some(i) { d.moments[i].1.clone() } else { "" } }
         if !is_first && before != "" { out.push(fixed_slot(before)) }
         is_first = false
-        let all: Vec<str> = [empty.clone(), match part { .Year => "000000", .Milli => "000", .Half => "AM", _ => "00" }]
+        let all: Vec<str> = [empty.clone(), match part { .Year => "0".repeat(m.room), .Milli => "000", .Half => "AM", _ => "00" }]
         if part == .Half { all.push("PM") }
         let shown = digits.clone()
         if part == .Month && kind == .Month {
@@ -552,10 +560,10 @@ pub fn Tree.row_at(t: Tree, d: dom.Dom, c: css.Css, select: dom.NodeId, y: f32) 
     dom.NONE
 }
 
-/// The text of a row. An empty one is a space, so that it has a line.
+/// The text of a row. An empty one has a sign without a width, so that it has a line, also as the last one.
 fn row_text(d: dom.Dom, row: dom.NodeId) -> str {
     let text = if d.is_tag(row, .Optgroup) { d.group_label(row) } else { d.option_label(row) }
-    if text == "" { " " } else { text }
+    if text == "" { "\u{200B}" } else { text }
 }
 
 /// The room on the left and the right of a control's text that isn't in its padding. `beside`: what the parts of a field take.
@@ -565,6 +573,14 @@ fn control_insets(d: dom.Dom, n: dom.NodeId, s: css.Style, beside: f32) -> (f32,
     if kind is .Field | .Moment { return if rtl { (beside, 0.0) } else { (0.0, beside) } }
     if s.appearance == .None || kind != .Menu { return (0.0, 0.0) }
     if rtl { (MENU_RIGHT * s.zoom, MENU_LEFT * s.zoom) } else { (MENU_LEFT * s.zoom, MENU_RIGHT * s.zoom) }
+}
+
+/// What a field takes on each side of its text for its cross, its arrows or the like, once they have a place.
+pub fn Tree.beside(t: Tree, d: dom.Dom, c: css.Css, b: BoxId) -> css.Edges<f32> {
+    let s: view css.Style = c.styles[t.boxes[b.i].style]
+    let way = axes_of(s.writing_mode)
+    let (left, right) = control_insets(d, t.boxes[b.i].node, s, t.beside_text(c, b, way))
+    turn_edges(css.Edges { top: 0.0, right, bottom: 0.0, left }, way, UPRIGHT)
 }
 
 /// What stands for each letter in a field that hides them, or nothing. It has three bytes.
@@ -591,11 +607,17 @@ pub fn control_selection(d: dom.Dom, s: css.Css, n: dom.NodeId) -> (u32, u32) {
     if !d.is_text_field(n) { return (0, 0) }
     let value = d.typed_value(n)
     let hidden = veil_of(d, s, n) != ""
-    (unit_to_byte(value, c.from, hidden), unit_to_byte(value, c.to, hidden))
+    let from = unit_to_byte(value, c.from, hidden)
+    (from, if c.to == c.from { from } else { unit_to_byte(value, c.to, hidden) })
 }
+
+/// Which byte of the text that it shows a position in the value of a field is at.
+pub fn shown_byte(d: dom.Dom, c: css.Css, n: dom.NodeId, at: u32) -> u32 { unit_to_byte(d.typed_value(n), at, veil_of(d, c, n) != "") }
 
 /// Where a position in UTF-16 units is in the text, or in the dots that hide it.
 priv fn unit_to_byte(text: str, units: u32, hidden: bool) -> u32 {
+    // Every picture asks for this, and a field can have a book in it.
+    if text.is_ascii() { return std.num.min(units.to_u64(), text.len()).to_u32() * if hidden { 3 } else { 1 } }
     let bytes: [u8] = text
     let i: u64 = 0
     let left = units
@@ -609,9 +631,9 @@ priv fn unit_to_byte(text: str, units: u32, hidden: bool) -> u32 {
     if hidden { dots } else { i.to_u32() }
 }
 
-/// Whether the caret shows in a control that has the focus.
-priv fn takes_caret(d: dom.Dom, n: dom.NodeId) -> bool {
-    d.is_text_field(n) && !d.is_disabled(n) && !d.has_attr(n, "readonly")
+/// Whether the caret shows in a control that has the focus, also in one to read only: people select there with the keys (exp/tmp/lang/frames/readonly.js).
+pub fn takes_caret(d: dom.Dom, n: dom.NodeId) -> bool {
+    d.is_text_field(n) && !d.is_disabled(n)
 }
 
 // --- Looks --------------------------------------------------------------------------------------
@@ -756,8 +778,6 @@ priv fn flat_style(d: dom.Dom, c: css.Css, x: Box, s: css.Style) -> Option<css.S
         out.border_style = css.all_edges(.None)
         out.background_color = css.TRANSPARENT
         out.background = 0
-        // For the ring around it.
-        if kind == .Radio { out.radius = css.Corners { x: [css.percent(50.0); 4], y: [css.percent(50.0); 4] } }
         return .Some(out)
     }
     if s.dressed || kind == .Menu && s.appearance == .MenulistButton || s.box_shadow != 0 && kind is .Field | .Area | .Moment | .Menu { return .None }
@@ -779,7 +799,7 @@ pub fn Painter.control(mut p: Painter, w: Scene, mut fonts: font.Fonts, b: BoxId
     p.draws(w, .Ground)
     if kind == .List { p.row_grounds(w, b) }
     p.draws(w, .Ink)
-    if kind is .Field | .Area && x.lines.len == 0 || kind == .Area { p.caret_between(w, mut fonts, b, s, area) }
+    if kind is .Field | .Area && n == d.focus && w.state.caret && takes_caret(d, n) && d.typed_value(n) == "" { p.caret_alone(w, mut fonts, b, s, area) }
     // These show nothing at all without a drawing of their own.
     if s.appearance == .None && !(kind is .Progress | .Meter | .File) { return }
     let turn = turn_of(s.writing_mode)
@@ -846,8 +866,10 @@ priv fn Painter.drawn_control(mut p: Painter, w: Scene, mut fonts: font.Fonts, b
             let part: Option<(f32, f32)> = if progress_share(d, n) is .Some(x) { .Some(if s.direction == .Rtl { (area.right - wide * x, area.right) } else { (area.left, area.left + wide * x) }) } else { .None }
             let track = Area { top: level - high * 0.25, bottom: level + high * 0.25, ..area }
             p.bar(track, part ?? (area.left, area.left), look, z)
-            // shortcut: one that doesn't know how far it is stands still, until controls can move by themselves
-            if part is .None { p.disc(p.part(track, 0.4, 0.0, 0.6, 1.0), high * 0.25, look.accent) }
+            // One that doesn't know how far it is goes to and fro, in ten steps each.
+            let step = w.state.steps % 20
+            let from = 0.08 * (if step > 10 { 20 - step } else { step }).to_f32()
+            if part is .None { p.disc(p.part(track, from, 0.0, from + 0.2, 1.0), high * 0.25, look.accent) }
         }
         .Meter => {
             if x.first.is_some() { return }
@@ -872,7 +894,7 @@ priv fn Painter.drawn_control(mut p: Painter, w: Scene, mut fonts: font.Fonts, b
             p.draws(w, .Ink)
             p.canvas.save()
             p.canvas.clip_rect(Area { left: area.left - padding.left, top: area.top - padding.top, right: area.right + padding.right, bottom: area.bottom + padding.bottom }.rect())
-            p.lines([(0.0, 1.0 - tip), (0.5, tip), (1.0, 1.0 - tip)], arrow, 2.0 / p.device.scale().max(1.0e-6), s.color)
+            p.lines([(0.0, 1.0 - tip), (0.5, tip), (1.0, 1.0 - tip)], arrow, 2.0 / p.pixel().max(1.0e-6), s.color)
             p.canvas.restore()
         }
         _ => {}
@@ -1025,42 +1047,27 @@ priv fn Painter.row_grounds(mut p: Painter, w: Scene, b: BoxId) {
     p.enter(w, seat.pane)
 }
 
-/// The caret in a text field, where it isn't in any run: in an empty field or on an empty line.
-priv fn Painter.caret_between(mut p: Painter, w: Scene, mut fonts: font.Fonts, b: BoxId, s: css.Style, area: Area) {
-    let (t, d) = (w.s.t, w.s.d)
-    let x = t.boxes[b.i]
-    if x.node != d.focus || !w.state.caret || !takes_caret(d, x.node) { return }
-    let (from, to) = w.field
-    if from != to { return }
+/// The caret in an empty field, where its first letter will be. What the field says itself then, its `placeholder`, has no part in that.
+priv fn Painter.caret_alone(mut p: Painter, w: Scene, mut fonts: font.Fonts, b: BoxId, s: css.Style, area: Area) {
     let metrics = fonts.metrics(s.font(), s.font_size)
-    let high = metrics.ascent + metrics.descent
-    let seat = w.s.seats[b.i]
-    // From the end of the last text before it, every line feed is a line.
-    let (row, at) = (x.lines.from, 0u32)
-    for i in x.lines.from..x.lines.from + x.lines.len {
-        let runs = t.lines[i].runs
-        for r in runs.from..runs.from + runs.len {
-            if from >= t.runs[r].from && from <= t.runs[r].to { return }
-            if t.runs[r].to < from {
-                row = i
-                at = t.runs[r].to
-            }
-        }
+    let (n, seat, letters) = (w.s.t.boxes[b.i].node, w.s.seats[b.i], metrics.ascent + metrics.descent)
+    let line = Line { x: area.left - seat.left, y: area.top - seat.top, width: area.right - area.left, height: area.bottom - area.top, baseline: 0.0, runs: NOTHING, turn: turn_of(s.writing_mode) }
+    let (all, high) = line.size()
+    let top = (high - letters) * 0.5
+    if w.s.d.is_tag(n, .Textarea) {
+        let own = line_in(metrics, s, .Area)
+        top = room_above(s, s.align_content, high - own.height, w.s.c.scale) + own.baseline - metrics.ascent
+        if s.writing_mode == .VerticalLr { top = high - letters - top }
     }
-    // Without any lines, as if all of the field were one.
-    let place = Line { x: area.left - seat.left, y: area.top - seat.top, width: area.right - area.left, height: area.bottom - area.top, baseline: 0.0, runs: NOTHING, turn: turn_of(s.writing_mode) }
-    if x.lines.len > 0 {
-        let text = d.typed_value(x.node)
-        let bytes: [u8] = text
-        for k in at.to_u64()..std.num.min(from.to_u64(), bytes.len) { if bytes[k] == '\n' && row + 1 < x.lines.from + x.lines.len { row += 1 } }
-        place = w.s.t.lines[row]
-    }
-    let (long, all) = place.size()
-    let top = if x.lines.len > 0 || !d.is_tag(x.node, .Textarea) { (all - high) * 0.5 } else if s.writing_mode == .VerticalLr { all - high } else { 0.0 }
+    // Beside the arrows of a number, and the like.
+    let (before, after) = control_insets(w.s.d, n, s, w.s.t.beside_text(w.s.c, b, axes_of(s.writing_mode)))
+    let long = all - before - after
+    let (one, back, indent) = (line_width(1.0, p.m.scale()), s.direction == .Rtl, w.s.c.px(s.text_indent, long))
+    // On the last pixel of the field, and not behind that.
+    let x = before + (if back { 0.0 } else { indent } + (long - indent) * share_along(s)).min(long - one) + if back { one } else { 0.0 }
     p.enter(w, seat.inner)
-    let before = p.lie(place, seat.left, seat.top)
-    let back = s.direction == .Rtl
-    p.caret(s, if back { long } else { 0.0 }, metrics.zero_width * if back { -1.0 } else { 1.0 }, top, top + high)
-    p.get_up(before)
+    let was = p.lie(line, seat.left, seat.top)
+    p.caret(s, x, metrics.zero_width * if back { -1.0 } else { 1.0 }, top, top + letters)
+    p.get_up(was)
     p.enter(w, seat.pane)
 }

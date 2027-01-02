@@ -3,7 +3,7 @@ namespace web
 /// What clicks do, and forms. `$.use('forms')` has:
 /// - `beforeClick(el)` and `afterClick(el, event, state, kept, target)`, for `send` in `events`. `target` is
 ///   what was clicked, and `el` what acts on it.
-/// - `clickOn(el, by, keys)`: clicks for the user, from a click `by` or with the keys held for Enter.
+/// - `clickOn(el, by, keys)`: clicks for the user, from a click `by` or with the keys that are held.
 /// - `setSelecting(on)`: whether the click that follows ends a selection of text by the mouse. Labels do nothing then.
 /// - `navigate(url, how)`: goes to an address as `location` and links do. `how` can have `replace`,
 ///   `newTab` and `reload`.
@@ -14,7 +14,7 @@ namespace web
 /// - methods of elements and forms.
 pub const SOURCE_FORMS: str = r##"
 const window = globalThis
-const { Set, TypeError } = $.use('base')
+const { Set, List, TypeError } = $.use('base')
 const { fire, send, report } = $.use('events')
 const { moveFocus } = $.use('focus')
 
@@ -52,8 +52,9 @@ const acts = {
     if ($.isGone()) return
     const { url, how } = $.linkTarget(el, event)
     navigate(url, { ...how, source: el, trusted: event.isTrusted })
-    // What a listener sent to the same frame doesn't get there any more.
-    if (how.target && !how.stays) for (const x of planned) if (x.target === how.target) planned.delete(x)
+    // The form that a listener sent to the same place doesn't go out at all then. A file or another tab is no such place: `clicks.mjs` in site/js/clicks, "both,".
+    const place = placeOf(how.target)
+    if (!how.stays && !how.newTab && how.download === undefined) for (const x of planned) if (placeOf(x.target) === place) planned.delete(x)
   },
   label(el, event, state, target) {
     const control = $.labelTarget(el, target)
@@ -68,7 +69,7 @@ const acts = {
     click(control, event)
     if (event.isTrusted && $.fieldKind(control) === 'select' && $.focused() === control) $.use('menu').open(control)
   },
-  submit(el, event) { submit($.formOf(el), el, event.isTrusted) },
+  submit(el, event) { submit($.formOf(el), el, event) },
   reset(el) { reset($.formOf(el)) },
   file(el) { $.askFiles(el) },
   choose(el) { choose(el) },
@@ -79,6 +80,11 @@ const acts = {
 // --- Going elsewhere
 
 const navigate = (url, how) => $.follow(url, how)
+// Each `_blank` is another one.
+const placeOf = target => {
+  const word = target.toLowerCase()
+  return word === '_self' ? '' : word === '_blank' ? {} : target
+}
 const codeIn = (address, first) => {
   // A form on its way to a new frame can still take the place of its first address.
   if (first) for (const x of planned) if (x.target === first) return
@@ -100,7 +106,7 @@ const submitting = new Set
 const resetting = new Set
 const building = new Set
 
-const submit = (form, submitter = null, trusted = false) => {
+const submit = (form, submitter = null, event = null) => {
   if (!$.isConnected(form) || submitting.has(form)) return
   submitting.add(form)
   try {
@@ -110,7 +116,7 @@ const submit = (form, submitter = null, trusted = false) => {
   } finally {
     submitting.delete(form)
   }
-  sendForm(form, submitter, trusted, true)
+  sendForm(form, submitter, event, true)
 }
 
 // What forms are about to send. Of all that a script has one send in one go, the last counts: for each target, or for all if it
@@ -121,10 +127,17 @@ const plan = (form, target, all, go) => {
   const own = { __proto__: null, form, target }
   planned.add(own)
   // The script goes on first.
-  $.later(() => { if (planned.delete(own)) go() })
+  $.depart(() => { if (planned.delete(own)) go() })
 }
 
-const sendForm = (form, submitter, trusted, isChecked) => {
+// Where a click on a button wants what comes: as with a link in a tab behind with Ctrl, in front of the others with Shift as well, and in a window with Shift alone.
+const aside = event => {
+  if (!event?.isTrusted || !event.detail) return null
+  const isTab = event.ctrlKey || event.metaKey
+  return isTab || event.shiftKey ? { __proto__: null, newTab: true, behind: isTab && !event.shiftKey, newWindow: !isTab } : null
+}
+
+const sendForm = (form, submitter, event, isChecked) => {
   if (!$.isConnected(form) || building.has(form) || $.isForbidden('allow-forms')) return
   const { url, how, method, type, dialog, result } = $.formTarget(form, submitter)
   if (method === 'dialog') {
@@ -135,7 +148,7 @@ const sendForm = (form, submitter, trusted, isChecked) => {
   const list = entries(form, submitter, charset)
   // Listeners can have taken it away.
   if (!$.isConnected(form)) return
-  const why = { ...how, isForm: true, source: submitter ?? form, trusted }
+  const why = { ...how, ...aside(event), isForm: true, source: submitter ?? form, trusted: !!event?.isTrusted }
   const isScript = url.startsWith('javascript:')
   if (method === 'get' || isScript) return plan(form, how.target, isChecked, () => navigate(isScript ? url : $.withQuery(url, list, charset), why))
   const packed = type === 'multipart/form-data' ? $.use('formdata').encodeMultipart(list, charset) : { 0: type, 1: $.encodeForm(type, list, charset) }
@@ -177,15 +190,18 @@ const checkSubmitter = (form, submitter, what) => {
 }
 
 const check = el => {
-  const bad = $.invalidIn(el)
-  let first = null
-  for (let i = 0; i < bad.length; i++) if (fire(bad[i], 'invalid') && !first) first = bad[i]
-  if (first) {
-    const to = $.focusInside(first)
-    if (to && $.focused() === to) $.reveal(to)
-    else if (to) moveFocus(to, undefined, undefined, undefined, undefined, el => $.reveal(el))
-    $.complain(first)
+  const bad = $.invalidIn(el), left = new List
+  for (let i = 0; i < bad.length; i++) if (fire(bad[i], 'invalid')) left.push(bad[i])
+  // The first that can have the focus gets it, and of an element of the page's own the anchor that it gave: site/js/nextfocus.html, anchorfocus.html.
+  for (let i = 0; i < left.length; i++) {
+    const anchor = $.loaded('internals')?.anchorOf(left[i]), at = anchor && $.focusInside(anchor) || left[i], to = $.focusInside(at)
+    if (!to) continue
+    if ($.focused() === to) $.reveal(to)
+    else moveFocus(to, undefined, undefined, undefined, undefined, el => $.reveal(el))
+    $.complain(left[i], at)
+    return false
   }
+  if (left.length) $.complain(left[0], left[0])
   return !bad.length
 }
 
@@ -257,7 +273,7 @@ $.part({
       clicking.delete(this)
     }
   },
-  submit() { sendForm($.thisForm(this), null, false, false) },
+  submit() { sendForm($.thisForm(this), null, null, false) },
   requestSubmit(submitter = null) {
     $.thisForm(this)
     if (submitter !== null) checkSubmitter(this, submitter, 'execute \'requestSubmit\' on \'HTMLFormElement\'')

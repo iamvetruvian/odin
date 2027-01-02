@@ -48,6 +48,10 @@ test "elements look the way everybody expects" {
     assert seen("<a id=x>", [.Color, .TextDecoration, .Cursor]) == "rgb(0, 0, 0) | none | auto"
     assert seen("<b><b id=x>", [.FontWeight]) == "900" && seen("<b id=x>", [.Display, .FontWeight]) == "inline | 700"
     assert seen("<button id=x>", [.Display, .Padding, .FontSize]) == "inline-block | 1px 6px | 13.3333px"
+    assert seen("<select id=x>", [.BackgroundColor]) == if std.os.windows() { "rgb(255, 255, 255)" } else { "rgb(239, 239, 239)" }
+    assert seen("<button id=x>", [.BackgroundColor]) == if std.os.windows() { "rgb(240, 240, 240)" } else { "rgb(239, 239, 239)" }
+    assert seen("<select disabled id=x>", [.Color]) == if std.os.windows() { "rgb(109, 109, 109)" } else { "rgb(128, 128, 128)" }
+    assert seen("<div style='color-scheme: dark'><button id=x style='color: GrayText'>", [.Color, .BackgroundColor]) == "rgb(128, 128, 128) | rgb(107, 107, 107)"
     assert seen("<p dir=rtl><blockquote><dd id=x>", [.Direction, .Margin]) == "ltr | 0px 0px 0px 40px"
     assert seen("<div dir=rtl><dd id=x>", [.Direction, .Margin]) == "rtl | 0px 40px 0px 0px"
 }
@@ -61,6 +65,8 @@ test "what pages say about all inputs doesn't make check boxes larger" {
     // Fields and buttons cut off what is in them at their padding.
     assert seen("<input style='overflow: visible; overflow-clip-margin: 5px' id=x>", [.Overflow, .OverflowClipMargin]) == "clip | 0px"
     assert seen("<input type=image style='overflow-clip-margin: 5px' id=x>", [.OverflowClipMargin]) == "content-box"
+    assert seen("<textarea style='overflow: visible' id=x>", [.Overflow]) == "auto" && seen("<textarea style='overflow: clip' id=x>", [.Overflow]) == "clip"
+    for tag in ["iframe", "object", "embed"] { assert "$tag ${seen("<$tag style='overflow: hidden !important' id=x>", [.Overflow])}" == "$tag clip" }
 }
 
 test "without styles, controls don't draw themselves" {
@@ -69,8 +75,16 @@ test "without styles, controls don't draw themselves" {
     for word in ["menulist-button", "base-select", "textfield", "slider-vertical"] { assert seen("<input style='appearance: $word' id=x>", [.Appearance]) == word }
     assert seen("<input style='appearance: push-button' id=x>", [.Appearance]) == "auto"
     for kind in ["file", "image", "hidden"] { assert seen("<input type=$kind id=x>", [.Appearance, .Padding, .BorderTopWidth]) == "none | 0px | 0px" }
-    // One that a page draws stays round.
-    assert seen("<input type=radio style='appearance: none' id=x>", [.BorderTopLeftRadius]) == "50%"
+}
+
+test "a radio button is round, whatever a page says, unless that draws it itself" {
+    let ways: [Prop; 2] = [.BorderRadius, .BorderTop]
+    let look = "style='border-radius: 4px; border: solid red; color: blue"
+    assert seen("<input type=radio $look' id=x>", ways) == "50% | 0px none rgb(0, 0, 255)" && seen("<input type=checkbox $look' id=x>", ways) == "0px | 0px none rgb(0, 0, 255)"
+    for kind in ["radio", "checkbox"] {
+        assert seen("<input type=$kind $look; appearance: none' id=x>", ways) == "4px | 3px solid rgb(255, 0, 0)"
+        assert seen("<input type=$kind style='appearance: none; border-style: solid' id=x>", ways) == "0px | 3px solid rgb(0, 0, 0)"
+    }
 }
 
 test "what isn't content doesn't show" {
@@ -94,6 +108,12 @@ test "cells know their table" {
     assert seen("<center><div id=x>", [.TextAlign]) == "-webkit-center"
 }
 
+test "an old table has flat lines where it says frame, and none of them with border=0" {
+    for (table, want) in [("border=5", "5px outset"), ("frame=box", "1px solid"), ("frame=BOX border=5", "5px solid"), ("frame=box border=x", "1px solid"), ("frame=box border=0", "0px solid"), ("frame=below border=5", "0px hidden")] {
+        assert "$table ${seen("<table $table id=x>", [.BorderTop])}" == "$table $want rgb(0, 0, 0)"
+    }
+}
+
 test "the browser's own rules are for HTML and SVG, not for what others call the same" {
     let d = dom.Dom.new()
     d.parse_xml(dom.DOCUMENT, "<html xmlns='http://www.w3.org/1999/xhtml'><body><p xmlns='urn:x' hidden='' id='a'/><svg xmlns='http://www.w3.org/2000/svg'><a href='x' id='b'/><title id='c'/></svg><p id='d'/></body></html>")?
@@ -101,7 +121,7 @@ test "the browser's own rules are for HTML and SVG, not for what others call the
     let fonts = font.Fonts.new()
     c.update(mut d, mut fonts, VIEW)
     let looks = [std.text.join([c.value_text(fonts, c.style(d.by_id(id, dom.DOCUMENT)), p) for p in [Prop.Display, .MarginTop, .TextDecoration, .Cursor]], " | ") for id in ["a", "b", "c", "d"]]
-    assert looks == ["inline | 0px | none | auto", "inline | 0px | none | pointer", "none | 0px | none | auto", "block | 16px | none | auto"]
+    assert looks == ["inline | 0px | none | auto", "inline | 0px | none | pointer", "inline | 0px | none | auto", "block | 16px | none | auto"]
 }
 
 test "cells that get their lines from the table get the colours of these from it as well, by way of the row" {

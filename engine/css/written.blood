@@ -2,8 +2,62 @@ namespace css
 
 // Declared values as scripts read them back.
 
+/// What was fine without a unit or a `#`, with them. Only quirks let such a value in.
+priv fn Css.with_signs(mut c: Css, prop: Prop, v: [Token]) -> Option<Vec<Token>> {
+    let (lengths, colors, found) = (prop.has_unitless_lengths(), prop.has_bare_colors(), false)
+    if !lengths && !colors { return .None }
+    let out = v.to_vec()
+    let i: u64 = 0
+    while i < out.len() {
+        let t = out[i]
+        if lengths && t.kind == .Number && t.num != 0.0 {
+            out[i] = Token { kind: .Dimension, unit: .Px, word: c.words.word("px"), ..t }
+            found = true
+        } else if colors && !(t.kind == .Name && named_color(lower(c, t.word), false).is_some()) && bare_color(c, t) is .Some(color) {
+            out[i] = Token { kind: .Hash, word: c.words.word(std.text.fmt_hex_u64((color.rgba >> 8).to_u64(), 6)), ..t }
+            found = true
+        }
+        // What is in brackets says it all, but for `rect(1, 2, 3, 4)`.
+        i += if t.kind == .Function && prop != .Clip { t.n.to_u64() + 1 } else { 1 }
+    }
+    if found { .Some(out) } else { .None }
+}
+
+/// What is still open where a value ends, ends there. More may come after it now.
+pub fn close_open(mut out: str) {
+    let open: Vec<str> = []
+    let i: u64 = 0
+    let quote: u8 = 0
+    // In an address without quotes a comment is none.
+    let bare = false
+    while i < out.len() {
+        let c = out.byte(i)
+        match c {
+            '\\' => i += 1
+            _ if quote != 0 => { if c == quote { quote = 0 } }
+            '"' | '\'' => quote = c
+            '/' if !bare && i + 1 < out.len() && out.byte(i + 1) == '*' => i = (out.find_from("*/", i + 2) ?? return) + 1
+            '(' => {
+                open.push(")")
+                bare = i > 2 && out.byte(i - 3) | 32 == 'u' && out.byte(i - 2) | 32 == 'r' && out.byte(i - 1) | 32 == 'l'
+            }
+            '[' => open.push("]")
+            '{' => open.push("}")
+            ')' | ']' | '}' => {
+                let _ = open.try_pop()
+                bare = false
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    if quote != 0 { out.push(if quote == '"' { "\"" } else { "'" }) }
+    while open.try_pop() is .Some(end) { out.push(end) }
+}
+
 /// A value as scripts read it back: single spaces, colours as numbers, and lengths with a unit.
 pub fn Css.written(mut c: Css, prop: Prop, v: [Token]) -> str {
+    if c.with_signs(prop, v) is .Some(whole) { return c.written(prop, whole) }
     // These have an order of their own, whichever way they are written.
     if prop is .FontLanguageOverride | .FontVariantEastAsian | .FontSynthesis | .TextBox | .TextBoxEdge || prop == .FontPalette && !v.any({ t => t.kind == .Function && is_math(lower(c, t.word)) }) {
         let x = Cx.new(Style.initial(), NO_VIEW)
@@ -27,24 +81,7 @@ pub fn Css.written(mut c: Css, prop: Prop, v: [Token]) -> str {
         ], ", ")
         if v.any({ t => t.kind == .Function }) { return c.written_in(prop, v, 0) }
     }
-    // What is still open where the text ends, ends there. More may come after it now.
-    let open: Vec<str> = []
-    let i: u64 = 0
-    let quoted = false
-    while i < out.len() {
-        match out.byte(i) {
-            '\\' => i += 1
-            '"' => quoted = !quoted
-            _ if quoted => {}
-            '(' => open.push(")")
-            '[' => open.push("]")
-            '{' => open.push("}")
-            ')' | ']' | '}' => { let _ = open.try_pop() }
-            _ => {}
-        }
-        i += 1
-    }
-    while open.try_pop() is .Some(end) { out.push(end) }
+    close_open(mut out)
     // Nobody knows its parts yet.
     if v.any({ t => t.kind == .Function && lower(c, t.word) is "var" | "env" | "attr" | "if" }) { return out }
     // With an exponent it would be no whole number any more.

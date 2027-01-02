@@ -115,7 +115,7 @@ pub enum Op {
     JumpLess, JumpLessEq, JumpGreater, JumpGreaterEq, JumpEq, JumpSame
     // The same with the signed number b
     JumpLessInt, JumpLessEqInt, JumpGreaterInt, JumpGreaterEqInt, JumpSameInt, JumpEqInt
-    /// When `a & b` isn't 0, with the signed number b
+    /// When `a & b << s` isn't 0, with the signed number b, and s in the upper five bits of `Word.op`: see `Word.mask`
     JumpBits
     /// `a === text`. Second word: the string, and its key << 32
     JumpSameText
@@ -345,6 +345,8 @@ pub const WITH: u16 = 0x200
 pub const STRICT: u16 = 0x100
 /// Of a comparison that jumps: when it doesn't hold.
 pub const UNLESS: u16 = 0x100
+/// Of `JumpBits`: where that has how far b is shifted.
+const SHIFTED: u16 = 11
 /// b is a constant, as in `Special` or as in `Int`.
 pub const OF_SPECIAL: u16 = 0x400
 pub const OF_INT: u16 = 0x800
@@ -562,6 +564,16 @@ pub struct Extent {
     literals: u64
     names: u64
     shared: u64
+    imports: u64
+}
+
+/// How much was added since then.
+fn Extent.since(e: Extent, from: Extent) -> Extent {
+    Extent {
+        code: e.code - from.code, codes: e.codes - from.codes, positions: e.positions - from.positions, handlers: e.handlers - from.handlers, consts: e.consts - from.consts, keys: e.keys - from.keys,
+        templates: e.templates - from.templates, switches: e.switches - from.switches, literals: e.literals - from.literals, names: e.names - from.names, shared: e.shared - from.shared,
+        imports: e.imports - from.imports,
+    }
 }
 
 /// What `compile_unit` found out about a module.

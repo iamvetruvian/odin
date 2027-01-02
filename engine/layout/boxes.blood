@@ -44,6 +44,8 @@ pub struct Fill {
     /// Among items the last character of the text before something out of the flow, or 0, and whether spaces came behind that.
     priv behind: u8 = 0
     priv spaced: bool = false
+    /// Among items whether a style has put something here since the last block, which is an item also with nothing in it.
+    priv made: bool = false
 }
 
 /// Makes the boxes of the whole document, below `PAGE`.
@@ -164,14 +166,22 @@ priv fn Work.slotted(mut w: Work, slot: dom.NodeId, mut f: Fill, a: Around) -> b
 
 priv fn Work.node(mut w: Work, n: dom.NodeId, mut f: Fill, a: Around) {
     match w.d.kind(n) {
-        .Text => if !f.wordless { w.add_text(mut f, w.d.nodes[n.i].text, n, a.style) }
+        .Text => if !f.wordless && !w.is_between_parts(n, f) { w.add_text(mut f, w.d.nodes[n.i].text, n, a.style) }
         .Element => w.element(n, mut f, a)
         _ => {}
     }
 }
 
+/// White space between the parts of a table, which shows only behind a text, whatever the page made of these parts. Measured with tools/lang-do-rowspace.js.
+priv fn Work.is_between_parts(w: Work, n: dom.NodeId, f: Fill) -> bool {
+    let is_behind_text = !f.passage.items.is_empty() && f.passage.items[f.passage.items.len() - 1].kind == .Text
+    holds_parts(w.info[f.box.i].role) && f.open.is_empty() && !is_behind_text && is_only_spaces(w.d.nodes[n.i].text)
+}
+
 /// Adds text. Its first letter may be that of a block with a style for it.
 fn Work.add_text(mut w: Work, mut f: Fill, text: str, n: dom.NodeId, style: u32) {
+    // As in Chrome, spaces alone behind a part of a table in an inline element don't show.
+    if f.loose > 0 && f.loose == f.passage.items.len() && !keeps_spaces(w.c.styles[style].white_space) && is_only_spaces(text) { return }
     let veil = w.c.veil(w.c.styles[style])
     if veil != "" && !text.trim().is_empty() { return f.passage.add_veiled(text, n, style, veil) }
     if w.c.styles[style].text_transform != .None || w.letter.is_some() { f.passage.tongue = tongue_of(w.d, n) }
@@ -207,6 +217,8 @@ priv fn Work.element(mut w: Work, n: dom.NodeId, mut f: Fill, a: Around) {
     let style: u32 = if n.i < w.c.of_node.len() { w.c.of_node[n.i] } else { 0 }
     let display = w.c.styles[style].display
     if display == .None || w.d.is_on_top(n) || w.images.left_out.contains(n.i) { return }
+    // Outside of a drawing its elements show nothing.
+    if w.d.nodes[n.i].space == .Svg && !w.d.is_tag(n, .Svg) { return }
     let leads = n != w.d.html()
     if leads { w.add_leads(n, false, mut f, a) }
     w.count_element(n, style, a.depth + 1)
@@ -299,10 +311,10 @@ priv fn Work.new_box(mut w: Work, n: dom.NodeId, pseudo: css.Pseudo, style: u32,
         // The label of one made with `<input>` stands in the middle whatever that says, as in Chrome.
         if w.d.is_tag(n, .Input) && w.d.input_type(n) is .Submit | .Reset | .Button { display = if display.is_inline() { .InlineBlock } else { .Block } }
     }
-    // A picture is no part of a table.
-    if pseudo == .None && is_part_of_table(display) && is_replaced(w.d, n) { display = .Inline }
-    // The words for one that is missing are one thing, too, with the sign beside them.
-    let is_said = pseudo == .None && w.missed_text(n, style) != ""
+    // A picture is no part of a table but, as in Chrome, a block, and a field stands in a line then.
+    if pseudo == .None && is_part_of_table(display) && is_replaced(w.d, n) { display = if w.d.is_picture(n) || w.d.is_tag(n, .Svg) { .Block } else { .Inline } }
+    // What stands for one that is missing is a box like others, too, with a sign and words in it.
+    let is_said = pseudo == .None && w.is_boxed(n, style)
     if is_said { display = if display.is_inline() { .InlineBlock } else { .FlowRoot } }
     let position = w.c.styles[style].position
     let out = position is .Absolute | .Fixed
@@ -374,7 +386,8 @@ priv fn Work.awaits_legend(w: Work, b: BoxId) -> bool {
 fn Work.fill(mut w: Work, b: BoxId, n: dom.NodeId, pseudo: css.Pseudo, display: css.Display, a: Around) {
     // Of a drawing only the whole can do that.
     if w.c.styles[a.style].skips() && !w.opens && (w.d.nodes[n.i].space != .Svg || css.outermost(w.d, n) == n) { return }
-    let maths: Option<MathKind> = if pseudo == .None && w.d.nodes[n.i].space == .Math && (display.is_math() || display == .TableCell && w.d.tag_name(n) == "mtd") { .Some(math_kind(w.d.tag_name(n))) } else { .None }
+    // Text that stands by itself in a cell of a formula shows, as in Chrome: it is a cell like others then.
+    let maths: Option<MathKind> = if pseudo == .None && w.d.nodes[n.i].space == .Math && (display.is_math() || display == .TableCell && w.d.tag_name(n) == "mtd" && w.d.first_element(n).is_some()) { .Some(math_kind(w.d.tag_name(n))) } else { .None }
     if maths == .Some(.Space) { return }
     let wordless = maths.is_some() && !(maths is .Some(.Token | .Operator))
     let items = wordless || display is .Flex | .InlineFlex | .Grid | .InlineGrid
@@ -408,7 +421,7 @@ fn Work.fill(mut w: Work, b: BoxId, n: dom.NodeId, pseudo: css.Pseudo, display: 
 }
 
 priv fn Work.content(mut w: Work, n: dom.NodeId, pseudo: css.Pseudo, mut f: Fill, a: Around) {
-    if pseudo == .DetailsContent { if w.c.styles[a.style].own_visibility || w.d.has_attr(n, "open") || w.opens { w.behind_summary(n, mut f, a) } }
+    if pseudo == .DetailsContent { if w.opens || w.c.shows_details(w.d, n) { w.behind_summary(n, mut f, a) } }
     else if pseudo == .ScrollMarkerGroup { w.add_scroll_markers(n, mut f, a) }
     else if pseudo != .None { w.generate(n, pseudo, mut f, a) }
     // A button made with `<input>` is an ordinary box with its label inside, and a check box what the page makes of it.
@@ -427,15 +440,17 @@ priv fn Work.content(mut w: Work, n: dom.NodeId, pseudo: css.Pseudo, mut f: Fill
     else { w.children(n, mut f, a) }
 }
 
-/// What stands for a picture that is missing: a sign at the left, and the text around it.
+/// What stands for a picture that is missing: a sign at the left, and the text around it. Nothing if that says that nobody misses it, or if there is no address.
 @cold
 priv fn Work.add_missed(mut w: Work, n: dom.NodeId, mut f: Fill, a: Around) {
+    let text = w.missed_text(n, a.style)
+    if text == "" && (w.d.has_attr(n, "alt") || w.d.attr_or_empty(n, "src").trim() == "") { return }
     let sign = w.add_box(NO_BOX, .Replaced, n, .Before, 0)
     let side = 16.0 * w.c.styles[a.style].zoom
     w.info[sign.i].natural = .Some(Natural { width: side, height: side, ratio: 0.0 })
     w.put_way(sign, 0, false, false)
     f.passage.add(.Float, sign, false)
-    f.passage.add_text(w.missed_text(n, a.style), n, w.c.styles[a.style], a.style)
+    f.passage.add_text(text, n, w.c.styles[a.style], a.style)
 }
 
 /// The text of an `<img>` whose picture isn't there and isn't on its way: its `alt`, or else its `title`. Without one, or
@@ -445,7 +460,7 @@ fn Work.missed_text(w: Work, n: dom.NodeId, style: u32) -> str {
     let s: view css.Style = w.c.styles[style]
     let says = w.d.has_attr(n, "alt")
     if (w.d.quirks || !says) && has_size(w.d, s) { return "" }
-    w.d.attr_or_empty(n, if says { "alt" } else { "title" }).trim()
+    alt_text(w.d, n).trim()
 }
 
 /// Whether `n` is an `<img>` whose picture isn't there and isn't on its way.
@@ -453,8 +468,20 @@ fn Work.is_missing(w: Work, n: dom.NodeId) -> bool {
     n.is_some() && w.d.is_tag(n, .Img) && !w.images.awaited.contains(n.i) && w.images.of(n).is_missing() && instead_of(w.d, w.c, n, w.c.style(n)) is .None
 }
 
-/// Whether somebody asked for the picture of an `<img>` that is missing.
-fn Work.is_broken(w: Work, n: dom.NodeId) -> bool { w.is_missing(n) && (w.d.has_attr(n, "src") || w.d.has_attr(n, "srcset")) }
+/// Whether something stands for the picture of an `<img>` that is missing.
+fn Work.is_broken(w: Work, n: dom.NodeId) -> bool { w.is_missing(n) && has_sign(w.d, n) }
+
+/// Whether there is a sign for a picture that is missing: beside any words, or as soon as somebody asked for one, with several to choose from or with any address but blanks. The table is in styled_tests.blood.
+fn has_sign(d: dom.Dom, n: dom.NodeId) -> bool {
+    if alt_text(d, n) != "" || d.is_tag(n, .Img) && (d.has_attr(n, "srcset") || d.is_tag(d.nodes[n.i].parent, .Picture)) { return true }
+    d.attr(n, "src") is .Some(address) && (address == "" || address.trim() != "")
+}
+
+/// Whether a box like others stands in the place of an `<img>` whose picture is missing, as in Chrome (the table is in styled_tests.blood): with the words for it, or without a size that its style gives it, but not in the middle of a line, where the
+/// sign stands alone.
+fn Work.is_boxed(w: Work, n: dom.NodeId, style: u32) -> bool {
+    w.missed_text(n, style) != "" || w.is_broken(n) && w.c.styles[style].display != .Inline && !has_size(w.d, w.c.styles[style])
+}
 
 /// The picture that shows in the place of an element and all that is in it: its `content`, when that is nothing else.
 pub fn instead_of(d: dom.Dom, c: css.Css, n: dom.NodeId, s: css.Style) -> Option<css.ImageSource> {
@@ -702,7 +729,8 @@ priv fn Work.block_parent(mut w: Work, mut f: Fill) -> BoxId {
 
 /// The table around a part of one in an inline element. Neighbours share it.
 priv fn Work.loose_table(mut w: Work, mut f: Fill, style: u32) -> BoxId {
-    if f.loose > 0 && f.passage.drop_blank(f.loose) { return f.tables[f.tables.len() - 1] }
+    let is_behind = f.loose == f.passage.items.len() || !keeps_spaces(w.c.styles[style].white_space) && f.passage.drop_blank(f.loose)
+    if f.loose > 0 && is_behind { return f.tables[f.tables.len() - 1] }
     let b = w.add_box(NO_BOX, .Block, dom.NONE, .None, 0)
     w.info[b.i].role = .InlineTable
     w.info[b.i].text_style = style
@@ -734,8 +762,9 @@ priv fn Work.end_passage(mut w: Work, mut f: Fill, last: bool) -> u64 {
     // its end. As in Chrome they are an item with nothing in it.
     let space = w.c.styles[f.passage.style].white_space
     let (blank, behind) = ((f.items || f.parts) && f.passage.is_blank(), f.behind)
-    let remains = blank && f.spaced && behind != 0 && (behind != ' ' || keeps_spaces(space) || space == .PreLine)
+    let remains = blank && (f.made || f.spaced && behind != 0 && (behind != ' ' || keeps_spaces(space) || space == .PreLine))
     f.spaced = false
+    f.made = false
     if remains { f.behind = ' ' } else if !blank && f.items { f.behind = if f.passage.text.is_empty() { 0 } else { f.passage.text.byte(f.passage.text.len() - 1) } }
     if f.passage.items.is_empty() && !remains { return 0 }
     let p = std.mem.replace(mut f.passage, Passage.new(f.passage.style, []))

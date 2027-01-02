@@ -60,6 +60,20 @@ test "rules ask for the size of the container around" {
     assert p.style("b").width == wide(2.0)
 }
 
+test "a container that is a 64th of a pixel off its round number still fits a rule for that" {
+    let p = paper("html\n div#a\n  p#b")
+    let _ = p.sheet("""
+        #a { container-type: inline-size } @container (width: 20px) { p { z-index: 1 } } @container (min-width: 20px) { p { width: 1px } } @container (max-width: 20px) { p { height: 1px } }
+        @container (width < 20px) { p { color: red } } @container (width > 20px) { p { opacity: 0.5 } }
+        """)
+    p.update()
+    for (part, equal, least, most) in [(-2.0f32, false, false, true), (-1.0, true, true, true), (0.0, true, true, true), (1.0, true, true, true), (2.0, false, true, false)] {
+        let _ = p.resize([("a", 20.0 + part / 64.0, 50.0)])
+        let s = p.style("b")
+        assert (s.z_index == .Some(1), s.width == wide(1.0), s.height == wide(1.0)) == (equal, least, most) && (s.color == RED, s.opacity == 0.5) == (part < 0.0, part > 0.0)
+    }
+}
+
 test "lengths can be shares of a container" {
     let p = paper("html\n div#a\n  p#b\n  div#c\n   p#d\n p#e")
     let _ = p.sheet("div { container-type: size } p { width: 10cqw; height: calc(1cqh + 1px); margin-left: 1cqmin }")
@@ -69,6 +83,20 @@ test "lengths can be shares of a container" {
     assert p.resize([("a", 200.0, 100.0), ("c", 50.0, 1000.0)])
     assert p.style("b").width == wide(20.0) && p.style("b").height == wide(2.0) && p.style("d").width == wide(5.0)
     assert p.style("d").height == wide(11.0) && p.style("d").margin.left == wide(0.5) && p.style("e").width == wide(80.0)
+}
+
+test "zoom makes shares of a container as much larger as other lengths, and rem in conditions" {
+    let p = paper("html\n div#a\n  p#b\n p#c")
+    let _ = p.sheet("""
+        #a { container-type: inline-size; zoom: 2 } p { zoom: 1.5; width: 10cqw; margin-left: 10cqh }
+        @container (width >= 25rem) { p { height: 1px } } @container (width >= 26rem) { p { opacity: 0.5 } }
+        """)
+    p.update()
+    // 400 pixels of CSS, or the 800 x 600 of the view.
+    assert p.resize([("a", 800.0, 9.0)])
+    let (b, c) = (p.style("b"), p.style("c"))
+    assert b.width == wide(120.0) && b.margin.left == wide(180.0) && c.width == wide(120.0) && c.margin.left == wide(90.0)
+    assert b.height == wide(3.0) && b.opacity == 1.0
 }
 
 priv fn Paper.before(p: Paper, id: str) -> Style { p.c.styles[p.c.pseudo(p.id(id), .Before) ?? 0] }
@@ -170,6 +198,24 @@ test "what a slot shows is in the containers around the slot" {
     assert p.c.resize_containers(mut p.d, mut p.fonts, [(box, .Some((300.0, 1.0)))])
     p.update()
     assert p.style("a").width == wide(77.0) && p.style("a").height == wide(30.0)
+}
+
+test "lengths that are shares of a container change with it, and nothing is matched again for that" {
+    let p = paper("html\n div#a\n  div#b\n   p#c\n    i#d")
+    let _ = p.sheet("#a { container-type: inline-size } #b p { width: 10cqw } #b i { height: 1px; margin-left: inherit } #b p::before { content: 'x'; width: 20cqi }")
+    p.update()
+    // How many steps up it takes to match the container by itself.
+    p.d.set_attr(p.id("a"), "class", "k")
+    p.update()
+    let own = p.c.cascade.m.steps
+    assert p.resize([("a", 300.0, 50.0)]) && p.style("c").width == wide(30.0) && p.before("c").width == wide(60.0) && p.c.cascade.m.steps == own
+    // It only knows how wide it is.
+    assert !p.resize([("a", 300.0, 90.0)]) && p.resize([("a", 200.0, 90.0)]) && p.style("c").width == wide(20.0) && p.c.cascade.m.steps == own
+    // A rule that asks is another matter.
+    let _ = p.sheet("@container (min-width: 250px) { #b i { height: 2px } }")
+    p.update()
+    assert p.resize([("a", 300.0, 90.0)]) && p.style("d").height == wide(2.0) && p.style("c").width == wide(30.0) && p.c.cascade.m.steps > own
+    assert p.resize([("a", 200.0, 90.0)]) && p.style("d").height == wide(1.0) && p.style("c").width == wide(20.0) && !p.resize([("a", 200.0, 10.0)])
 }
 
 test "where lines run down, a container of their length knows its height" {

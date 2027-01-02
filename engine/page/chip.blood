@@ -25,15 +25,17 @@ fn Page.wants_chip(p: Page, i: u64, t: media.Track, first: [u8], runs_up: bool) 
     if t.codec == .Hevc { return true }
     if t.codec == .Vp9 && !is_usual_vp9(first) { return false }
     let x: view Player = p.films.players[i]
-    !runs_up && !x.lost_chip && x.suits_chip && t.turn == 0 && p.shows_below() == x.node && p.films.below.planes && p.films.below.aim.width == 0 && p.near.chips is .Some(all) && all.contains(letters_of(t.codec))
+    !runs_up && !x.lost_chip && x.suits_chip == .Some(t.matrix) && t.turn == 0 && p.shows_below() == x.node && p.films.below.planes && p.films.below.aim.width == 0 && p.near.chips is .Some(all) && all.contains(letters_of(t.codec))
 }
 
 /// Whether what `vp9_setup` says is true of a picture that stands alone: its profile is 0.
 priv fn is_usual_vp9(data: [u8]) -> bool { !data.is_empty() && data[0] & 0x30 == 0 }
 
-/// A picture that our own code made of a film lies in a tray, as it was unpacked or not. With the first such one the page asks what a chip here can do.
-fn Page.note_tray(mut p: Page, i: u64, t: Tray) {
-    p.films.players[i].suits_chip = t.planes
+/// A picture that our own code made of a film lies in a tray, as it was unpacked or not. With the first such one the page asks what a chip here can do. One that a chip made says nothing
+/// about that: another part of the film may have other colours.
+fn Page.note_tray(mut p: Page, i: u64, t: Tray, matrix: u8) {
+    if t.from >= CHIP_AT { return }
+    p.films.players[i].suits_chip = if t.planes { .Some(matrix) } else { .None }
     if t.planes { p.ask_chip() }
 }
 
@@ -44,10 +46,10 @@ priv fn Page.ask_chip(mut p: Page) {
 }
 
 /// `track`: what a chip has to know first, unless it goes on with the last.
-fn Page.send_to_chip(mut p: Page, round: u32, track: Option<media.Track>, move s: media.Sample, shows: bool) {
+fn Page.send_to_chip(mut p: Page, round: u32, track: Option<media.Track>, move s: media.Sample, shows: bool, ends: bool) {
     p.ask_chip()
     if track is .Some(t) { p.out.push(.Chip(.Begin { round, codec: letters_of(t.codec), width: t.width, height: t.height, setup: if t.codec == .Vp9 { vp9_setup(t) } else { t.setup.clone() } })) }
-    p.out.push(.Chip(.Packet { round, time: s.time, shows, data: s.data }))
+    p.out.push(.Chip(.Packet { round, time: s.time, shows, is_key: s.is_key, ends, data: s.data }))
 }
 
 /// A `VPCodecConfigurationRecord` for 8 bits and a quarter as many samples of colour, which WebM files don't have: https://www.webmproject.org/vp9/mp4/
@@ -85,10 +87,35 @@ priv fn Page.meet_chip(mut p: Page, move all: Option<Vec<u32>>) {
     p.near.chips = if asks { .None } else { move all }
 }
 
+/// So many milliseconds a chip may owe the picture that is due before it is asked whether it is still there, and so many until the film goes on without it. After so many times it is for good.
+priv const OWES: f64 = 300.0
+priv const OWES_TOO_LONG: f64 = 1000.0
+priv const MOST_LOST: u32 = 2
+
+/// Notes whether the chip owes a film the picture that is due. What the maker of a card wrote can get stuck, and the browser ends its process only after seconds. So all films here go on in our own
+/// code before that, from their last picture that stands alone. One that only waits for a tray, since nobody takes any pictures now, says that it is there.
+fn Page.mind_chip(mut p: Page, i: u64, now: f64) {
+    let x: view Player = p.films.players[i]
+    if !x.by_chip || p.needs_chip(i) { return }
+    let owes = x.away > 0 && (if x.moves { p.film_shot(i) is .Some(due) && !x.shots.any({ s => s.picture.time > due.time - 0.0005 }) } else { p.awaits_shot(i, now) })
+    let past = p.now - std.mem.replace(mut p.near.chip_looked, p.now)
+    // Where a script took long the page may hear only after this what the chip has said meanwhile.
+    p.near.chip_owes = if owes && past < OWES { p.near.chip_owes + past } else { 0.0 }
+    if p.near.chip_owes < OWES { p.near.chip_asked = false } else if !std.mem.replace(mut p.near.chip_asked, true) { p.out.push(.Chip(.Which)) } else if p.near.chip_owes >= OWES_TOO_LONG {
+        let realm = p.realm
+        p.near.chip_lost += 1
+        p.meet_chip(.Some([]))
+        js.turn(mut p, realm)
+    }
+}
+
 /// `In.Chip`
 fn Page.hear_chip(mut p: Page, move x: OfChip) {
     match move x {
-        .Can(all) => p.meet_chip(.Some(all))
+        .Can(all) => {
+            p.near.chip_owes = 0.0
+            p.meet_chip(.Some(if p.near.chip_lost < MOST_LOST { all } else { [] }))
+        }
         .Gone => p.meet_chip(.None)
         .Made { round, time, tray } => {
             let made: Upshot = .Nothing

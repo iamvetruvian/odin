@@ -22,6 +22,8 @@ FIELDS = 'GyMEdBhHmsv'
 STYLES = 'full long medium short'.split()
 WIDTHS = 'wide abbreviated narrow'.split()
 UNITS = 'year quarter month week day hour minute second'.split()
+# How scripts call the parts of a date, and CLDR.
+PARTS = {**{u: u for u in 'era year quarter month weekday day hour minute second'.split()}, 'weekOfYear': 'week', 'dayPeriod': 'dayperiod', 'timeZoneName': 'zone'}
 COUNTED = 'year month week day hour minute second millisecond microsecond nanosecond'.split()
 # How `engine/js/zone.blood` calls the zones that have short names, and the usual ones of those in Europe.
 ZONES = {'Europe_Central': 'Central European', 'Europe_Eastern': 'Eastern European', 'Europe_Western': 'Western European', 'America_Eastern': 'Eastern',
@@ -37,7 +39,8 @@ MONEY = 'AUD CAD CHF CNY DKK EUR GBP JPY NOK PLN SEK USD'.split()
 LONG_UNITS = '''acre byte celsius centimeter degree fahrenheit foot gigabyte gram hectare inch kilobyte kilogram kilometer kilometer-per-hour liter megabyte
 meter meter-per-second mile mile-per-hour milliliter millimeter ounce percent pound terabyte'''.split()
 SHORT_UNITS = LONG_UNITS + 'bit fluid-ounce gallon gigabit kilobit megabit petabyte stone terabit yard'.split()
-LONG_ZONES = {'Europe_Central': 'Central European', 'Europe_Eastern': 'Eastern European', 'Europe_Western': 'Western European', 'GMT': 'Greenwich Mean Time'}
+# Those that every language has a name for here, beside the ones of its own places.
+LONG_ZONES = 'Europe_Central Europe_Eastern Europe_Western GMT America_Eastern America_Central America_Mountain America_Pacific'.split()
 PLURALS = {'zero': 'z', 'one': 'o', 'two': 't', 'few': 'f', 'many': 'm', '1': '1', 'other': ''}
 
 def load(path):
@@ -95,8 +98,9 @@ def names(words, calendar):
 
 def clock(words, tag, calendar):
     periods = calendar['dayPeriods']['format']
-    # The short ones for Korean are English, and nobody shows those.
-    words['a'] = plain(','.join(periods['wide' if tag.startswith('ko') else 'abbreviated'][k] for k in ('am', 'pm')))
+    # The short ones in these places only come from a larger one, and nobody shows those.
+    wide = tag.startswith(('ko', 'en-IE', 'fr-MA'))
+    words['a'] = plain(','.join(periods['wide' if wide else 'abbreviated'][k] for k in ('am', 'pm')))
     rules = day_periods.get(tag) or day_periods[tag.split('-')[0]]
     starts = sorted((int(v['_from'][:2]), k) for k, v in rules.items() if '_from' in v)
     if starts[0][0]: starts.insert(0, (0, starts[-1][1]))
@@ -314,6 +318,8 @@ def read(tag, own_calendar):
     clock(words, tag, gregorian)
     patterns(words, shapes, calendar, gregorian)
     relative(words, main(tag, 'dates', 'dateFields')['fields'])
+    # The rest of English is in the code.
+    if language == 'en': return shapes, {k: v for k, v in words.items() if not re.match('near|in|ago', k)}
     lists(words, tag)
     counted(words, tag)
     zones(words, tag)
@@ -329,6 +335,19 @@ def regions():
 
 def forms_of(entry, start): return {k[len(start):]: v for k, v in entry.items() if k.startswith(start) and '-case-' not in k}
 
+def zone_labels(homes):
+    """CLDR's names for the zones of some places and for `LONG_ZONES`, and how `engine/js/zone.blood` calls them."""
+    kinds = {}
+    def walk(entry, name):
+        if isinstance(entry, list): kinds[name] = entry[-1]['usesMetazone']['_mzone']
+        else: [walk(x, f'{name}/{k}'.strip('/')) for k, x in entry.items()]
+    walk(supplement('metaZones')['metaZones']['metazoneInfo']['timezone'], '')
+    known = load('cldr-bcp47/bcp47/timezone.json')['keyword']['u']['tz']
+    here = {kinds.get(name) for code, x in known.items() if isinstance(x, dict) and code.replace('jeruslm', 'il')[:2].upper() in homes for name in x.get('_alias', '').split()}
+    english = main('en', 'dates', 'timeZoneNames')['timeZoneNames']['metazone']
+    names = {k: x['long'] for k, x in english.items() if 'long' in x}
+    return {k: names[k]['standard'].removesuffix(' Standard Time') if 'daylight' in names[k] else names[k]['standard'] for k in [*LONG_ZONES, *sorted(here - {None, *LONG_ZONES})] if k in names}
+
 def called(tag):
     """Names by what they are for, see `language.blood`."""
     out, places = {}, main(tag, 'localenames', 'territories')['territories']
@@ -343,7 +362,7 @@ def called(tag):
     out['()'] = re.sub('[{}]', '', shape['localePattern']) + ';' + shape['localeSeparator'][3:-3]
     # Of the place that the tag names, or of all where the language is at home.
     paid = supplement('currencyData')['currencyData']['region']
-    homes = {tag.split('-')[-1]} if tag.split('-')[-1] in paid else {t.split('-')[-1] for t in [*tags, likely[tag.split('-')[0]]] if t.split('-')[0] == tag.split('-')[0]}
+    homes = {tag.split('-')[-1]} if tag.split('-')[-1] in paid else {t.split('-')[-1] for t in [*tags, likely[tag.split('-')[0]], likely.get(tag, tag)] if t.split('-')[0] == tag.split('-')[0]}
     here = {code for t in homes for entry in paid.get(t, []) for code, x in entry.items() if '_to' not in x and '_tender' not in x}
     money = main(tag, 'numbers', 'currencies')['currencies']
     for c in sorted({*MONEY, *here}):
@@ -361,16 +380,26 @@ def called(tag):
         for u in names:
             if i == 0 or u != 'percent': out[f'{i}{u}'] = ','.join(shortest({k: v.replace('{0}', '0') for k, v in forms_of(entries[u], 'unitPattern-count-').items()}))
     zones = main(tag, 'dates', 'timeZoneNames')['timeZoneNames']
-    for k, name in LONG_ZONES.items():
+    for k, name in zone_labels(homes).items():
         long = zones.get('metazone', {}).get(k, {}).get('long')
         if long: out[name] = ';'.join((long['standard'], long['daylight'], long.get('generic', long['standard']))) if 'daylight' in long else long['standard']
+    # Only the summer there has a name of its own.
+    summer = zones['zone'].get('Europe', {}).get('London', {}).get('long', {}).get('daylight')
+    if summer: out['British'] = f';{summer}'
     utc = zones['zone']['Etc'].get('UTC', {}).get('long', {}).get('standard')
     if utc: out['Coordinated Universal Time'] = utc
+    fields = main(tag, 'dates', 'dateFields')['fields']
+    for name, field in PARTS.items():
+        wide = [fields[field + width]['displayName'] for width in ('', '-short', '-narrow')]
+        while len(wide) > 1 and wide[-1] == wide[-2]: wide.pop()
+        out['-' + name] = ';'.join(wide)
     return out
 
 # --- Leaving out what is already there -------------------------------------------------------------
 known = load('cldr-core/availableLocales.json')['availableLocales']['full']
 tags = [t for t in known if t.split('-')[0] in LANGUAGES and t not in LEFT_OUT]
+# Only dates and times: names, numbers and all else are in the code.
+ENGLISH = [t for t in known if re.fullmatch(r'en(-[A-Z]{2}|-\d+)?', t)]
 def usual(tag): return tag.replace('sr-Cyrl', 'sr').replace('zh-Hans', 'zh')
 def parent(tag): return usual(parents.get(tag, tag.rpartition('-')[0]).replace('und', ''))
 def line(tag): return [parent(tag)] + (line(parent(tag)) if parent(tag) else [])
@@ -430,9 +459,9 @@ def variants(key):
     either = [f for f in other if f in had]
     return [had] + [{**had, **dict(zip(either, w))} for w in itertools.product(*(other[f] for f in either))]
 
-full = {usual(t): read(t, True) for t in tags}
+full = {usual(t): read(t, True) for t in [*tags, *ENGLISH]}
 for t in CALENDARS: full[t + '-gregory'] = read(t, False)
-tops = [t for t in full if not parent(t)]
+tops = [t for t in full if not parent(t) and t != 'en']
 def common(part):
     """What most languages say, for those things that all of them say and that nothing else can stand for."""
     root = {}
@@ -449,7 +478,7 @@ def row(chain, shapes, words):
     """What a language says itself that goes on with those in `chain`."""
     given, above, own, n = shapes, {k: v for c in reversed(chain) for k, v in rows[c][0].items()}, {}, -1
     # What only the parent has would show here too, so it gets what this one shows without it.
-    for key in set(above) - set(shapes): shapes = {**shapes, key: fitted(given, widths(key)) or above[key]}
+    for key in sorted(set(above) - set(shapes)): shapes = {**shapes, key: fitted(given, widths(key)) or above[key]}
     want = {key: [fitted(given, w) for w in variants(key)] for key in shapes}
     while n < len(own):
         # What is put in can change what others get.
@@ -458,7 +487,7 @@ def row(chain, shapes, words):
             if [fitted({**above, **own}, w) for w in variants(key)] != want[key]: own[key] = shapes[key]
     return own, pruned(words, [rows[c][1] for c in chain])
 
-for t in sorted(full, key=lambda t: (len(line(t)), t)):
+for t in sorted(full, key=lambda t: (t in ENGLISH, len(line(t)), t)):
     chain = line(t)
     rows[t] = row(chain, *full[t])
     said = dict(all_names['en'])

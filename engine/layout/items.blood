@@ -7,7 +7,7 @@ priv const NO_LIMIT: f32 = std.f32.INFINITY
 priv const HUGE: f32 = 3.0e7
 
 /// A gap, or another length that can't be negative.
-priv fn gap_px(c: css.Css, l: css.Length, basis: f32) -> f32 { in_64ths(c.px(l, basis).max(0.0).min(HUGE)) }
+priv fn gap_px(c: css.Css, l: css.Length, basis: f32) -> f32 { length_px(c, l, basis).max(0.0) }
 
 /// The gap between items.
 priv fn gap_size(c: css.Css, x: css.Size, basis: f32) -> f32 { if x is .Length(l) { gap_px(c, l, basis) } else { 0.0 } }
@@ -34,9 +34,10 @@ priv struct Wish {
     priv down: f32
     /// `auto` counts as 0.
     priv margin: css.Edges<f32>
-    /// Width by height, or 0. It is of the border box or of the content box.
+    /// Width by height, or 0. It is of the border box or of the content box. `scale`: as in `in_64ths`.
     priv ratio: f32
     priv ratio_of_border: bool
+    priv scale: f32
     /// The height of the content box, once it is settled: widths inside can follow from it.
     priv inside: Option<f32>
 }
@@ -48,7 +49,8 @@ priv fn item_wish(mut w: Work, b: BoxId, s: css.Style, width: Option<f32>, heigh
     w.frame(b, s, width ?? 0.0)
     let (across, down) = w.around(b)
     let margin = w.t.boxes[b.i].margin
-    let own = natural_of(mut w, b).ratio
+    // The shape of a picture has no say where `contain` or `sizes=auto` holds its size back.
+    let own = if hides_width(s) { 0.0 } else { natural_of(mut w, b).ratio }
     let ratio = if s.soft_ratio && own > 0.0 { own } else { s.aspect_ratio ?? own }
     let x = Wish {
         width: .None, height: item_height(w, b, s, .Height, height, down, margin),
@@ -58,10 +60,10 @@ priv fn item_wish(mut w: Work, b: BoxId, s: css.Style, width: Option<f32>, heigh
             most: item_height(w, b, s, .MaxHeight, height, down, margin) ?? NO_LIMIT,
         },
         across, down, margin, ratio: if ratio > 0.0 && ratio < NO_LIMIT { ratio } else { 0.0 },
-        ratio_of_border: s.box_sizing == .Border && s.aspect_ratio is .Some(_) && !s.soft_ratio, inside: .None,
+        ratio_of_border: s.box_sizing == .Border && s.aspect_ratio is .Some(_) && !s.soft_ratio, scale: w.fonts.grid, inside: .None,
     }
     // How high a picture is by its content is known before its width.
-    if w.t.boxes[b.i].kind == .Replaced && x.ratio > 0.0 && !(s.width is .Length(_)) && (is_by_content(s.min_height) || is_by_content(s.max_height)) {
+    if w.t.boxes[b.i].kind == .Replaced && x.ratio > 0.0 && !(s.width is .Length(_)) && !w.is_shape(b) && (is_by_content(s.min_height) || is_by_content(s.max_height)) {
         let wide = Bounds { least: item_width(mut w, b, s, .MinWidth, width, x) ?? across, most: item_width(mut w, b, s, .MaxWidth, width, x) ?? NO_LIMIT }
         bound_by_content(mut w, mut x, b, s, hold(wide, natural_of(mut w, b).width + across), width ?? 0.0)
     }
@@ -108,10 +110,13 @@ priv fn shape_width(mut w: Work, b: BoxId, x: Wish, room: f32) -> Option<f32> {
     .Some(if x.ratio > 0.0 { room.min(ratio_width(x, x.high.most)).max(ratio_width(x, x.high.least)).max(x.across) } else { room.max(x.across) })
 }
 
+/// Whether it is a picture that has a shape but no size. As in Chrome its content sets it no limits: it fills the room there is.
+fn Work.is_shape(mut w: Work, b: BoxId) -> bool { w.t.boxes[b.i].kind == .Replaced && natural_of(mut w, b).is_shape() }
+
 /// A width of any kind, or `None` where it is `auto` or depends on something unknown.
 priv fn item_width(mut w: Work, b: BoxId, s: css.Style, p: css.Prop, basis: Option<f32>, x: Wish) -> Option<f32> {
     let size = s.size_of(p)
-    if size is .Auto { return .None }
+    if size is .Auto || p == .MaxWidth && is_by_content(size) && w.is_shape(b) { return .None }
     if size is .Length(_) { return w.sized(s, size, if p == .MinWidth { .Some(basis ?? 0.0) } else { basis }, x.across) }
     let least = std.mem.replace(mut w.least, false)
     let own = content_widths(mut w, b, s, x)
@@ -208,12 +213,12 @@ priv fn filled_height(w: Work, b: BoxId, inner: Inner, height: f32) -> f32 {
 
 /// The width that goes with a height, for an item with a ratio.
 priv fn ratio_width(x: Wish, height: f32) -> f32 {
-    if x.ratio_of_border { by_ratio(height * x.ratio).max(x.across) } else { by_ratio((height - x.down).max(0.0) * x.ratio) + x.across }
+    if x.ratio_of_border { by_ratio(height * x.ratio, x.scale).max(x.across) } else { by_ratio((height - x.down).max(0.0) * x.ratio, x.scale) + x.across }
 }
 
 /// The height that goes with a width, for an item with a ratio.
 priv fn ratio_height(x: Wish, width: f32) -> f32 {
-    if x.ratio_of_border { by_ratio(width / x.ratio).max(x.down) } else { by_ratio((width - x.across).max(0.0) / x.ratio) + x.down }
+    if x.ratio_of_border { by_ratio(width / x.ratio, x.scale).max(x.down) } else { by_ratio((width - x.across).max(0.0) / x.ratio, x.scale) + x.down }
 }
 
 /// How wide an item is by its own style, its ratio if its height is known, or its content.
@@ -283,7 +288,7 @@ priv fn inside_widths(mut w: Work, b: BoxId, s: css.Style, height: Option<f32>) 
     if known is .None && room is .None && s.aspect_ratio is .None && !s.calculated && !(is_set(s.width) || is_set(s.min_width) || is_set(s.max_width)) {
         let x = w.widths(b)
         // Borders that collapse are the table's own, and then it has no padding.
-        let across = if is_table(w.info[b.i].role) && w.info[b.i].borders.is_some() { w.around(b).0 } else { s.border.left + s.border.right + w.px(s.padding.left, 0.0).max(0.0) + w.px(s.padding.right, 0.0).max(0.0) }
+        let across = if is_table(w.info[b.i].role) && w.info[b.i].collapsed { w.around(b).0 } else { s.border.left + s.border.right + w.px(s.padding.left, 0.0).max(0.0) + w.px(s.padding.right, 0.0).max(0.0) }
         return Widths { min: x.min - across, max: x.max - across }
     }
     let key = Space { width: -1.0, height: known, fixed_width: room }
@@ -321,8 +326,8 @@ fn Work.still_has(mut w: Work, b: BoxId, x: Known) -> bool {
 }
 
 /// Whether `b` is a picture or a form field that follows the width of its container, and so has no say in how narrow that
-/// gets. Fields don't do it for a `max-width`, and those for dates and times don't do it at all.
-priv fn gives_way(w: Work, b: BoxId, s: css.Style) -> bool { w.t.boxes[b.i].kind == .Replaced && !is_check(w.d, w.t.boxes[b.i].node) && kind_of(w.d, w.t.boxes[b.i].node) != .Moment && (has_percent(s.width) || w.is_picture(b) && has_percent(s.max_width)) }
+/// gets. Fields don't do it for a `max-width`, and those for dates and times don't do it at all. Nor do pictures that are missing.
+priv fn gives_way(w: Work, b: BoxId, s: css.Style) -> bool { w.t.boxes[b.i].kind == .Replaced && !is_check(w.d, w.t.boxes[b.i].node) && kind_of(w.d, w.t.boxes[b.i].node) != .Moment && !w.is_broken(w.t.boxes[b.i].node) && (has_percent(s.width) || w.is_picture(b) && has_percent(s.max_width)) }
 
 /// Whether a width of this kind counts even while the room isn't known.
 priv fn is_set(size: css.Size) -> bool { is_fixed(size) || size is .MinContent | .MaxContent }
@@ -333,6 +338,9 @@ priv fn is_fixed(size: css.Size) -> bool { size is .Length(l) && !l.is_share() }
 priv fn needs_room(size: css.Size) -> bool { has_percent(size) || size is .Stretch }
 
 priv fn has_percent(size: css.Size) -> bool { size is .Length(l) && l.is_share() }
+
+/// Asks `place_replaced` for the height that a field has by its text, whatever its style says.
+priv const AS_ITS_TEXT: f32 = -1.0
 
 /// How high `b` is by its content alone when it is `width` wide, no matter what its own `height` is.
 /// `basis` is the width of the containing block. Flex and grid containers aren't really placed for
@@ -349,18 +357,19 @@ priv fn auto_height(mut w: Work, b: BoxId, s: css.Style, width: f32, basis: f32)
     w.hang_legend(b, s, Space { width: basis, fixed_width: .Some(width) }, .None)
     let (across, down) = w.around(b)
     let inner = Inner { width: (width - across).max(0.0), height: .None }
-    if hides_height(s) && s.aspect_ratio is .None {
+    if hides_height(s) {
         return down - w.legend_room(b) + (w.own_size(b, s).1 ?? if w.info[b.i].role is .Grid | .InlineGrid { w.bare_rows(b, s, inner) } else { 0.0 })
     }
     inner.height = ratio_inside(w, b, s, inner)
     let height = match w.info[b.i].role {
-        _ if w.t.boxes[b.i].kind == .Replaced && (s.fits_text || kind_of(w.d, w.t.boxes[b.i].node) == .File) => {
-            w.place(b, Space { width: basis, fixed_width: .Some(width) })
+        _ if w.t.boxes[b.i].kind == .Replaced && (s.fits_text && kind_of(w.d, w.t.boxes[b.i].node) == .Area || kind_of(w.d, w.t.boxes[b.i].node) == .File) => {
+            // Their text may need several lines.
+            w.place(b, Space { width: basis, fixed_width: .Some(width), fixed_height: .Some(AS_ITS_TEXT) })
             w.t.boxes[b.i].height
         }
         _ if w.t.boxes[b.i].kind == .Replaced => {
             let n = natural_of(mut w, b)
-            down + if n.ratio > 0.0 { by_ratio(inner.width / n.ratio) } else { n.height }
+            down + if n.ratio > 0.0 { w.by_ratio(inner.width / n.ratio) } else { n.height }
         }
         .Flex | .InlineFlex => {
             w.unsettle(b)
@@ -392,7 +401,7 @@ priv fn ratio_inside(w: Work, b: BoxId, s: css.Style, inner: Inner) -> Option<f3
     if !(ratio > 0.0 && ratio < NO_LIMIT) || is_fixed(s.height) { return .None }
     let (across, down) = w.around(b)
     let (beside_x, beside_y) = w.beside_ratio(b, s)
-    .Some(held_height(w, s, inner, (by_ratio((inner.width + across - beside_x) / ratio) + beside_y - down).max(0.0), down))
+    .Some(held_height(w, s, inner, (w.by_ratio((inner.width + across - beside_x) / ratio) + beside_y - down).max(0.0), down))
 }
 
 /// The content box of a container before its items are placed. With a ratio its height is known, so
@@ -417,16 +426,16 @@ priv fn settled_inner(mut w: Work, b: BoxId, s: css.Style, inner: Inner) -> Inne
 // --- Alignment ----------------------------------------------------------------------------------
 
 /// `align-content` and `justify-content`, when `free` is left over: the space before the first of `n` things, and which
-/// part of `free` comes between them, as one of so many, or 0. `reversed` tells that they run from end to start.
-priv fn share_out(align: css.Align, free: f32, n: u64, reversed: bool) -> (f32, u64) {
+/// part of `free` comes between them, as one of so many, or 0. `reversed` tells that they run from end to start. `k` as in `in_64ths`.
+priv fn share_out(align: css.Align, free: f32, n: u64, reversed: bool, k: f32) -> (f32, u64) {
     match align.with(free) {
-        .Center => (in_64ths(free / 2.0), 0)
+        .Center => (half_of(free, k), 0)
         .Start | .Baseline if reversed => (free, 0)
         .End | .LastBaseline if !reversed => (free, 0)
         .FlexEnd => (free, 0)
         .SpaceBetween if free > 0.0 && n > 1 => (0.0, n - 1)
-        .SpaceAround if free > 0.0 => (cut_share(free, 0.5, n.to_f32()), n)
-        .SpaceEvenly if free > 0.0 => (cut_share(free, 1.0, (n + 1).to_f32()), n + 1)
+        .SpaceAround if free > 0.0 => (cut_share(free, 0.5, n.to_f32(), k), n)
+        .SpaceEvenly if free > 0.0 => (cut_share(free, 1.0, (n + 1).to_f32(), k), n + 1)
         // They fall back to `safe center`, and what doesn't fit then goes to the start.
         .SpaceAround | .SpaceEvenly if reversed => (free, 0)
         _ => (0.0, 0)
@@ -468,7 +477,7 @@ fn relative_shift(c: css.Css, position: css.Position, inset: css.Edges<css.Size>
 priv fn inset_px(c: css.Css, size: css.Size, basis: Option<f32>) -> Option<f32> {
     let .Length(l) = size else { return .None }
     if basis is .None && has_percent(size) { return .None }
-    .Some(in_64ths(c.px(l, basis ?? 0.0).max(-HUGE).min(HUGE)))
+    .Some(length_px(c, l, basis ?? 0.0))
 }
 
 /// Where a placed item has its top, without its `position: relative`.

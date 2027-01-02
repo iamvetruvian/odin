@@ -53,7 +53,7 @@ pub enum FormHelper {
     EncodeForm
     /// `(element)`: it, or for a form all of its controls, as far as something is wrong with them.
     InvalidIn
-    /// `(control)`: says what is wrong with it.
+    /// `(control, at)`: says what is wrong with it, below `at`.
     Complain
     ResetForm
     /// `(form)`: the button that Enter presses, null without one, or `undefined` when it is disabled.
@@ -155,7 +155,7 @@ priv fn form_help(mut p: page.Page, f: FormHelper, a: js.Args) -> js.Value fails
         }
         .Complain => {
             let problem = problem_text(p, n, validity(mut p, n))
-            complain(mut p, n, problem)
+            complain(mut p, node_of(p, p.vm.arg(a, 1)), problem)
             p.web.input.note = "The form wasn't sent, because of ${describe(p, n)}: $problem"
             js.UNDEFINED
         }
@@ -674,7 +674,9 @@ priv fn form_entries(mut p: page.Page, form: dom.NodeId, submitter: dom.NodeId, 
                 }
             }
         } else {
-            let v = if tag == .Input && kind == .Hidden && std.text.eq_ignore_ascii_case(name, "_charset_") { charset.clone() } else { p.dom.value(n) }
+            // A button without a value goes out as what stands on it: servers ask whether there is something in it.
+            let is_bare = tag == .Input && kind == .Submit && !p.dom.has_attr(n, "value")
+            let v = if tag == .Input && kind == .Hidden && std.text.eq_ignore_ascii_case(name, "_charset_") { charset.clone() } else if is_bare { "Submit" } else { p.dom.value(n) }
             if tag == .Textarea && std.text.eq_ignore_ascii_case(p.dom.attr_or_empty(n, "wrap"), "hard") {
                 let cols = parse_int(p.dom.attr_or_empty(n, "cols")) ?? 0
                 v = hard_wrapped(v, if cols > 0 { cols.to_u64() } else { 20 })
@@ -691,11 +693,12 @@ priv fn form_entries(mut p: page.Page, form: dom.NodeId, submitter: dom.NodeId, 
     p.vm.new_array(move out).value()
 }
 
-/// Text in rows of so many letters, as `wrap=hard` asks for: each ends behind a space, or in the middle of a long word.
+/// Text in rows of so many letters, as `wrap=hard` asks for: each ends behind a space, which may stand beyond the edge, or in the middle of a long word.
+// shortcut: by `cols` and not by the rows that show, which Chrome sends; ask the layout once a website sets a width instead
 priv fn hard_wrapped(text: str, cols: u64) -> str {
     let (out, row, count) = ("", "", 0u64)
     for c in text.chars() {
-        if count == cols && c != '\n' {
+        if count >= cols && c != '\n' && c != ' ' {
             // What comes behind the last space goes on in the next row.
             let end = if row.contains(" ") { (row.rfind(" ") ?? 0) + 1 } else { row.len() }
             out.push(row[..end])
@@ -755,7 +758,7 @@ pub fn typed_fields(d: dom.Dom, restart: bool) -> Vec<(str, str)> {
         if restart && (!c.draft || !c.claimed || !d.can_keep_text(n)) { continue }
         let value = if d.is_tag(n, .Select) {
             let options = d.options(n)
-            if !c.value_set && !options.any({ o => d.controls[d.nodes[o.i].control].checked_set }) { continue }
+            if !c.value_set && !options.any({ o => d.controls[d.nodes[o.i].control].typed }) { continue }
             std.text.join([d.value(o) for o in options if d.is_selected(o)], "\n")
         } else if layout.is_check(d, n) {
             if !c.checked_set { continue }
@@ -852,7 +855,7 @@ priv fn named_fields(d: dom.Dom) -> Vec<(dom.NodeId, str)> {
 priv fn reset_control(mut p: page.Page, n: dom.NodeId) {
     if p.dom.is_tag(n, .Output) {
         let text = output_default(p.dom, n)
-        p.dom.replace_children_with_text(n, move text)
+        put_output(mut p, n, text)
     }
     let parts = if p.dom.is_tag(n, .Select) { p.dom.options(n) } else { [] }
     parts.push(n)
@@ -874,6 +877,7 @@ priv fn reset_control(mut p: page.Page, n: dom.NodeId) {
         p.dom.controls[c].from = end.0
         p.dom.controls[c].to = end.1
     }
+    if p.dom.is_tag(n, .Select) { p.dom.choose_anew(n) }
     p.dom.mirror(n, true)
     p.dom.touch_control(n)
 }

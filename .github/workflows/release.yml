@@ -20,6 +20,8 @@ jobs:
           - { os: ubuntu-24.04-arm, cpu: aarch64 }
           - { os: macos-15, cpu: arm64 }
           - { os: windows-2025, cpu: windows-x86_64 }
+          # Beside the other one, as each takes 20 minutes. The job `arm` makes the package out of its program.
+          - { os: windows-2025, cpu: windows-aarch64, arm: --arm }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     permissions:
@@ -37,10 +39,33 @@ jobs:
       - run: sh .github/blood.sh
       # The profile in tools/pack.py is for this clang. These machines come with an older one, and with a libgcc of some weeks ago, which goes into the program: with
       # that of today, whoever follows the README gets the same files.
-      - run: sudo apt-get update && sudo apt-get install -y squashfs-tools clang-20 lld-20 libgcc-14-dev && echo /usr/lib/llvm-20/bin >> "$GITHUB_PATH"
+      # The mirror near these machines sends it within half a minute, but in one run of 25 some 100 KB a second: 0.8.1 waited 34 minutes for it. Then the next in their list is asked.
+      - run: |
+          get() { sudo timeout "$1" apt-get update && sudo timeout "$1" apt-get install -y squashfs-tools clang-20 lld-20 libgcc-14-dev; }
+          get 120 || { sudo sed -i /priority:1/d /etc/apt/apt-mirrors.txt; sudo dpkg --configure -a; get 1200; }
+          echo /usr/lib/llvm-20/bin >> "$GITHUB_PATH"
         if: runner.os == 'Linux'
       - run: blood pkg fetch
+      # Shared runner swap setup (8192 MB reserve on /mnt, 16G cap, vm.swappiness=10).
+      - if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup || true
+          avail_mb=$(df -Pm /mnt | awk 'NR==2{print $4}')
+          free_mb=$((avail_mb - 8192))
+          if [ "$free_mb" -ge 3072 ]; then
+            swap_gb=$((free_mb / 1024))
+            [ "$swap_gb" -gt 16 ] && swap_gb=16
+            echo "Allocating ${swap_gb}G swapfile (${avail_mb}M available on /mnt)"
+            sudo fallocate -l "${swap_gb}G" /mnt/room && sudo chmod 600 /mnt/room && sudo mkswap -q /mnt/room && sudo swapon /mnt/room && sudo sysctl -w vm.swappiness=10
+          else
+            echo "Skipping swapfile (${avail_mb}M available on /mnt)"
+          fi
+      - run: python3 tools/pack.py out ${{ matrix.arm }}
+        if: runner.os != 'Linux'
+      # .github/room.sh keeps Linux packing within 13G RAM so the runner VM stays responsive.
       - run: python3 tools/pack.py out
+        if: runner.os == 'Linux'
+        shell: bash .github/room.sh {0}
       - name: Does it run on the oldest system it is meant for?
         if: runner.os == 'Linux'
         run: |
@@ -67,16 +92,13 @@ jobs:
           ln -s "$RUNNER_TEMP/Odin.app/Contents/MacOS/odin" "$RUNNER_TEMP/bin/odin"
           "$RUNNER_TEMP/bin/odin" --once open "data:text/html,<button>Hello</button>" | tee /dev/stderr | grep "button \"Hello\""
       - name: Does it run on this Windows?
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && !matrix.arm
         run: |
           mkdir "$RUNNER_TEMP/bin"
           "$SYSTEMROOT/System32/tar.exe" -xf out/*.zip -C "$RUNNER_TEMP/bin"
           "$RUNNER_TEMP/bin/odin" --once open "data:text/html,<button>Hello</button>" | grep "button \"Hello\""
-      # The one for Windows on ARM doesn't run on this machine: the job `arm` tries it.
-      - run: python3 tools/pack.py out --arm
-        if: runner.os == 'Windows'
       - name: Is it the version of the tag?
-        if: github.ref_type == 'tag'
+        if: github.ref_type == 'tag' && !matrix.arm
         run: |
           [ "$RUNNER_OS" != Linux ] || tar -xzf out/*.tar.gz -C "$RUNNER_TEMP"
           [ "$("$RUNNER_TEMP/bin/odin" --version)" = "odin ${GITHUB_REF_NAME#v}" ]
@@ -86,6 +108,7 @@ jobs:
           path: out
           if-no-files-found: error
           compression-level: 0
+  # Packs the program for Windows on ARM on such a computer, as it draws its own icon there, and tries it.
   arm:
     needs: build
     runs-on: windows-11-arm
@@ -96,13 +119,26 @@ jobs:
       run:
         shell: bash
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: windows-x86_64
+          name: windows-aarch64
+          path: out
       - run: |
-          "$SYSTEMROOT/System32/tar.exe" -xf odin-windows-aarch64.zip
+          python3 tools/pack.py out --arm
+          "$SYSTEMROOT/System32/tar.exe" -xf out/odin-windows-aarch64.zip
           ./odin --once open "data:text/html,<button>Hello</button>" | grep "button \"Hello\""
           [ "$GITHUB_REF_TYPE" != tag ] || [ "$(./odin --version)" = "odin ${GITHUB_REF_NAME#v}" ]
+      # In place of the program alone.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-aarch64
+          path: out
+          overwrite: true
+          if-no-files-found: error
+          compression-level: 0
   # Next to the Chrome that the machine has. The numbers are in the summary of the run.
   bench:
     if: github.event_name == 'workflow_dispatch'

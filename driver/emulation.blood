@@ -48,7 +48,7 @@ fn Driver.emulation_command(d: Driver, mut b: odin.Browser, t: Task) -> str fail
             let all = member(p, "features") ?? std.json.Value.Null
             let features: Vec<(str, str)> = []
             for (name, x) in members(all) {
-                if !fits_type(x, type_of(name), 0) { fail bad("The media feature $name can't be ${x.encode()}") }
+                if !fits_type(x, type_of(name)) { fail bad("The media feature $name can't be ${x.encode()}") }
                 if !x.is_null() { features.push((name.clone(), x.as_str() ?? x.encode())) }
             }
             let kept: Option<Vec<(str, str)>> = if all.is_object() { .Some(features) } else { .None }
@@ -73,7 +73,8 @@ fn Driver.emulation_command(d: Driver, mut b: odin.Browser, t: Task) -> str fail
             let name = text_at(member(p, "descriptor") ?? std.json.Value.Null, "name")
             if !PERMISSIONS.any({ x => x == name }) { fail bad("There is no permission ${odin.quoted(name)}") }
             let user = if member(p, "userContext") is .Some(v) { user_of(b, v.as_str() ?? "")? } else { 0 }
-            let origin = text_at(p, if member(p, "embeddedOrigin").is_some() { "embeddedOrigin" } else { "origin" })
+            // Puppeteer gives an address, and Firefox takes that.
+            let origin = odin.origin_of(text_at(p, if member(p, "embeddedOrigin").is_some() { "embeddedOrigin" } else { "origin" }))
             b.grants.retain({ g => g.0 != user || g.1 != origin || g.2 != name })
             b.grants.push((user, origin, name, text_at(p, "state")))
             b.dress_all()

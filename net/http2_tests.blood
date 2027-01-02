@@ -52,6 +52,10 @@ test "many requests share a connection" {
             let first = open(net, mut l, 1, "$site${say([("body", "hello"), ("content-type", "text/html"), ("x-two", "2")])}")
             assert first.body == "hello" && first.head.status == 200 && first.failed == ""
             assert last(seen).starts_with("GET /say?body=hello") && last(seen).contains(" HTTP/2\r\nuser-agent: $TESTER\r\n") && !last(seen).contains("connection:")
+            assert last(seen).contains("\r\npriority: u=0, i\r\n")
+            net.navigate(2, .Some(1), page.Navigation { download: .Some(""), ..trip("$site/say?body=file") })
+            assert finish(net, mut l, 2, 0).body == "file"
+            assert last(seen).contains("\r\npriority: u=4, i\r\n")
             // This one never gets an answer. It stands in nobody's way.
             net.fetch(1, request(5, "$site${say([("hang", "1")])}"))
             for i in 6u32..20 { net.fetch(1, request(i, "$site${say([("body", "$i"), ("x", "$i")])}")) }
@@ -170,6 +174,20 @@ test "long bodies go both ways on a shared connection" {
     }
 }
 
+test "on HTTP/2 the end of the stream matters, not the length promised" {
+    for size in ["0", "1", "2", "3", "2, 1"] {
+        let b = Body.of(answered(200, [("content-length", size.clone())]), "GET", true)?
+        let (rx, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        rx.push_str("ok")
+        b.take(mut rx, mut out)?
+        assert !b.done && out.view_of() == b"ok"
+        b.end()?
+        assert b.done
+    }
+    let two = answered(200, [("content-length", "2"), ("content-length", "1")])
+    assert (try Body.of(two, "GET", true)).is_err()
+}
+
 test "what a server refused goes out again, and what it may have done does not" {
     provide { std.sys.Host, std.os.Libc, odin.Win32, Names, std.tasks.PoolTasks } {
         assert online { net, mut l, site, seen =>
@@ -178,14 +196,18 @@ test "what a server refused goes out again, and what it may have done does not" 
             let post = page.Request { method: "POST", body: std.bytes.of_str("buy"), ..request(2, "$site/say?refuse=once&body=bought") }
             assert ask(net, mut l, post.clone()).body == "bought"
             assert count(seen) == (3, 1)
+            // All the bytes promised, but a reset instead of END_STREAM.
+            let cut = ask(net, mut l, page.Request { url: "$site/say?noend=1", ..post.clone() })
+            assert cut.failed == "The server broke off (code 8)" && count(seen) == (4, 1)
             let lost = ask(net, mut l, page.Request { url: "$site/say?deaf=1", ..post })
-            assert lost.failed == "The server closed the connection" && count(seen) == (4, 1)
+            assert lost.failed == "The server closed the connection" && count(seen) == (5, 1)
             // The next one gets a connection of its own.
             assert ask(net, mut l, request(3, "$site/say?body=again")).body == "again"
             assert count(seen).1 == 2 && last(seen).contains(" HTTP/1.1")
             // GOAWAY: only a stream above the last one handled can be sent again.
             assert heard(net, say_frames([(7, 0, 0, [0, 0, 0, 0, 0, 0, 0, 0])]), 1, 1).starts_with("||Refused")
             assert heard(net, say_frames([(7, 0, 0, [0, 0, 0, 1, 0, 0, 0, 0])]), 1, 1) == "||Open"
+            assert heard(net, say_frames([(7, 0, 0, [0x7F, 255, 255, 255, 0, 0, 0, 0]), (7, 0, 0, [0, 0, 0, 0, 0, 0, 0, 0])]), 1, 1).starts_with("||Refused")
         }
     }
 }
@@ -266,6 +288,11 @@ test "a change of network leaves a conversation alone unless its own address is 
             assert hear_socket(net, mut l, 8) == "opened " && hear_socket(net, mut l, 8) == "text welcome"
             network.note(net, 150 * SECOND, .Some([a]))
             assert hear_socket(net, mut l, 8) == "closed 1006  false"
+            // Windows says so itself.
+            net.open_socket(1, 9, "${site.replace("http", "ws")}/socket", [])
+            assert hear_socket(net, mut l, 9) == "opened " && hear_socket(net, mut l, 9) == "text welcome"
+            net.woke()
+            assert hear_socket(net, mut l, 9) == "closed 1006  false"
         }
     }
 }
@@ -312,6 +339,9 @@ test "a server that was silent for a while is asked whether it is there, and is 
             // One that waits for something now and then asks by itself.
             let t = bare_traffic(1)
             assert !t.is_lost(SECOND, 30 * SECOND) && t.asked == 0 && !t.is_lost(SECOND, 50 * SECOND) && t.asked == SECOND
+            // A tunnel must not cost us a file that has already begun.
+            t.lanes[0].begun = true
+            assert !t.is_lost(SECOND + ECHO_TIME, 0) && t.is_lost(SECOND + SLOW_ECHO_TIME, 0)
             let Traffic { conn, lanes, .. } = move t
             for l in move lanes { l.release() }
             conn.close()

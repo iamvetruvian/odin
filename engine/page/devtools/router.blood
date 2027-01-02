@@ -292,7 +292,7 @@ fn Page.tools_ask(mut p: Page, id: u32, ask: ToolsAsk) {
         }
         .AreaScreenshot { x, y, w, h } => {
             let shot = Shot { type: "image/png", quality: 1.0, area: [x, y, w, h], most: (16384.0, 16384.0) }
-            match try p.screenshot("", false, true, shot, true) {
+            match try p.screenshot("", false, true, shot) {
                 .Ok(bytes) => {
                     if bytes.len() > MAX_SCREENSHOT_BYTES { p.out.push(.Tools { id, reply: .Err("Screenshot exceeds 16 MiB") }) }
                     else { p.out.push(.Tools { id, reply: .Bytes(move bytes) }) }

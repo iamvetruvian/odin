@@ -29,6 +29,25 @@ priv fn Lab.shows(l: Lab, width: u32, height: u32) -> str {
     std.text.join([match l.picture.pixels[(y * 800 + width / 2).to_u64()] { 0xFFFF_FFFF => "-", 0xFF00_00FF => "blue", c => if c >> 16 & 255 == 255 { "red" } else { "?" } } for y in [0u32, height - 1]], " ")
 }
 
+test "a link to a picture can be used up when the picture opens in a tab" {
+    let address = "https://a.example/one.png?x=1&y=2#here"
+    let file = noisy(40, 30)
+    for interrupted in [false, true] {
+        let l = Lab { p: Page.new(), files: [], holds: true }
+        l.p.hear(.Start { view: LAB_VIEW, seed: [1, 2, 3], picture: .Frames, around: .None }, l.now)
+        l.p.hear(.Open(Opening { url: "https://a.example/go", ..Opening.blank() }), l.now)
+        l.p.hear(.Head(Head { id: 0, url: address.clone(), redirected: true, status: 200, status_text: "OK", headers: [("content-type", "image/png")], visibility: .Basic }), l.now)
+        l.bring_part(0, file[..60])
+        assert l.waiting.is_empty()
+        assert l.eval("var a = document.images[0]; [a.src, a.naturalWidth, a.complete].join()") == "\"$address,40,false\""
+        if interrupted { l.p.hear(.Failed { id: 0, message: "interrupted" }, l.now) } else { l.bring_part(0, file[60..file.len()], true) }
+        l.run(100.0)
+        assert l.waiting.is_empty()
+        assert l.eval("[a.naturalWidth, a.naturalHeight, a.complete, document.readyState].join()") == if interrupted { "\"0,0,true,complete\"" } else { "\"40,30,true,complete\"" }
+        assert (l.picture.pixels[300 * 800 + 400] >> 16 & 255 == 255) == !interrupted
+    }
+}
+
 test "a picture is as large as the head of its file says, and shows what is there of it" {
     // Another thread reads the large one.
     for (width, height, has_hands) in [(40u32, 40u32, false), (400, 300, true)] {
@@ -126,4 +145,18 @@ test "what is there of a picture goes when the rest doesn't come, and isn't for 
     assert l.shows(40, 40) == "red red" && l.eval("[a.naturalWidth, a.width].join()") == "\"0,40\""
     l.bring_part(id, other[other.len() / 2..other.len()], true)
     assert l.shows(80, 20) == "red red" && l.eval("[a.naturalWidth, a.width].join()") == "\"80,80\""
+}
+
+test "a photo is as large as its Exif asks in an element and in what a script draws of that, but not in an ImageBitmap" {
+    let l = lab("<body style='margin: 0'><canvas id=c width=40 height=20></canvas>")
+    // 40 by 20 pixels, blue at the upper left and red elsewhere, of which 144 to the inch make 20 by 10.
+    assert l.eval(r##"(async () => {
+        const x = c.getContext('2d'), at = (a, b) => { const [r, , b2, all] = x.getImageData(a, b, 1, 1).data; return !all ? '-' : r > b2 ? 'red' : 'blue' }
+        x.fillStyle = 'red'; x.fillRect(0, 0, 40, 20); x.fillStyle = 'blue'; x.fillRect(0, 0, 20, 10)
+        const file = await new Promise(f => c.toBlob(f, 'image/jpeg')), i = new Image
+        const exif = Uint8Array.from(atob('/+EAgEV4aWYAAE1NACoAAAAIAAUBEgADAAAAAQABAAABGgAFAAAAAQAAAEoBGwAFAAAAAQAAAFIBKAADAAAAAQACAACHaQAEAAAAAQAAAFoAAAAAAAAAkAAAAAEAAACQAAAAAQACoAIABAAAAAEAAAAUoAMABAAAAAEAAAAKAAAAAA=='), s => s.charCodeAt(0))
+        i.src = URL.createObjectURL(new Blob([file.slice(0, 2), exif, file.slice(2)])); await i.decode(); document.body.append(i)
+        x.clearRect(0, 0, 40, 20); x.drawImage(i, 0, 0); const whole = [at(3, 2), at(16, 2), at(30, 2)]
+        x.clearRect(0, 0, 40, 20); x.drawImage(i, 5, 0, 10, 10, 0, 0, 40, 20); return [i.naturalWidth, i.offsetWidth, i.offsetHeight, (await createImageBitmap(i)).width, ...whole, at(10, 5), at(30, 5)].join(' ')
+    })()"##) == "\"20 20 10 40 blue red - blue red\""
 }

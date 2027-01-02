@@ -36,6 +36,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Shared runner swap setup (used by check, test, and build-dev):
+      # prune unused pre-installed SDKs first, keep an 8192 MB reserve on /mnt,
+      # skip if < 3072 MB remains, cap /mnt/room at 16G, and set vm.swappiness=10.
+      # Prevents OOM kills on ~10-12+ GiB page.Page cohorts and /mnt disk exhaustion (see harness/README.md).
       - run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup || true
           avail_mb=$(df -Pm /mnt | awk 'NR==2{print $4}')
@@ -57,26 +61,43 @@ jobs:
       - run: sh .github/blood.sh
       - run: blood pkg fetch
       - run: blood check
+        shell: bash .github/room.sh {0}
 
   test:
     strategy:
       fail-fast: false
       matrix:
+        # CI sharding rules (see harness/README.md before adding tests or shards):
+        # 1. Never pass non-test production .blood file paths to `blood test` in CI:
+        #    Blood 0.0.26 widens them to sibling *_tests.blood + 1-hop callers across the
+        #    workspace, and warm cache hits lift the 500-test cap (starving 16 GiB runners).
+        #    Use directory targets, pure *_tests.blood file lists, or exact <ns>.<test name>
+        #    targets via Python subprocess.call (as in engine-page-inline).
+        # 2. Keep the 6 engine/page shards disjoint and gap-free across all 67 test-bearing
+        #    files / 1,341 tests (tests-a + tests-b + inline + lab-a + lab-b + devtools).
+        # 3. Use directory targets for all other subsystems (never pass non-test file paths).
+        # 4. Keep BLOOD_JOBS: 1, timeout-minutes: 60, and --timeout 90 on test shards to
+        #    contain peak RAM and absorb ~2x GitHub-hosted runner speed variance.
+        # 5. Validate edits statically with yaml.safe_load, partition checks, and ast.parse.
         chunk:
           - name: engine-page-tests-a
             cmd: 'blood test $(git grep -l ''^test "'' -- engine/page | grep -E ''^engine/page/[a-m][^/]*_tests\.blood$'' | grep -v ''^engine/page/lab_tests\.blood$'') --timeout 90'
           - name: engine-page-tests-b
             cmd: 'blood test $(git grep -l ''^test "'' -- engine/page | grep -E ''^engine/page/[^a-m/][^/]*_tests\.blood$'') --timeout 90'
           - name: engine-page-inline
-            cmd: 'python3 -c ''import re, subprocess; q = chr(34); fs = [f for f in subprocess.check_output(["git", "grep", "-l", "^test " + q, "--", "engine/page"], text=True).splitlines() if not f.startswith("engine/page/devtools/") and not re.match(r"^engine/page/[^/]*_tests\.blood$", f)]; ts = [re.search(r"^namespace\s+(\S+)", t, re.M).group(1) + "." + n for f in fs for t in [open(f).read()] for n in re.findall("^test " + q + "([^" + q + "]+)" + q, t, re.M)]; assert ts; print("Running", len(ts), "inline tests across", len(fs), "files", flush=True); raise SystemExit(subprocess.call(["blood", "test", *ts, "--timeout", "90"]))'''
-          - name: engine-page-lab
-            cmd: 'blood test engine/page/lab_tests.blood --timeout 90'
+            cmd: 'python3 -c ''import re, subprocess; q = chr(34); fs = [f for f in subprocess.check_output(["git", "grep", "-l", "^test " + q, "--", "engine/page"], text=True).splitlines() if not f.startswith("engine/page/devtools/") and not re.match(r"^engine/page/[^/]*_tests\.blood$", f)]; ts = [re.search(r"^namespace\s+(\S+)", t, re.M).group(1) + "." + n for f in fs for t in [open(f, encoding="utf-8").read()] for n in re.findall("^test " + q + "([^" + q + "]+)" + q, t, re.M)]; assert ts; print("Running", len(ts), "inline tests across", len(fs), "files", flush=True); raise SystemExit(subprocess.call(["blood", "test", *ts, "--timeout", "90"]))'''
+          - name: engine-page-lab-a
+            cmd: 'python3 -c ''import re, subprocess; q = chr(34); t = open("engine/page/lab_tests.blood", encoding="utf-8").read(); ns = re.search(r"^namespace\s+(\S+)", t, re.M).group(1); ts = [ns + "." + n for n in re.findall("^test " + q + "([^" + q + "]+)" + q, t, re.M) if "a" <= n[0].lower() <= "m"]; assert ts; print("Running", len(ts), "lab tests (a-m)", flush=True); raise SystemExit(subprocess.call(["blood", "test", *ts, "--timeout", "90"]))'''
+          - name: engine-page-lab-b
+            cmd: 'python3 -c ''import re, subprocess; q = chr(34); t = open("engine/page/lab_tests.blood", encoding="utf-8").read(); ns = re.search(r"^namespace\s+(\S+)", t, re.M).group(1); ts = [ns + "." + n for n in re.findall("^test " + q + "([^" + q + "]+)" + q, t, re.M) if not ("a" <= n[0].lower() <= "m")]; assert ts; print("Running", len(ts), "lab tests (other)", flush=True); raise SystemExit(subprocess.call(["blood", "test", *ts, "--timeout", "90"]))'''
           - name: engine-page-devtools
             cmd: 'blood test engine/page/devtools --timeout 90'
           - name: engine-web-layout
             cmd: 'blood test engine/web engine/layout --timeout 90'
-          - name: engine-css-font-js
-            cmd: 'blood test engine/css engine/font engine/js --timeout 90'
+          - name: engine-css-font
+            cmd: 'blood test engine/css engine/font --timeout 90'
+          - name: engine-js
+            cmd: 'blood test engine/js --timeout 90'
           - name: net-fido
             cmd: 'blood test net fido --timeout 90'
           - name: processes-system-sound
@@ -85,10 +106,16 @@ jobs:
             cmd: 'blood test browser --timeout 90'
           - name: profile-adblock-agent-driver
             cmd: 'blood test profile adblock agent driver --timeout 90'
+          - name: vulkan
+            cmd: 'blood test vulkan --timeout 90'
+          - name: plugin
+            cmd: 'blood test plugin --timeout 90'
           - name: engine-other
-            cmd: 'blood test $(git grep -l ''^test "'' -- engine | grep -vE ''^engine/(page|web|layout|css|font|js)/'') --timeout 90'
-          - name: root-and-ui
-            cmd: 'blood test $(git grep -l ''^test "'' -- ''*.blood'' | grep -vE ''^(engine|net|fido|processes|system|sound|browser|profile|adblock|agent|driver)/'') --timeout 90'
+            cmd: 'blood test engine/audio engine/crypto engine/dom engine/gl engine/html engine/media engine/paint engine/pdf engine/rtc engine/spell engine/url engine/wasm --timeout 90'
+          - name: ui-devtools
+            cmd: 'blood test ui devtools --timeout 90'
+          - name: access-desk-user32-window
+            cmd: 'blood test access desk user32 window --timeout 90'
     name: test (${{ matrix.chunk.name }})
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -99,6 +126,10 @@ jobs:
         with:
           persist-credentials: false
       # The compiler and full page.Page tests can take more than the 16 GB of these machines at one moment.
+      # Shared runner swap setup (used by check, test, and build-dev):
+      # prune unused pre-installed SDKs first, keep an 8192 MB reserve on /mnt,
+      # skip if < 3072 MB remains, cap /mnt/room at 16G, and set vm.swappiness=10.
+      # Prevents OOM kills on ~10-12+ GiB page.Page cohorts and /mnt disk exhaustion (see harness/README.md).
       - run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup || true
           avail_mb=$(df -Pm /mnt | awk 'NR==2{print $4}')
@@ -130,6 +161,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Shared runner swap setup (used by check, test, and build-dev):
+      # prune unused pre-installed SDKs first, keep an 8192 MB reserve on /mnt,
+      # skip if < 3072 MB remains, cap /mnt/room at 16G, and set vm.swappiness=10.
+      # Prevents OOM kills on ~10-12+ GiB page.Page cohorts and /mnt disk exhaustion (see harness/README.md).
       - run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup || true
           avail_mb=$(df -Pm /mnt | awk 'NR==2{print $4}')

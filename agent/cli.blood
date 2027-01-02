@@ -42,6 +42,8 @@ struct Told {
     failed: bool
 }
 
+priv const ADD_HELP: str = "odin plugin add ADDRESS             asks in your open window about a plugin (you/name or a URL)"
+
 fn help() -> str {
     let out = """
         odin, a web browser
@@ -49,12 +51,13 @@ fn help() -> str {
           odin [ADDRESS]...                  opens a window, or tabs in the one that is there
           odin --new-window [ADDRESS]...     opens another one in any case
           odin --private [ADDRESS]...        opens one that keeps nothing
+          $ADD_HELP
           odin COMMAND [then COMMAND]...     uses a page without a window, for agents and scripts
           odin mcp                           the same as MCP tools on stdin and stdout
           odin driver [PORT]                 WebDriver for test suites, on this computer's port 4444
 
-        The first command starts a browser in the background. It ends after 30 minutes without a command,
-        or with "odin quit".
+        The first command starts a browser in the background. It ends when you close its last tab,
+        run "odin quit" or leave it idle for 30 minutes.
 
           --session NAME   another browser of its own (or $$ODIN_SESSION). With a window, commands work in it
           --window         commands go to the tab in front of you in your window, once you allow it there
@@ -87,6 +90,7 @@ fn help() -> str {
 /// `odin help`, or `odin help click fill`, and whether there are such commands.
 fn help_about(names: [str]) -> (str, bool) {
     if names.is_empty() { return (help(), true) }
+    if names == ["plugin"] || names == ["plugin", "add"] { return ("$ADD_HELP\n", true) }
     let lines = [(if spec_of(x) is .Some(k) { "${usage(k)}\n  ${COMMANDS[k].help}\n" } else { "${unknown(x)}\n" }) for x in names]
     (std.text.join(lines, ""), names.all({ x => spec_of(x).is_some() }))
 }
@@ -100,6 +104,15 @@ fn show_help(names: [str]) -> u8 needs { std.sys.Stdio } {
 
 priv fn help_line(left: str, right: str) -> str { "  $left${" ".repeat(46u64.saturating_sub(left.len()))} $right\n" }
 
+/// The address among the words with which a test suite starts a browser.
+priv fn start_in(args: [str]) -> str {
+    if args.find_index({ a => ["http://", "https://", "file://", "data:"].any({ x => a.starts_with(x) }) }) is .Some(i) { args[i].clone() } else { "" }
+}
+
+test "a browser that a suite starts with an address opens it" {
+    assert start_in(["--headless", "https://a.example/b", "--remote-debugging-port=0", "--profile", "/tmp/p"]) == "https://a.example/b" && start_in(["--profile", "/tmp/https://x"]) == ""
+}
+
 /// Runs `args`. The answer is the exit status.
 fn command_line(args: [str]) -> u8 needs { ui.Desk, std.sys.Unix, std.sys.Stdio, std.sys.FsSys, std.tasks.Tasks } {
     let way = Way { session: std.sys.Env.var("ODIN_SESSION") ?? "", view: DEFAULT_VIEW }
@@ -107,7 +120,9 @@ fn command_line(args: [str]) -> u8 needs { ui.Desk, std.sys.Unix, std.sys.Stdio,
     if args.find_index({ a => a.starts_with("--remote-debugging-port") }) is .Some(k) {
         let text = if args[k].contains("=") { args[k].split("=")[1].clone() } else if k + 1 < args.len() { args[k + 1].clone() } else { "" }
         let port = std.num.parse_u64(text) ?? 65536
-        return if port > 65535 { complain("\"$text\" is no port") } else { driver.serve(own_program(), port.to_u16(), .Some(!args.any({ a => a.starts_with("--headless") }))) }
+        // Who signed in there before is still signed in: `userDataDir` of Puppeteer, and `launchPersistentContext` of Playwright.
+        let folder = if args.find_index({ a => a is "--profile" | "-profile" }) is .Some(n) && n + 1 < args.len() { args[n + 1].clone() } else { "" }
+        return if port > 65535 { complain("\"$text\" is no port") } else { driver.serve(own_program(), port.to_u16(), .Some(!args.any({ a => a.starts_with("--headless") })), folder, start_in(args)) }
     }
     // On Windows other programs write a link into a line of words, and one with quotation marks could be more than that. So all of it is one address.
     if args.len() > 1 && args[0] == "--link" { return show_window(mut way, [std.text.join(args[1..].to_vec(), " ")]) }
@@ -147,7 +162,12 @@ fn command_line(args: [str]) -> u8 needs { ui.Desk, std.sys.Unix, std.sys.Stdio,
                     match a {
                         "--session" => way.session = value
                         "--profile" => way.profile = value
-                        "--plugin" => way.plugins.push(std.sys.Fs.resolve(value) ?? value.clone())
+                        "--plugin" => {
+                            let folder = std.sys.Fs.resolve(value) ?? value.clone()
+                            // The browser says it too, but only a window shows that.
+                            if (try plugin_in(folder)) is .Err(e) { let _ = complain(e.why) }
+                            way.plugins.push(move folder)
+                        }
                         _ => if !way.set_size(value) { return complain("A size is WIDTHxHEIGHT, such as 390x844, or 390x844@3 for a screen with three pixels in each, not \"$value\"") }
                     }
                     continue
@@ -169,7 +189,14 @@ fn command_line(args: [str]) -> u8 needs { ui.Desk, std.sys.Unix, std.sys.Stdio,
         let port = if said == "" { driver.PORT.to_u64() } else { std.num.parse_u64(said) ?? 0 }
         return if port == 0 || port > 65535 { complain("A port is a number, such as in \"odin driver 4444\"") } else { driver.serve(own_program(), port.to_u16(), .None) }
     }
-    if words.is_empty() || spec_of(words[0]).is_none() && read_address(words[0]).is_some() { return show_window(mut way, words) }
+    if !words.is_empty() && words[0] == "plugin" {
+        let step = way.plugin_step(words) catch { Wrong { why } => return complain(why) }
+        let ok = false
+        let _ = run_in_session(way, [step.clone()], false, { _, t => ok = show_told(step, t, way.json, 0, false, mut []); ok }) catch { Wrong { why } => return complain(why) }
+        return if ok { 0 } else { 1 }
+    }
+    // Whoever writes a plugin stands beside its folder, which often has the name of its command.
+    if words.is_empty() || spec_of(words[0]).is_none() && read_address(words[0]).is_some() && !way.plugins.any({ p => has_command(p, words[0]) }) { return show_window(mut way, words) }
     if way.new_window { return complain("--new-window is for addresses. \"new\" opens a tab in a session") }
     if way.private { return complain("--private is for windows. Without one, only what has a --profile is kept") }
     if words == ["quit"] { return quit(way, false) }
@@ -187,12 +214,13 @@ fn command_line(args: [str]) -> u8 needs { ui.Desk, std.sys.Unix, std.sys.Stdio,
     if resizes { steps.insert(0, way.resize()) ?? () }
     let said: Vec<(str, str)> = []
     let r = try {
-        if way.once && !way.window { run_once(way, steps, { i, t => ok = show_told(steps[i], t, way.json, steps.len() - i - 1, many, mut said) && ok })? }
+        if way.once && !way.window { run_once(way, steps, { i, t => ok = show_told(steps[i], t, way.json, steps.len() - i - 1, many, mut said); ok })? }
         else {
             let _ = run_in_session(way, steps, false, { i, t =>
                 // Whoever gave the size knows it, but not what happened since the last answer.
                 let news = if resizes && i == 0 && !t.failed { t.text[t.text.find("\n") ?? t.text.len()..].trim().clone() } else { t.text.clone() }
-                if news != "" || !resizes || i > 0 { ok = show_told(steps[i], Told { text: news, data: t.data.clone(), failed: t.failed }, way.json, steps.len() - i - 1, many, mut said) && ok }
+                if news != "" || !resizes || i > 0 || t.failed { ok = show_told(steps[i], Told { text: news, data: t.data.clone(), failed: t.failed }, way.json, steps.len() - i - 1, many, mut said) }
+                ok
             })?
         }
     }
@@ -201,10 +229,18 @@ fn command_line(args: [str]) -> u8 needs { ui.Desk, std.sys.Unix, std.sys.Stdio,
     if ok { 0 } else { 1 }
 }
 
+/// Only a window can ask. A program that runs this command can answer at the terminal.
+priv fn Way.plugin_step(mut w: Way, words: [str]) -> Step fails { Wrong } {
+    if w.once || w.private || w.is_guest || w.behind || w.new_window { fail Wrong { why: "Adding a plugin needs a regular window that is already open" } }
+    if words.len() != 3 || words[1] != "add" || PluginSource.read(words[2]).is_none() { fail Wrong { why: "Behind \"odin plugin add\" comes you/name or the address of its plugin.json. For a folder use --plugin DIR" } }
+    w.window = true
+    Step { name: ADD_PLUGIN, params: words[2].clone() }
+}
+
 /// Ends the browser of a session. `many`: other commands were in front of this one.
 priv fn quit(way: Way, many: bool) -> u8 needs { ui.Desk, std.sys.Unix, std.sys.Stdio, std.sys.FsSys, std.tasks.Tasks } {
     if way.window && !way.behind { return complain("Only the user closes their window") }
-    let was_there = run_in_session(way, [], true, { _, _ => () }) catch { Wrong { why } => return complain(why) }
+    let was_there = run_in_session(way, [], true, { _, _ => true }) catch { Wrong { why } => return complain(why) }
     let _ = show_told(Step { name: "quit", params: "" }, Told { text: if way.behind { "The tabs behind the window are closed." } else if was_there { "The browser has ended." } else { "No browser was running." }, data: [], failed: false }, way.json, 0, many, mut [])
     0
 }
@@ -224,6 +260,7 @@ priv fn is_for_browser(words: [str], option: str) -> bool {
 
 /// How the last command in a line goes.
 priv fn usage_of(words: [str]) -> str {
+    if !words.is_empty() && words[0] == "plugin" { return ADD_HELP.clone() }
     let name = last_command(words)
     if spec_of(name) is .Some(i) { "${usage(i)}  ${COMMANDS[i].help}" } else { unknown(name) }
 }
@@ -252,7 +289,10 @@ priv fn show_window(mut way: Way, words: [str]) -> u8 needs { ui.Desk, std.sys.U
     // The one that has the profile may be about to begin or to end, or too busy to hear us.
     let until = std.sys.Clock.now() + PATIENCE
     while !way.private && held.is_none() {
-        if handed == .Over { return 0 }
+        if handed == .Over {
+            if !way.plugins.is_empty() { let _ = complain("A browser that runs already has the address now. It takes a plugin from a folder only when it starts: close it first, or say \"--session try\" for one of its own") }
+            return 0
+        }
         if handed == .InVain || std.sys.Clock.now() > until { return is_busy(way.profile) }
         held = hold_profile(way.profile, 0)
         if held.is_some() { break }
@@ -337,32 +377,33 @@ priv fn Step.find_files(mut s: Step, here: str) {
 priv fn show_told(s: Step, t: Told, json: bool, left: u64, many: bool, mut said: Vec<(str, str)>) -> bool needs { std.sys.Stdio, std.sys.Fs } {
     // What programs read is there in full.
     if json { said = [] }
-    let text = s.answer(t.text, t.failed, left, mut said)
-    if !t.data.is_empty() {
+    let failed = t.failed
+    let text = if t.data.is_empty() { s.answer(t.text, failed, left, mut said) } else {
         let saved = try std.sys.Fs.write(s.file, t.data)
-        let note = if saved is .Err(e) { "! Could not write ${s.file}: ${e.kind.message()}" } else { "= Saved ${s.file}" }
-        text = if text == "" { note } else { "$note\n$text" }
+        let note = if saved is .Err(e) { failed = true; "! Could not write ${s.file}: ${e.kind.message()}" } else { "= Saved ${s.file}" }
+        s.answer(if t.text == "" { note } else { "$note\n${t.text}" }, failed, left, mut said)
     }
     if json {
-        std.sys.Stdio.write_out("{\"command\":${quoted(s.name)},\"ok\":${!t.failed},\"text\":${quoted(text)}}\n") ?? ()
-        return !t.failed
+        std.sys.Stdio.write_out("{\"command\":${quoted(s.name)},\"ok\":${!failed},\"text\":${quoted(text)}}\n") ?? ()
+    } else {
+        if many { std.sys.Stdio.write_out("> ${s.title()}\n") ?? () }
+        std.sys.Stdio.write_out("$text\n${if many { "\n" } else { "" }}") ?? ()
     }
-    if many { std.sys.Stdio.write_out("> ${s.title()}\n") ?? () }
-    std.sys.Stdio.write_out("$text\n${if many { "\n" } else { "" }}") ?? ()
-    !t.failed
+    !failed
 }
 
 /// Runs the steps in a browser of this process.
-priv fn run_once(way: Way, steps: Vec<Step>, tell: (u64, Told) -> ()) needs { Machine, std.tasks.Tasks } fails { Wrong } {
+priv fn run_once(way: Way, steps: Vec<Step>, tell: (u64, Told) -> bool) needs { Machine, std.tasks.Tasks } fails { Wrong } {
     let options = way.options()
     let _ = with_browser(move options, { mut b =>
+        while b.plugins_due != std.u64.MAX { let _ = b.wait([], .None) }
         let s = Script { steps: steps.clone() }
         let more = s.begin(mut b)
         while more {
             for n in b.wait([], .None) {
                 let .Answer(a) = n else { continue }
                 if a.id != s.run { continue }
-                tell(s.at, Told { text: a.text.clone(), data: a.data.clone(), failed: a.failed })
+                if !tell(s.at, Told { text: a.text.clone(), data: a.data.clone(), failed: a.failed }) { return }
                 s.at += 1
                 more = !a.failed && s.begin(mut b)
             }
@@ -443,4 +484,37 @@ test "help is one text, for all commands or for some" {
     assert help_about([]) == (help(), true) && help_about(["wait"]).0.starts_with("wait [FOR] [TIMEOUT]\n  Tells what is new")
     let (text, ok) = help_about(["back", "clik"])
     assert !ok && text == "back\n  Goes back in the history\nThere is no command \"clik\". Did you mean \"click\"? \"help\" lists them.\n"
+}
+
+test "plugin add is a question for an open window, not a series of commands" {
+    let way = Way { session: "mine", view: DEFAULT_VIEW }
+    let words = ["plugin", "add", "you/keys"]
+    assert usage_of(words).contains("you/name") && help().contains("odin plugin add")
+    let s = way.plugin_step(words)?
+    assert way.session_name() == "window-default" && s.name == "plugin add" && s.params == "you/keys" && spec_of(s.name).is_none()
+    way.profile = "work"
+    assert (try way.plugin_step(["plugin", "add", "https://a.example/plugin.json"])).is_ok() && way.session_name() == "window-work"
+    for bad in ["./mine", "file:///x/plugin.json", "http://a.example/plugin.json", "--yes"] { assert (try way.plugin_step(["plugin", "add", bad.clone()])).is_err() }
+    assert (try way.plugin_step(["plugin"])).is_err() && (try way.plugin_step(["plugin", "remove", "you/keys"])).is_err() && (try way.plugin_step(["plugin", "add"])).is_err() && (try way.plugin_step(["plugin", "add", "you/keys", "then", "quit"])).is_err()
+    for w in [Way { once: true, ..way.clone() }, Way { private: true, ..way.clone() }, Way { behind: true, ..way.clone() }, Way { new_window: true, ..way.clone() }] {
+        let w = w.clone()
+        assert (try w.plugin_step(words)).is_err()
+    }
+}
+
+test "the command fails when it cannot save a PDF or a screenshot" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        for (command, file) in [("pdf", "page.pdf"), ("screenshot", "page.png")] {
+            let step = Step { name: command.clone(), params: "{}", file: "/missing/$file" }
+            let t = Told { text: "", data: [1], failed: false }
+            assert !show_told(step, t, true, 1, true, mut [])
+            let line = std.sys.Stdio.Capture.stdout_text()?
+            assert line.contains("\"ok\":false") && line.contains("Could not write /missing/$file") && line.contains("1 more step was not run")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Fs.make_dir_all("/missing")?
+            assert show_told(step, t, false, 1, true, mut []) && std.sys.Fs.read(step.file)? == [1]
+            std.sys.Fs.remove_tree("/missing")?
+            std.sys.Stdio.Capture.clear_stdout()
+        }
+    }
 }

@@ -188,6 +188,7 @@ priv fn Cascade.gained(mut k: Cascade, mut c: Css, d: dom.Dom, n: dom.NodeId, ps
     if rank >> ATTRIBUTE & 1 == 1 && b.sheet == ATTRS {
         // What isn't valid in there is only in its text.
         let (s, text) = (Sheet.new(c.base), k.sheets[ATTRS].texts[b.text].clone())
+        x.quirks = x.quirks || b.phases & BARE != 0
         let own = x.read_decls(mut c, mut s, text)
         let (decls, claims) = s.claims_in(mut c, mut x, 0, span(0, s.tokens.len()), own, (0, text.len()))
         let pr = plain_rank(rank)
@@ -208,10 +209,7 @@ priv fn Cascade.gained(mut k: Cascade, mut c: Css, d: dom.Dom, n: dom.NodeId, ps
 }
 
 /// The rank that the declarations of the same block have which aren't important.
-priv fn plain_rank(r: u64) -> u64 {
-    if r >> LEVEL < PAGE_IMPORTANT { return r }
-    (r ^ (7 << TREE | LAYER_MASK << LAYER)) & ~(7 << LEVEL) | (if r >> LEVEL == BROWSER_IMPORTANT { BROWSER } else { PAGE }) << LEVEL
-}
+priv fn plain_rank(r: u64) -> u64 { if r >> LEVEL < PAGE_IMPORTANT { r } else { important_rank(r) } }
 
 /// What the attributes of `n` say, as declarations.
 priv fn Cascade.hinted(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fonts, n: dom.NodeId) -> Vec<(Prop, str)> {

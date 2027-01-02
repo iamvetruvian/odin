@@ -207,7 +207,7 @@ pub fn Page.sample_eyedropper(mut p: Page, x: f32, y: f32) -> EyedropperPatch {
     let vx = seen.x + x * inv
     let vy = seen.y + y * inv
     let crop = paint.Canvas.new(16, 16)
-    p.draw(mut crop, vx - 8.0 * inv, vy - 8.0 * inv, zoomed, false, true, [], .None, false, false)
+    p.draw(mut crop, vx - 8.0 * inv, vy - 8.0 * inv, zoomed, false, true, [], .None, false, .Both, false)
     let grid: Vec<u8> = Vec.with_capacity(9 * 9 * 4)
     let center: u32 = 0x0000_00FF
     for dy in 4..13u32 {

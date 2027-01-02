@@ -37,6 +37,40 @@ test "a frame without an address has a page of its own, and its parent can reach
     ]) == ""
 }
 
+/// How many pieces of memory a page with a frame takes to do something 500 times. To change places with that each time takes several more.
+priv fn Lab.pieces(mut l: Lab, each: str) -> u64 {
+    let before = std.perf.heap_allocs()
+    assert l.eval("(() => { const own = f.contentWindow.Object.getOwnPropertyDescriptor, o = { a: 1 }, m = new MutationObserver(() => 0); m.observe(document, { childList: true }); for (let i = 0; i < 500; i++) { $each } return 1 })()") == "1"
+    std.perf.heap_allocs() - before
+}
+
+test "a page and its frame don't change places for what needs only one of them" {
+    let l = lab("<iframe id=f srcdoc='<b>in</b>'></iframe>")
+    l.is_near = true
+    l.run(1000.0)
+    // A builtin of the frame, also right after the script made code from a text, and an observer that watches nothing in there.
+    let own = l.pieces("own(o, 'a')")
+    for first in ["(0, eval)('1')", "eval('1')", "new Function('return 1')()", "import('data:text/javascript,1')"] { assert l.pieces("$first; own(o, 'a')") < l.pieces(first) + own + 500 }
+    assert l.pieces("m.takeRecords()") < own + 500
+}
+
+test "a select and a table take what the document of a frame made, as in the windows of CKEditor" {
+    let l = lab("<iframe id=f></iframe><select id=s><option>1<option>2</select><table id=t><tr><td>1</table>")
+    l.is_near = true
+    l.run(1000.0)
+    assert l.checks([
+        ("var d = f.contentDocument, make = (x, text) => { const e = d.createElement(x); e.textContent = text; return e }, at = () => [...s.options].map(o => o.text + (o.ownerDocument === document ? '' : '!')).join('|'); s.add(make('option', 'a'), null); at()", "1|2|a"),
+        ("s.add(make('option', 'b'), 0); s.options.add(make('option', 'c'), s.options[1]); s.add(make('option', 'd')); at()", "b|c|1|2|a|d"),
+        ("s.options[0] = make('option', 'e'); s[1] = make('option', 'f'); s.options[s.length] = new f.contentWindow.Option('g'); at()", "e|f|1|2|a|d|g"),
+        ("const g = make('optgroup', ''); s.add(g); [s.lastChild === g, g.ownerDocument === document].join()", "true,true"),
+        ("d.body.innerHTML = '<select><option>x</select>'; const o = d.querySelector('select'); o.add(s.options[0]); o.options[2] = s.options[0]; [[...o.options].map(o => o.text), o.lastChild.ownerDocument === d, at()].join()", "x,e,f,true,1|2|a|d|g"),
+        ("t.caption = make('caption', 'c'); t.tFoot = make('tfoot', ''); t.tHead = make('thead', ''); [...t.children].map(x => x.localName + (x.ownerDocument === document)).join()", "captiontrue,theadtrue,tbodytrue,tfoottrue"),
+        // Nothing else comes over.
+        ("const b = make('b', 'x'); d.body.append(b); const no = [() => s.add(b), () => { s.options[0] = b }, () => { t.caption = b }].map(x => { try { x(); return 'took it' } catch (e) { return e.name } }); [no, b.ownerDocument === d, b.isConnected].join()", "TypeError,TypeError,TypeError,true,true"),
+        ("[new XMLSerializer().serializeToString(b), new XMLSerializer().serializeToString(d).startsWith('<html')].join()", "<b xmlns=\\\"http://www.w3.org/1999/xhtml\\\">x</b>,true"),
+    ]) == ""
+}
+
 test "a document that a script closes is complete at once, and another one starts over, as in Chrome" {
     let l = lab("<script>var heard = [], make = () => { const x = document.createElement('iframe'); document.body.append(x); return x }, listen = x => { const w = x.contentWindow, d = w.document; w.onload = () => heard.push('load'); for (const t of ['readystatechange', 'DOMContentLoaded']) d.addEventListener(t, () => heard.push(t + ' ' + d.readyState)); return d }</script>")
     l.is_near = true
@@ -45,6 +79,8 @@ test "a document that a script closes is complete at once, and another one start
         ("var x = make(), d = x.contentDocument; d.open(); listen(x).write('<p>a<script>parent.heard.push(document.currentScript.id)</' + 'script><i>b'); heard.push(d.readyState); d.close(); [heard, d.readyState, d.body.innerText].join()", ",loading,readystatechange interactive,DOMContentLoaded interactive,readystatechange complete,load,complete,ab"),
         // Whoever listened to the old document hears nothing of the new one.
         ("heard = []; for (let i = 0; i < 3; i++) { d.open(); d.write('<p>' + i); d.close() } [d.body.innerHTML, heard].join()", "<p>2</p>,"),
+        ("heard = []; x = make(); x.onload = () => heard.push('around'); d = x.contentDocument; d.write('<p>q'); d.close(); heard.push('closed'); x.addEventListener('load', () => heard.push('late')); heard.join()", "around,closed"),
+        ("d.open(); d.write('<p>r'); d.close(); heard.join()", "around,closed,around,late"),
         ("d.write('<i>x'); d.write('<i>y'); const a = d.body.innerHTML; d.open(); d.write('<i>z'); [a, d.body.innerHTML, d.readyState].join()", "<i>x<i>y</i></i>,<i>z</i>,loading"),
         // It waits for a script that has to come.
         ("d = make().contentDocument; d.write('<script src=/none.js></' + 'script><p>c'); d.close(); d.readyState + d.body", "loadingnull"), ("d.readyState + d.body.innerHTML", "complete<p>c</p>"),
@@ -105,6 +141,27 @@ test "a frame whose document is written anew while its load event is under way d
     ]) == ""
 }
 
+test "what a script writes into a new frame says load, whatever waits in the page around it" {
+    // The answers are those of Chrome: .work/exp/tools/px-page/js/px-writeload.js.
+    let page = """
+        <script>
+        var said = []; const say = (t) => said.push(t), write = (f, text = 'new') => { const d = f.contentDocument; d.open(); d.write(text); d.close() }
+        const put = (then, first) => { said = []; const f = document.createElement('iframe'); if (first) f.onload = () => { say('load'); first(f) }; document.body.append(f); f.onload ??= () => say('load'); then(f); say('end') }
+        const job = (run) => Promise.resolve().then(() => { say('job'); run?.() }), once = (run) => { let n = 0; return (f) => { if (!n++) run(f) } }</script>
+        """
+    let l = lab_of([("https://a.example/", page)], Opening.blank())
+    l.is_near = true
+    l.run(1000.0)
+    assert l.checks([
+        ("put(write); 'plain'", "plain"), ("said.join(' ')", "load end"), ("job(); put(write); 'a promise waits'", "a promise waits"), ("said.join(' ')", "load end job"),
+        ("job(); put((f) => { write(f); write(f) }); 'twice'", "twice"), ("said.join(' ')", "load load end job"),
+        ("put(() => {}, once((f) => job(() => write(f)))); 'in a job of its first'", "in a job of its first"), ("said.join(' ')", "load end job load"),
+        ("put(() => {}, once((f) => write(f))); 'in its first'", "in its first"), ("said.join(' ')", "load end"),
+        ("put((f) => write(f, '<script>addEventListener(`pageshow`, () => Promise.resolve().then(() => { document.open(); document.write(`again`); document.close() }))</' + 'script>')); 'by itself'", "by itself"), ("said.join(' ')", "load end load"),
+        ("new MutationObserver(() => {}).observe(document, { childList: true, subtree: true }); put(write); 'it watches itself'", "it watches itself"), ("said.join(' ')", "load end"),
+    ]) == ""
+}
+
 test "all pages of a process make their frames together, step by step, from the outside in" {
     // The input gets the focus in the first frame, and what that does to another page still belongs to it.
     let first = lab("<script>var heard = [], go = () => { f.contentWindow.onresize = () => heard.push('resize'); requestAnimationFrame(() => { heard.push('frame'); requestAnimationFrame(() => heard.push('next')) }); f.style.width = '600px'; f.contentDocument.body.offsetWidth; heard.push('focus') }</script><iframe id=f></iframe><input autofocus onfocus='go()'>")
@@ -135,6 +192,9 @@ test "each window hears of the errors and rejections of its own scripts, whichev
         ("heard = []; f.contentWindow.eval('queueMicrotask(parent.eval(`() => { throw 4 }`)); Promise.resolve().then(() => { throw 5 })'); Promise.reject(6); 'later'", "later"), ("heard.sort().join()", "inner 5,outer 6,outer Uncaught 4"),
         ("heard = []; f.contentWindow.setTimeout(() => { Promise.reject(7); f.contentWindow.Promise.reject(8) }); 'later'", "later"), ("heard.sort().join()", "inner 8,outer 7"),
         ("heard = []; const d = f.contentDocument, s = d.createElement('script'); s.type = 'module'; s.text = 'throw 9'; d.body.append(s); 'later'", "later"), ("heard.join()", "inner Uncaught 9"),
+        // What is thrown without being an error says it in its own words. The last one has none.
+        ("heard = []; const own = Object.assign(Object.create(new Error()), { name: 'Own', message: 'words' }); for (const x of [own, { toString: () => 'text' }, {}, [1, 2], Object.create(null)]) setTimeout(() => { throw x }); 'later'", "later"),
+        ("heard.join('|')", "outer Uncaught Own: words|outer Uncaught text|outer Uncaught [object Object]|outer Uncaught 1,2|outer Uncaught #<Object>"),
     ]) == ""
 }
 
@@ -146,6 +206,22 @@ test "what a frame imports belongs to it, whoever calls the script that does" {
     l.is_near = true
     l.run(1000.0)
     assert l.checks([("f.contentWindow.get('./x.js').then(m => { heard = m.here + ' ' + m.there }, e => { heard = e.message }); 'later'", "later"), ("heard", "https://a.example/in/page.html https://a.example/in/y.js")]) == ""
+}
+
+test "an address goes by the page of the script that gives it, whichever page settled the promise that the script waited for" {
+    let l = lab_of([
+        ("https://a.example/", "<iframe id=f src=/in/page.html></iframe><script>var heard, go, wait = () => new Promise(r => { go = r }), here = () => { const d = document.body.appendChild(document.createElement('iframe')).contentDocument; d.open(); return d.URL }</script>"),
+        ("https://a.example/in/page.html", "<script>var here = parent.here, own = () => here()</script>"),
+    ], Opening.blank())
+    l.is_near = true
+    l.run(1000.0)
+    let inner = "f.contentWindow"
+    for (script, want) in [
+        ("wait().then(() => { heard = here() }); $inner.setTimeout(go)", ""), ("(async () => { await wait(); heard = here() })(); $inner.setTimeout(go)", ""), ("$inner.setTimeout(() => { heard = $inner.own() })", ""),
+        // A listener is called by nobody but the browser, also when a script of another page sends the event.
+        ("$inner.eval('onping = 0; addEventListener(`ping`, () => { parent.heard = own() })'); $inner.dispatchEvent(new Event('ping'))", "in/page.html"),
+        ("$inner.eval('Promise.resolve().then(() => { parent.heard = own() })')", "in/page.html"),
+    ] { assert l.checks([("heard = 0; $script; 'later'", "later"), ("heard", "https://a.example/$want")]) == "" }
 }
 
 test "a script that was in the empty page of a frame can still import something once the document of the frame is there" {
@@ -168,6 +244,8 @@ test "a frame that goes to an empty page, or to another place in the document, l
         ("heard = []; f.src = '/in.html'; ''", ""), ("heard.join('|')", "<p>in</p>"), ("heard = []; f.src = ''; '' + heard.length", "0"), ("heard.join('|') + heard.length", "1"),
         // Only a script stays where it is.
         ("heard = []; f.contentDocument.body.innerHTML = 'c'; f.src = 'javascript:void(document.body.append(1))'; ''", ""), ("text()", "c1"),
+        // One that is gone by then hears of nothing.
+        ("heard = []; f.src = 'about:blank'; f.remove(); ''", ""), ("'' + heard.length", "0"),
     ]) == ""
 }
 
@@ -278,6 +356,15 @@ test "an observer hears whether something lies over what it looks at, also outsi
     assert l.eval("try { new IntersectionObserver(() => {}, { trackVisibility: true }) } catch (e) { e.name }") == "\"NotSupportedError\""
 }
 
+test "text covers what it lies over, and not what stands beside it in the line" {
+    let l = played("<style>body { font: 16px/24px sans-serif } p { margin: 0; height: 26px } button { height: 22px }</style><p id=a>Hi <button>one</button> <input value=mine></p><p id=b>Hi <i>text</i> <button>two</button></p>
+        <p id=c><a href=#x>a link</a><button>four</button><a href=#x>another</a></p><p id=d><button style='margin-right: -60px'>five</button>words that lie over it</p><p id=e><button>six</button> <b style='text-shadow: -60px 0 red'>shadow over it</b></p>
+        <p id=f style='line-height: 6px'>close <button>nine</button><br>lines with words that go on for long enough</p><p id=g><i style='margin-right: -40px'>twelve</i>over</p><p id=h><button>x</button><span style='visibility: hidden; margin-left: -20px'>hidden</span></p>")
+    let _ = l.eval("const told = {}, io = new IntersectionObserver(all => { for (const x of all) told[x.target.closest('p').id] = x.isVisible }, { trackVisibility: true, delay: 100 }); for (const p of document.querySelectorAll('p')) io.observe(p.querySelector('button, i')); 1")
+    l.run(500.0)
+    assert l.eval("Object.values(told).join()") == "\"true,true,true,false,false,false,false,true\""
+}
+
 test "a frame that lives with the page around it doesn't stop because nobody saw it before it moved in" {
     let l = lab("<iframe id=f srcdoc=x></iframe>")
     l.is_near = true
@@ -298,6 +385,18 @@ test "a page that goes elsewhere by itself has loaded before that" {
     l.is_near = true
     l.run(1000.0)
     assert l.eval("heard.join()") == "\"#here\"" && l.said.any({ x => x.starts_with("GET https://a.example/in.html") })
+}
+
+test "where a page goes by itself is all that it says, but for the sign of a quote that begins it" {
+    let ways = [
+        ("0;url=/a?b=", "/a?b="), ("0; url=/a?'\"", "/a?%27%22"), ("0;url='/a?b'c", "/a?b"), ("0;url=\"/a?b", "/a?b"), ("0;/a?b;", "/a?b;"), ("0 URL = /a?b", "/a?b"), ("0,url=/a,", "/a,"), ("0;\"/a\"", "/a"),
+        ("0url=/a", ""), ("0/a", ""), ("0", "/"),
+    ]
+    for (content, want) in ways {
+        let l = lab("<meta http-equiv=refresh content='${content.replace("'", "&#39;")}'>")
+        l.run(1000.0)
+        assert [x.clone() for x in l.said if x.starts_with("GET https://a.example/")] == (if want == "" { [] } else { ["GET https://a.example$want"] })
+    }
 }
 
 test "what frames do between two scripts of the page around them sees neither of these at work" {
@@ -385,6 +484,21 @@ test "a frame whose first address brings no document has the empty page, which s
     }
 }
 
+test "scripts go on with the document of a frame that is somewhere else by now" {
+    let l = lab_of([("https://a.example/", "<body><script>const f = document.createElement('iframe'); f.src = '/never'; document.body.append(f); const d = f.contentDocument, w = f.contentWindow</script>")], Opening.blank())
+    l.is_near = true
+    l.run(500.0)
+    l.p.hear(.ChildLoaded(l.p.children.all[0].id), l.now)
+    l.run(100.0)
+    // Each of them needs a built-in script that didn't run there before.
+    assert l.checks([
+        ("[d.styleSheets.length, d.adoptedStyleSheets.length, d.fonts.size, d.execCommand('bold'), d.queryCommandState('bold'), d.pictureInPictureElement, d.body.tagName].join()", "0,0,0,false,false,,BODY"),
+        // Its window is that of the other website all the same.
+        ("(() => { try { return w.document + '' } catch (e) { return e.name } })()", "SecurityError"),
+        ("(() => { try { return d.createElement('p').constructor.constructor('return globalThis')().document + '' } catch (e) { return e.name } })()", "SecurityError"),
+    ]) == ""
+}
+
 test "a form sent to a new frame gets there before the empty page tells its listeners it has loaded" {
     let l = lab_of([("https://a.example/", r##"<button id=b>Send</button><form id=o action=/reply method=post></form>
         <script>
@@ -414,6 +528,36 @@ test "all windows of a tab know at once how long its history is, and going elsew
         // Nobody comes back to an empty page.
         ("heard = []; g.contentWindow.history.pushState(1, ''); heard.push(history.length); history.pushState(1, ''); heard.push(history.length, g.contentWindow.history.length); heard.join()", "2,3,3"),
     ]) == ""
+}
+
+test "whoever goes to the same address again while it is on its way doesn't start anew, unless a form does or it was called off" {
+    let l = lab("<form id=f action=/next></form>")
+    l.run(100.0)
+    for (does, want) in [("location.href = '/next'", 1u64), ("location.href = '/next'", 1), ("location.assign('/next')", 1), ("f.submit()", 2), ("location.href = '/other'; location.href = '/next'", 3)] {
+        let _ = l.eval(does)
+        l.run(100.0)
+        assert "$does ${l.said.count({ x => x.starts_with("GET https://a.example/next") })}" == "$does $want"
+    }
+    l.p.hear(.Stay, l.now)
+    let _ = l.eval("location.href = '/next'")
+    l.run(100.0)
+    assert l.said.count({ x => x.starts_with("GET https://a.example/next") }) == 4
+}
+
+test "a frame that leads on while it loads, or that is led on in its `load`, leaves no entry behind, whoever clicked before that" {
+    let l = lab_of([
+        ("https://a.example/", "<button id=b onclick=\"f.src = '/leads.html'\">go</button><iframe id=f src=/one.html></iframe>"),
+        ("https://a.example/one.html", "1"), ("https://a.example/one.html?", "1"), ("https://a.example/two.html", "2"), ("https://a.example/three.html", "3"), ("https://a.example/leads.html", "<script>location.href = '/there.html'</script>"),
+    ], Opening.blank())
+    l.is_near = true
+    l.run(1000.0)
+    for does in ["f.onload = () => { f.onload = null; f.src = '/two.html' }; f.src = '/one.html?'", "f.src = '/three.html'"] {
+        let _ = l.eval(does)
+        l.run(500.0)
+    }
+    let _ = l.click("#b")
+    l.run(500.0)
+    assert l.replaced == ["https://a.example/two.html", "https://a.example/there.html"]
 }
 
 test "where a frame goes in the empty page before its first document stays between them" {
@@ -551,6 +695,17 @@ test "the mouse in a frame knows its place on the screen, and only pointer event
     assert l.eval("[new MouseEvent('x', { clientX: 1.7, clientY: -1.5, movementX: 3.7 }), new PointerEvent('x', { clientX: 1.7, clientY: -1.5 }), new PointerEvent('click', { clientX: 1.7, clientY: -1.5 })].map(e => [e.clientX, e.y, e.movementX].join(' ')).join()") == "\"1 -2 3,1.7 -1.5 0,1 -2 0\""
 }
 
+test "the mouse knows its place on the screen beside and below our bars, however large the page is shown" {
+    let page = "<body style='margin: 0; height: 900px'><script>var heard = []; onmousemove = e => heard.push([e.clientX, e.screenX, e.screenY, e.movementX].join(' '))</script>"
+    let l = lab_of([("https://a.example/", page)], Opening.blank(), View { inset_x: 20.0, inset_y: 80.0, left: 5.0, scale: 2.0, zoom: 2.0, ..LAB_VIEW })
+    l.run(100.0)
+    for x in [100.0f32, 110.0] {
+        l.p.hear(.Mouse(Mouse { kind: .Move, x, y: 50.0, button: 0, buttons: 0, clicks: 0, mods: 0 }), l.now)
+        l.run(100.0)
+    }
+    assert l.eval("heard.join()") == "\"100 225 180 0,110 245 180 20\""
+}
+
 test "object and embed are as large as the drawing in them" {
     let l = lab_with([
         ("https://a.example/", "<!doctype html><body style='margin: 0'><object id=a data=/a.svg></object><object id=b data=/a.svg width=100></object><embed id=c src=/a.svg>"
@@ -565,6 +720,11 @@ test "object and embed are as large as the drawing in them" {
         ("[b, d].map(x => { const r = x.contentDocument.documentElement.getBoundingClientRect(); return r.width + 'x' + r.height }).join(' ')", "100x20 300x60"),
         ("a.data = '/in.html'; b.width = 50; 'later'", "later"),
         ("sizes()", "300x150 50x10 300x60 300x150 800x200 300x150"),
+        // A script makes it another size, as the slides of Inkscape do.
+        ("var root = e.contentDocument.documentElement; root.setAttribute('width', 120); root.setAttribute('height', 30); 'later'", "later"),
+        ("sizes()", "300x150 50x10 300x60 300x150 120x30 300x150"),
+        ("root.setAttribute('width', '100%'); root.setAttribute('height', '100%'); root.setAttribute('viewBox', '0 0 200 100'); 'later'", "later"),
+        ("sizes()", "300x150 50x10 300x60 300x150 800x400 300x150"),
     ]) == ""
 }
 
@@ -591,6 +751,68 @@ test "the words of a sandbox can stand on lines of their own" {
     l.is_near = true
     l.run(1000.0)
     assert l.checks([("[f.contentDocument?.URL, g.contentDocument].join()", "about:blank,")]) == ""
+}
+
+test "a sandbox is what it was when the document in it was asked for" {
+    let l = lab("<body>")
+    l.is_near = true
+    let _ = l.eval("var look = f => { try { return typeof f.contentWindow.Array } catch (e) { return e.name } }, put = (then, props) => { const f = Object.assign(document.createElement('iframe'), props); document.body.append(f); then === null ? f.removeAttribute('sandbox') : f.sandbox = then; return f }; 0")
+    let want = "\"function,function,function,SecurityError\""
+    assert l.eval("var all = [put('', {}), put('allow-scripts', { src: 'about:blank' }), put('', { srcdoc: '<p>x' }), put(null, { sandbox: '' })]; all.map(look).join()") == want
+    l.run(1000.0)
+    assert l.eval("all.map(look).join()") == want
+    // What it says now is for the next one.
+    let _ = l.eval("for (const f of all) f.src = 'about:blank?2'; all[2].removeAttribute('srcdoc'); 0")
+    l.run(1000.0)
+    assert l.eval("all.map(look).join()") == "\"SecurityError,SecurityError,SecurityError,function\""
+    // The browser hears of it before the frame goes anywhere by itself, within one script, too.
+    l.said = []
+    let _ = l.eval("const go = (f, to) => f.contentWindow.location.replace('https://b.example/' + to), late = put('allow-scripts', {}), seen = put('', {}); go(late, 'one'); look(seen); seen.sandbox = 'allow-forms'; go(seen, 'two'); 0")
+    let heard = [if x.starts_with("sandbox") { x.split(": ")[1].clone() } else { x.split(" ")[1].clone() } for x in l.said if x.starts_with("sandbox") || x.starts_with("GET https://b.example/")]
+    assert std.text.join(heard, ",") == "allow-scripts,https://b.example/one,allow-forms,https://b.example/two"
+}
+
+test "what a page made itself is of its domain and goes on asking in its name, and the entry of the document keeps the address that it came from" {
+    let l = lab("<iframe id=f></iframe><iframe id=g srcdoc='<p>x'></iframe>")
+    l.is_near = true
+    l.run(1000.0)
+    assert l.eval("history.replaceState(null, '', '/moved#x'); [performance.getEntriesByType('navigation')[0].name, f.contentDocument.domain, g.contentDocument.domain].join()") == "\"https://a.example/,a.example,a.example\""
+    l.holds = true
+    let _ = l.eval("g.contentWindow.location.hash = 'a'; g.contentWindow.fetch('/asked'); 0")
+    l.run(100.0)
+    assert l.waiting.any({ r => r.url == "https://a.example/asked" && r.referrer.starts_with("https://a.example/") })
+}
+
+test "a frame in a page that has let go of its layout shows nothing, and asking for that ends nothing" {
+    let l = lab("<iframe id=f srcdoc='<p>x'></iframe>")
+    l.is_near = true
+    l.run(1000.0)
+    let (n, view) = (l.p.children.all[0].node, paint.Rect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 })
+    assert web.part_in(l.p, n, view).w > 0.0
+    // As long as nobody sees it. A frame that is still at work can ask by then.
+    l.p.tree = layout.Tree.new()
+    assert web.part_in(l.p, n, view).w < 0.0
+}
+
+test "a window that a file opens without an address belongs to it, as a report to print, but not out of a sandbox" {
+    for (sandbox, want) in [(Option<str>.None, "Report"), (.Some("allow-scripts allow-popups"), "TypeError")] {
+        let l = lab_of([("file:///a.html", "<p>x")], Opening { url: "file:///a.html", sandbox: sandbox.clone(), may_open: true, ..Opening.blank() })
+        l.is_near = true
+        l.run(100.0)
+        assert l.eval("(() => { try { const d = open('').document; d.write('<p>Report'); return d.body.textContent } catch (e) { return e.name } })()") == "\"$want\""
+    }
+}
+
+test "a new tab that a waiting window or frame opens with noopener isn't taken for the one that waits" {
+    let l = lab_of([("https://a.example/", "<iframe id=f src=/never></iframe>")], Opening { may_open: true, ..Opening.blank() })
+    l.is_near = true
+    l.run(1000.0)
+    for script in ["open('/never', 'w')", "f.contentWindow"] {
+        l.said = []
+        assert l.eval("$script.open('https://b.example/', '_blank', 'noopener')") == "null"
+        l.run(100.0)
+        assert std.text.join([x.clone() for x in l.said if x.starts_with("GET")], "; ") == "GET https://b.example/ as strict-origin-when-cross-origin"
+    }
 }
 
 test "an inner sandbox allows no more than the page around it" {
@@ -641,6 +863,26 @@ test "memory is cleaned up once nobody scrolls any more" {
     assert l.p.vm.debt >= debt
     l.run(4000.0)
     assert l.p.vm.debt < debt
+}
+
+test "what is old and gone goes at rest, however little is new" {
+    let l = lab("<p>x")
+    l.run(20_000.0)
+    let _ = l.eval("var all = Array.from({ length: 200000 }, (_, i) => ({ i }))")
+    js.collect_new(mut l.p)
+    // When it last looked at everything it had three quarters of that.
+    let live = l.p.vm.live
+    l.p.vm.live_limit = live / 2 * 3
+    let _ = l.eval("all = 0")
+    assert live > 10_000_000 && l.p.vm.debt < live / 8
+    l.p.tidying_soon(l.now)
+    l.run(20_000.0)
+    assert l.p.vm.live < live / 2
+    // Once is enough.
+    let again = l.p.vm.live
+    l.p.tidying_soon(l.now)
+    l.run(20_000.0)
+    assert l.p.vm.live == again && l.p.vm.ahead.is_empty()
 }
 
 test "the page that a frame has until its own comes holds nobody up" {
@@ -783,7 +1025,7 @@ test "a script waits for the user in the window of another page, too, however lo
 }
 
 test "a script in an address may give the next document" {
-    let l = lab("<iframe id=f src='javascript:document.URL + \" of \" + parent.document.title'></iframe><iframe id=g src='javascript:void 0'></iframe><title>outside</title>")
+    let l = lab(at_once("<iframe id=f src='javascript:document.URL + \" of \" + parent.document.title'></iframe><iframe id=g src='javascript:void 0'></iframe><title>outside</title>"))
     l.is_near = true
     l.run(1000.0)
     assert l.checks([
@@ -855,8 +1097,10 @@ test "a frame keeps its window, whatever page comes into it" {
     l.run(1000.0)
     let same = "[w === f.contentWindow, w === window[0], w.window === w, w.parent === window, w.closed].join()"
     // An empty one, one from elsewhere, one of this origin, and another of those.
-    assert l.checks([("seen()", "about:blank mine"), ("f.src = 'https://b.example/'; ''", ""), ("seen()", "SecurityError"), (same.clone(), "true,true,true,true,false"), ("w.postMessage('x', '*'); ''", "")]) == ""
+    assert l.checks([("seen()", "about:blank mine"), ("f.src = 'https://b.example/'; ''", "")]) == ""
     let id = l.p.children.all[0].id
+    l.p.hear(.ChildAway(id), l.now)
+    assert l.checks([("seen()", "SecurityError"), (same.clone(), "true,true,true,true,false"), ("w.postMessage('x', '*'); ''", "")]) == ""
     assert l.posts[0].0 == id
     l.p.hear(.Posted { from: id, data: l.posts[0].1.clone(), origin: "https://b.example", ports: [] }, l.now)
     assert l.checks([
@@ -878,6 +1122,14 @@ test "a frame in another website knows the window around it, and nobody above" {
     assert l.eval("[top === parent, top === window, top.closed, [1].map(x => x + 1)].join()") == "\"true,false,false,2\""
 }
 
+test "what a page in a frame of the same website writes to the page of the tab comes from itself" {
+    let l = lab_of([("https://a.example/", "<iframe id=f src=/in.html></iframe>"), ("https://a.example/in.html", "<script>top.postMessage('from in there', '*')</script>")], Opening { kind: .Frame, ..Opening.blank() })
+    l.is_near = true
+    l.run(1000.0)
+    let number = l.numbers[0].2
+    assert l.said.contains("post 0 * by $number") && l.eval("top.postMessage('from here', '*'); 0") == "0" && l.said.contains("post 0 *")
+}
+
 test "ports of one page in the hands of another, and frames that load again" {
     let l = lab_of([
         ("https://a.example/", "<iframe id=f src=/one.html></iframe><script>var heard = [], w = f.contentWindow; onmessage = e => { heard.push(e.ports.length, e.ports[0] instanceof MessagePort); e.ports[0].onmessage = x => { heard.push(x.data); x.target.postMessage('back') } }</script>"),
@@ -891,6 +1143,104 @@ test "ports of one page in the hands of another, and frames that load again" {
         ("f.src = f.src; String(loads)", "1"),
         ("f.name = 'x'; String(loads)", "2"),
         ("String(loads)", "2"),
+    ]) == ""
+}
+
+test "a port of a Worker that one page here hands to another still leads to that Worker, and so it does from there on" {
+    let l = lab_of([
+        ("https://a.example/", r##"<iframe id=f src=/one.html></iframe><script>
+            var heard = [], port
+            onmessage = e => { port = e.ports[0]; port.onmessage = x => { heard.push(x.data); if (x.data === 'early') port.postMessage('page') } }
+            const next = () => { const w = new Worker('next.js'); w.onmessage = e => heard.push(e.data); w.postMessage(0, [port]) }
+        </script>"##),
+        ("https://a.example/one.html", "<script>const w = new Worker('w.js'); w.onmessage = e => parent.postMessage(0, '*', e.ports)</script>"),
+        ("https://a.example/w.js", "const c = new MessageChannel; c.port1.onmessage = e => c.port1.postMessage('to ' + e.data); postMessage(0, [c.port2]); c.port1.postMessage('early')"),
+        ("https://a.example/next.js", "onmessage = e => { const p = e.ports[0]; p.onmessage = e => postMessage('next heard ' + e.data); p.postMessage('next') }"),
+    ], Opening.blank())
+    l.is_near = true
+    l.run(1000.0)
+    assert l.checks([("heard.join()", "early,to page"), ("next(); 'on its way'", "on its way"), ("heard.join()", "early,to page,next heard to next")]) == ""
+}
+
+test "an ImageBitmap can be handed on by a page that didn't make it" {
+    let l = lab_of([
+        ("https://a.example/", r##"<iframe id=f src=/in.html></iframe><script>
+            var heard = [], picture
+            const w = new Worker('w.js'), send = (to, x, ...all) => { try { to.postMessage(x, ...all); return 'sent' } catch (e) { return e.name } }
+            w.onmessage = e => { if (typeof e.data === 'string') heard.push(e.data); else picture = e.data }
+            onmessage = e => heard.push(e.data)
+        </script>"##),
+        ("https://a.example/in.html", r##"<script>
+            const see = (picture, c = new OffscreenCanvas(9, 9).getContext('2d')) => { c.drawImage(picture, 0, 0); return [picture.width, picture.height, ...c.getImageData(2, 1, 1, 1).data].join(' ') }
+            function make(color, w, h) { const c = new OffscreenCanvas(w, h); c.getContext('2d').fillStyle = color; c.getContext('2d').fillRect(0, 0, w, h); return c.transferToImageBitmap() }
+            onmessage = e => parent.postMessage('frame ' + see(e.data))
+        </script>"##),
+        ("https://a.example/w.js", r##"
+            const see = (picture, c = new OffscreenCanvas(9, 9).getContext('2d')) => { c.drawImage(picture, 0, 0); return [picture.width, picture.height, ...c.getImageData(2, 1, 1, 1).data].join(' ') }
+            const c = new OffscreenCanvas(3, 2)
+            c.getContext('2d').fillStyle = '#f00'
+            c.getContext('2d').fillRect(0, 0, 3, 2)
+            onmessage = e => postMessage('Worker ' + see(e.data))
+            postMessage(c.transferToImageBitmap())"##),
+    ], Opening.blank())
+    l.is_near = true
+    l.run(1000.0)
+    assert l.checks([
+        ("send(f.contentWindow, picture)", "sent"), ("heard.splice(0).join()", "frame 3 2 255 0 0 255"),
+        ("send(f.contentWindow, picture, '*', [picture]) + picture.width", "sent0"), ("heard.splice(0).join()", "frame 3 2 255 0 0 255"),
+        ("send(f.contentWindow, picture)", "DataCloneError"), ("send(f.contentWindow, picture, '*', [picture])", "DataCloneError"),
+        // One of the page's own must not go instead.
+        ("var own = f.contentWindow.make('blue', 5, 4), mine; createImageBitmap(new ImageData(7, 7)).then(x => { mine = x }); 'made'", "made"),
+        ("send(w, own, [own]) + own.width + mine.width", "sent07"), ("heard.splice(0).join()", "Worker 5 4 0 0 255 255"),
+    ]) == ""
+}
+
+test "what another page here made does what it is for: it paints, is copied, stops something and can be searched" {
+    let l = played("<iframe id=f></iframe>")
+    assert l.checks([
+        ("const w = f.contentWindow, pen = (v = window) => new v.OffscreenCanvas(9, 9).getContext('2d'), dot = c => [...c.getImageData(2, 2, 1, 1).data].join(' '); 'ready'", "ready"),
+        ("const green = pen(w).createLinearGradient(0, 0, 9, 0); green.addColorStop(0, 'lime'); green.addColorStop(1, 'lime'); const a = pen(); a.fillStyle = green; a.fillRect(0, 0, 9, 9); dot(a) + (a.fillStyle === green)", "0 255 0 255true"),
+        ("const tile = pen(w); tile.fillStyle = 'blue'; tile.fillRect(0, 0, 9, 9); const b = pen(); b.fillStyle = tile.createPattern(tile.canvas, 'repeat'); b.fillRect(0, 0, 9, 9); dot(b)", "0 0 255 255"),
+        ("const out = document.createElement('canvas'), still = tile.canvas.transferToImageBitmap(); out.width = out.height = 9; out.getContext('bitmaprenderer').transferFromImageBitmap(still); const c = pen(); c.drawImage(out, 0, 0); dot(c) + ' ' + still.width", "0 0 255 255 0"),
+        ("'' + new ImageData(new w.Uint8ClampedArray(16), 2).height", "2"),
+        ("const stop = new w.AbortController, all = AbortSignal.any([stop.signal]), ask = new Request('https://a.example/', { signal: stop.signal }); stop.abort('why'); [all.reason, ask.signal.reason].join()", "why,why"),
+        ("const stream = new w.TransformStream; [structuredClone(new w.DOMQuad(new w.DOMPoint(1, 2))).p1.y, structuredClone(stream, { transfer: [stream] }) instanceof TransformStream].join()", "2,true"),
+        ("const el = w.document.createElement('b'); el.append('x'); [new XMLSerializer().serializeToString(el).split('=')[0], document.evaluate('string(.)', el).stringValue, new SubmitEvent('submit', { submitter: el }).submitter === el].join()", "<b xmlns,x,true"),
+    ]) == ""
+}
+
+test "a canvas takes filters of the page, and patterns far smaller than its pixels" {
+    let l = played("<svg width=0 height=0><filter id=i color-interpolation-filters=sRGB><feComponentTransfer><feFuncR tableValues='1 0' type=table /><feFuncG tableValues='1 0' type=table /></feComponentTransfer></filter></svg>")
+    assert l.checks([
+        ("const pen = (w = 9) => { const c = document.createElement('canvas'); c.width = w; c.height = 9; return c.getContext('2d') }, dot = c => [...c.getImageData(2, 2, 1, 1).data].join(' '); 'ready'", "ready"),
+        ("const a = pen(); a.fillStyle = 'red'; a.filter = 'url(#i)'; a.save(); a.fillRect(0, 0, 9, 9); a.restore(); a.filter + ' ' + dot(a)", "url(#i) 0 255 0 255"),
+        ("const b = pen(); b.filter = 'url(#i) invert(1)'; b.drawImage(a.canvas, 0, 0); dot(b)", "0 255 255 255"),
+        ("const c = pen(); c.fillStyle = 'red'; c.filter = 'url(#none)'; c.fillRect(0, 0, 9, 9); dot(c)", "255 0 0 255"),
+        ("const tiny = (w, ...how) => { const t = pen(w); t.fillStyle = 'lime'; t.fillRect(0, 0, w, 9); const c = pen(), all = c.createPattern(t.canvas, 'repeat'); all.setTransform(new DOMMatrix(how)); c.fillStyle = all; c.fillRect(0, 0, 9, 9); return dot(c) }; tiny(1, .001, 0, 0, .001, 0, 0)", "0 255 0 255"),
+        ("[tiny(300, .001, 0, 0, .001, 0, 0), tiny(9, .0001, .0001, -.0001, .0001, 5, 5), tiny(9, 1e-9, 0, 0, 2, 0, 0), (tiny(9, 1, 0, 1, 1e-7, 0, 0), tiny(9, 0, 0, 0, 0, 0, 0), 'none trap')].join()", "0 255 0 255,0 255 0 255,0 255 0 255,none trap"),
+        // More of its pixels than are laid at once, in one that repeats and in one that doesn't.
+        ("const big = pen(2100), two = pen(2); big.canvas.height = 2100; two.fillStyle = 'lime'; two.fillRect(0, 0, 1, 9); big.fillStyle = big.createPattern(two.canvas, 'repeat'); big.scale(.5, .5); big.fillRect(0, 0, 4200, 4200); const all = big.getImageData(0, 0, 2100, 2100).data; '' + [2, 1049, 1050, 1051, 2097].flatMap(x => [2, 1049, 1050, 2097].map(y => all[4 * (2100 * y + x) + 3])).every(x => x === all[4 * 2105 + 3])", "true"),
+    ]) == ""
+}
+
+test "WebAssembly of another page here: a module comes as a copy, a function is one of the page, and nothing is taken for something else" {
+    let l = played("<iframe id=f></iframe>")
+    // It gives out a memory, a table, a global and `f`, which gives 42. The second one wants an `f` and calls it in `run`, the third one wants all four.
+    assert l.checks([
+        ("const w = f.contentWindow, bytes = '0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,', of = all => Uint8Array.from((bytes + all).split(',')), lib = new w.WebAssembly.Module(of('3,2,1,0,4,4,1,112,0,1,5,3,1,0,1,6,6,1,127,1,65,5,11,7,17,4,1,109,2,0,1,116,1,0,1,103,3,0,1,102,0,0,10,6,1,4,0,65,42,11')), x = new w.WebAssembly.Instance(lib).exports, name = f => { try { return '' + f() } catch (e) { return e.name } }; '' + x.f()", "42"),
+        ("[name(() => WebAssembly.Memory.prototype.grow.call(x.m, 1)), name(() => new WebAssembly.Table({ initial: 1, element: 'anyfunc' }).set(0, x.f))].join()", "TypeError,TypeError"),
+        ("[new WebAssembly.Instance(lib).exports.f(), WebAssembly.Module.exports(lib).length, structuredClone(lib) instanceof WebAssembly.Module].join()", "42,4,true"),
+        ("name(() => new WebAssembly.Instance(new WebAssembly.Module(of('2,7,1,1,111,1,102,0,0,3,2,1,0,7,7,1,3,114,117,110,0,1,10,6,1,4,0,16,0,11')), { o: x }).exports.run())", "42"),
+        ("const wants = new WebAssembly.Module(of('2,29,4,1,111,1,109,2,0,1,1,111,1,116,1,112,0,1,1,111,1,103,3,127,1,1,111,1,102,0,0,3,2,1,0,7,7,1,3,114,117,110,0,1,10,9,1,7,0,16,0,35,0,106,11')); [name(() => new WebAssembly.Instance(wants, { o: x })), name(() => new WebAssembly.Instance(wants, { o: new WebAssembly.Instance(lib).exports }).exports.run())].join()", "LinkError,47"),
+    ]) == ""
+}
+
+test "sound that another page here made plays in this one, and a node of this one in a context of that" {
+    let l = played("<iframe id=f></iframe>")
+    assert l.checks([
+        ("const w = f.contentWindow, here = new OfflineAudioContext(1, 128, 8000), there = new w.OfflineAudioContext(1, 128, 8000), sound = new w.AudioBuffer({ length: 128, sampleRate: 8000 }), got = []; sound.getChannelData(0).fill(0.5); 'made'", "made"),
+        ("const quiet = new GainNode(there, { gain: 0.5 }); quiet.connect(there.destination); for (const [c, to] of [[here, here.destination], [there, quiet]]) { const s = c.createBufferSource(); s.buffer = sound; s.connect(to); s.start(); c.startRendering().then(b => got.push(b.getChannelData(0)[64])) } 'starts'", "starts"),
+        ("got.sort().join()", "0.25,0.5"),
     ]) == ""
 }
 
@@ -961,6 +1311,8 @@ test "a frame hears that it has another size, but not that it got its first one"
         ("const f = document.createElement('iframe'); f.srcdoc = doc; all.append(f); 'made'", "made"), ("heard.join()", "150,load"), ("f.height = 90; 'smaller'", "smaller"), ("heard.join()", "150,load,resize 90"),
         // A document that comes where nothing shows has no size at all yet.
         ("heard = []; f.style.display = 'none'; 'hidden'", "hidden"), ("f.srcdoc = doc + ' '; 'another'", "another"), ("heard.join()", "0,load"), ("heard = []; f.style.display = ''; 'there'", "there"), ("heard.join()", "resize 90"),
+        // Shown before it is loaded, it hears of that as well: its scripts have seen that it had none.
+        ("heard = []; f.style.display = 'none'; 'hidden'", "hidden"), ("f.srcdoc = doc + \"<script>frameElement.style.display = ''</\" + 'script>'; 'a third'", "a third"), ("heard.join()", "0,resize 90,load"),
     ]) == ""
 }
 
@@ -1031,6 +1383,25 @@ test "the canvas methods of one window work on a canvas of another, as in Chrome
     ]) == ""
 }
 
+test "a frame has an empty document of the page around it until that of another website comes" {
+    let l = lab_of([("https://a.example/", "<iframe src=https://b.example/></iframe><iframe src=https://b.example/2></iframe><iframe sandbox src=https://b.example/3></iframe><script>
+        var [one, two, three] = document.querySelectorAll('iframe'), first = one.contentDocument, w = one.contentWindow, v = two.contentWindow
+        first.body.textContent = 'mine'
+        v.document.title = 'yours'</script>")], Opening.blank())
+    l.is_near = true
+    l.run(1000.0)
+    assert l.checks([
+        ("[first.URL, first.readyState, first === one.contentDocument, w === one.contentWindow, w.document === first].join()", "about:blank,complete,true,true,true"),
+        ("[v === two.contentWindow, two.contentDocument.title, v.document === two.contentDocument, three.contentDocument].join()", "true,yours,true,"),
+    ]) == ""
+    for id in [c.id for c in l.p.children.all] { l.p.hear(.ChildAway(id), l.now) }
+    l.run(100.0)
+    assert l.checks([
+        ("[one.contentDocument, two.contentDocument, w === one.contentWindow, v === two.contentWindow, first.readyState, first.body.textContent].join()", ",,true,true,complete,mine"),
+        ("[w, v, three.contentWindow].map(w => { try { return w.document.URL } catch (e) { return e.name } }).join()", "SecurityError,SecurityError,SecurityError"),
+    ]) == ""
+}
+
 test "who took the window of a frame before its page came goes on with the same one" {
     let l = lab_of([
         ("https://a.example/", "<iframe id=one src=/one.html></iframe><iframe id=far src=https://b.example/></iframe><script>var early = one.contentWindow; early.kept = 1; var late = document.createElement('iframe'); document.body.append(late); var blank = late.contentWindow; late.src = '/one.html'; var loads = 0; one.onload = late.onload = () => loads++</script>"),
@@ -1038,6 +1409,7 @@ test "who took the window of a frame before its page came goes on with the same 
     ], Opening.blank())
     l.is_near = true
     l.run(1000.0)
+    l.p.hear(.ChildAway(l.p.children.all[1].id), l.now)
     assert l.checks([
         ("[early === one.contentWindow, early.here, early.document.querySelector('p').textContent, early.closed].join()", "true,one 1,one,false"),
         ("[blank === late.contentWindow, blank.here, late.contentDocument.URL, loads].join()", "true,one undefined,https://a.example/one.html,2"),
@@ -1081,6 +1453,23 @@ test "the keyboard goes into a frame and out again" {
     l.p.hear(.For(0), l.now)
     l.run(1000.0)
     assert l.eval(where) == "\"f,\""
+}
+
+test "Tab goes on from where a page put the focus as it heard of the key, also in another frame or around this one" {
+    // The editor of WordPress is in a frame. On Tab it puts the focus behind that, so that the settings beside it come next.
+    let l = lab_of([
+        ("https://a.example/", "<input id=a><span id=before tabindex=0></span><iframe id=f src=/in.html></iframe><span id=after tabindex=0></span><input id=b><script>var out = 1, into; onkeydown = e => { if (into) f.contentDocument.getElementById(into).focus() }</script>"),
+        ("https://a.example/in.html", "<input id=c><input id=d><input id=e><script>onkeydown = e => { if (e.key === 'Tab' && parent.out) parent.document.getElementById(e.shiftKey ? 'before' : 'after').focus() }</script>"),
+    ], Opening.blank())
+    l.is_near = true
+    l.run(1000.0)
+    let seen: Vec<str> = []
+    for (start, key) in [("f.contentDocument.getElementById('d').focus()", "Tab"), ("f.contentDocument.getElementById('d').focus()", "Shift+Tab"), ("out = 0; into = 'd'; a.focus()", "Tab"), ("b.focus()", "Shift+Tab")] {
+        let _ = l.eval(start)
+        let _ = l.ask(.Press { key: key.clone() })
+        seen.push(l.eval("[document.activeElement.id, f.contentDocument.activeElement.id].join()").replace("\"", ""))
+    }
+    assert std.text.join(seen, " ") == "b, a, f,e f,c"
 }
 
 test "where Tab goes in a frame is settled before its page hears of the focus" {
@@ -1155,7 +1544,7 @@ test "Tab stops at a frame whose page can be edited as a whole, and the page in 
 test "a tab that a script opened, and what they do in each other" {
     let l = lab_of([
         ("https://a.example/", "<script>var heard = [], done = x => heard.push(x)</script>"),
-        ("https://a.example/two.html", "<title>two</title><p>two</p><script>var here = 'two', early = window.kept; opener.done('hello from ' + document.title); onmessage = e => opener.heard.push(e.data, e.source === opener); onpagereveal = () => { shown = true }</script>"),
+        ("https://a.example/two.html", at_once("<title>two</title><p>two</p><script>var here = 'two', early = window.kept; opener.done('hello from ' + document.title); onmessage = e => opener.heard.push(e.data, e.source === opener); onpagereveal = () => { shown = true }</script>")),
     ], Opening { may_open: true, ..Opening.blank() })
     l.is_near = true
     l.run(1000.0)
@@ -1165,15 +1554,35 @@ test "a tab that a script opened, and what they do in each other" {
         ("[heard, w.opener === window, w.window === w, w.document.defaultView === window, w.top === w, w.length, typeof w.setTimeout].join()", "5,true,true,false,true,0,function"),
         ("heard = []; w.addEventListener('ping', e => heard.push(e.type)); w.dispatchEvent(new w.Event('ping')); w.setTimeout(() => done('later'), 5); w.extra = 1; delete w.extra; [heard, w.extra].join()", "ping,"),
         ("heard.join()", "ping,later"),
+        // So are `w.alert()` and its kin, but those would wait here for the user.
+        ("w.cancelIdleCallback(1); 'done'", "done"),
         // What was set on its window is still there with its first document.
         ("heard = []; var x = open('/two.html'); x.kept = 1; x.onload = () => done('loaded'); x.location.href", "about:blank"),
         ("[heard, x.here, x.early, x.document.title, x.location.pathname, x.shown].join()", "hello from two,loaded,two,1,two,/two.html,true"),
         ("heard = []; x.postMessage('note', '*'); 'sent'", "sent"),
+        // `opener` is the very window that this page calls its own, and what comes from there is from the tab that this page opened. PayPal's scripts compare both.
+        ("var kept = window; heard = []; onmessage = e => heard.push(e.data, e.source === x); x.eval('opener.kept.postMessage([opener.kept === opener, opener.window === opener, opener.top === opener].join(), \"*\")'); 'sent'", "sent"),
+        ("heard.join()", "true,true,true,true"),
         ("var z = open('', '', 'width=400,height=300'); const first = [z.innerWidth, z.innerHeight, z.opener === window]; z.opener = null; [first, z.opener].join()", "400,300,true,"),
         // An address counts from the page whose script says it, and an empty page begins where its opener is.
         ("var y = open(); const link = y.document.createElement('a'); link.href = 'three.html'; y.location.href = 'sub/four.html'; link.href", "https://a.example/three.html"),
     ]) == ""
     assert l.said.any({ x => x.starts_with("GET https://a.example/sub/four.html") })
+}
+
+test "a bill that a script writes into a window, prints and closes is printed first" {
+    for (script, want) in [
+        ("w.document.write('<title>Bill</title>7 euro'); w.document.close(); w.print(); w.close()", "true true"), ("w.document.write('<title>Bill</title><img src=/none.png>7 euro'); w.document.close(); w.print(); w.close()", "true true"),
+        ("w.document.write('<title>Bill</title>7 euro'); w.print(); w.close()", "true true"), ("w.document.write('<title>Bill</title><script>print(); close()</' + 'script>7 euro')", "true true"), ("w.close()", "false true"),
+    ] {
+        let l = lab_of([("https://a.example/", "<p>")], Opening { may_open: true, ..Opening.blank() })
+        l.is_near = true
+        l.run(1000.0)
+        let _ = l.eval("var w = open(''); $script")
+        l.run(3000.0)
+        let paper = l.said.find_index({ x => x.starts_with("save Bill.pdf ") })
+        assert "$script ${paper.is_some()} ${l.closed_at is .Some(end) && (paper.is_none() || (paper ?? 0) < end)}" == "$script $want"
+    }
 }
 
 test "a tab that a script opened has the name that it gave itself, and is there to read once it is closed" {
@@ -1244,6 +1653,24 @@ test "the body of a page that is an editor as a whole hears of the focus once a 
     }
 }
 
+test "a click into a page that can be edited as a whole gives the focus to its body, and a second one takes it from nobody" {
+    for (kind, first, later) in [("design", "focus body,focusin body,focus W", "focus body,focusin body,focus W"), ("html", "focus W,focus body,focusin body", "focus W")] {
+        let l = lab("<body style='margin: 0'><iframe id=f style='border: 0; display: block; width: 200px; height: 100px' srcdoc='<html${if kind == "html" { " contenteditable" } else { "" }}><p>text</p>'></iframe><input id=a><script>var log = []; const take = () => { const x = log.join(); log = []; return x }; onload = () => { const w = f.contentWindow; if ('$kind' === 'design') w.document.designMode = 'on'; for (const t of ['focus', 'blur', 'focusin', 'focusout']) w.addEventListener(t, e => log.push(t + (e.target === w ? ' W' : ' ' + e.target.localName)), true) }</script>")
+        l.is_near = true
+        l.run(1000.0)
+        let mouse = Mouse { kind: .Down, x: 20.0, y: 20.0, button: 0, buttons: 1, clicks: 1, mods: 0 }
+        for (script, clicks, want) in [("0", true, first.clone()), ("0", true, ""), ("a.focus()", false, "blur body,focusout body,blur W"), ("f.contentWindow.focus()", false, later.clone())] {
+            let _ = l.eval(script)
+            if clicks {
+                l.p.hear(.Mouse(mouse), l.now)
+                l.p.hear(.Mouse(Mouse { kind: .Up, buttons: 0, ..mouse }), l.now)
+            }
+            l.run(100.0)
+            assert l.eval("take()") == "\"$want\""
+        }
+    }
+}
+
 test "what the pages of a process say reaches the browser in the order in which they said it" {
     let l = lab("<iframe id=f></iframe>")
     l.is_near = true
@@ -1302,6 +1729,43 @@ test "the page a popup waits with goes when its first document lands in another 
     let cut_realm = cut.p.near_tab(0, cut_id) ?? 99
     cut.p.hear(.WindowGone(cut_id), cut.now)
     assert cut.eval("w.closed") == "true" && cut.p.near_tab(0, cut_id) is .None && cut.p.near.page_away(cut_realm) is .None
+}
+
+test "a window that showed something while it was empty shows the page that comes, too" {
+    let l = lab_of([("https://a.example/", "<script>var w = open('about:blank', 'pay')</script>")], Opening { may_open: true, ..Opening.blank() })
+    l.run(100.0)
+    let id = l.p.web.api.windows[0].id
+    let realm = l.p.near_tab(0, id) ?? 99
+    let i = l.p.near.page_away(realm) ?? 99
+    // A spinner turns there, and its last picture is on the way.
+    l.p.near.away[i].screen.is_answered = true
+    l.p.near.away[i].screen.waits = true
+    l.p.near.away[i].screen.owed = 1
+    l.p.hear(.For(50), l.now)
+    l.p.hear(.Start { view: LAB_VIEW, seed: [4, 5, 6], picture: .Frames, around: .Some((0, id)) }, l.now)
+    assert l.p.near.number_of(realm) == 50 && !l.p.near.away[i].screen.waits && l.p.near.away[i].screen.owed == 0 && l.p.near.away[i].screen.whole
+}
+
+test "a window that a script opened goes on with the next page of its opener" {
+    let l = lab_of([("https://a.example/", "<script>var w = open('about:blank', 'pick')</script>")], Opening { may_open: true, ..Opening.blank() })
+    l.run(100.0)
+    let realm = l.p.near_tab(0, l.p.web.api.windows[0].id) ?? 99
+    assert l.p.near_tab(realm, OPENER) == .Some(0)
+    let number = l.p.near.number_of(realm)
+    assert l.eval("w.eval('var kept = opener; kept === opener && !kept.closed')") == "true"
+    // That comes into the same process, before the one that opened it goes.
+    l.p.hear(.For(50), l.now)
+    l.p.hear(.Start { view: LAB_VIEW, seed: [4, 5, 6], picture: .Frames, around: .None }, l.now)
+    l.p.hear(.Open(Opening { url: "https://a.example/next", ..Opening.blank() }), l.now)
+    l.p.hear(.Windows([(HANDED + 1, ("pick", "about:blank"), .Some(number)), (HANDED + 2, ("away", ""), .None)]), l.now)
+    let next = l.p.near_tab(realm, OPENER) ?? 99
+    assert next != 0 && next != 99 && l.p.near_tab(next, HANDED + 1) == .Some(realm) && l.p.near_tab(next, HANDED + 2).is_none()
+    l.p.hear(.For(0), l.now)
+    l.p.hear(.Drop, l.now)
+    assert l.p.near_tab(realm, OPENER) == .Some(next)
+    // What it had of the first one is the window of the next.
+    l.p.hear(.For(number), l.now)
+    assert l.eval("[kept === opener, kept.closed, kept.location.pathname].join()") == "\"true,false,/next\""
 }
 
 test "the page in a window that a script opened hears that this closes" {
@@ -1474,6 +1938,15 @@ test "a page that moves all the time gives back what nobody needs once it has li
     assert "$again ${l.p.near.take_aired()} ${l.p.near.take_tidied()} $n" == "false true false true"
 }
 
+test "a page that rests forgets the styles that a script left behind, before that would stop somebody" {
+    let l = lab_with([("https://a.example/", "<!doctype html><title>x</title><style>i { position: absolute }</style><div id=d></div><script>d.innerHTML = '<i>x</i>'.repeat(40); let n = 0; const go = () => { for (const x of d.children) x.style.left = ++n / 8 + 'px'; if (n < 4000) requestAnimationFrame(go) }; go()</script>")])
+    l.run(2500.0)
+    let (many, was) = (l.p.css.styles.len(), l.p.css.restarts)
+    l.p.near.worked = 1000.0
+    l.run(12000.0)
+    assert many > 3000 && l.p.css.styles.len() < 200 && l.p.css.restarts == was + 1 && l.eval("n + ' ' + d.lastChild.getBoundingClientRect().left") == "\"4000 500\""
+}
+
 test "a page and its Worker share a growing buffer through the builtins that read bytes" {
     let l = lab_of([
         ("https://a.example/", r##"<!doctype html><title>x</title><script>
@@ -1539,4 +2012,78 @@ test "after a Worker is over a page looks at old objects as well, once it is cal
     l.run(2000.0)
     // An answer comes at once, and then everything that is due in 40 seconds.
     assert l.eval("typeof seen.deref()") == "\"object\"" && l.eval("typeof seen.deref()") == "\"undefined\""
+}
+
+test "what is in a frame can be selected, touched and shown from outside" {
+    let l = lab("<body style='margin: 0; height: 9000px'><button id=a>a</button><iframe id=f style='position: absolute; top: 5000px; border: 0; width: 200px; height: 100px' srcdoc='<body contenteditable style=\"margin: 0; height: 9000px; font: 16px/20px monospace\"><p id=p style=\"position: absolute; top: 3000px; margin: 0\">low</p>'></iframe>")
+    l.is_near = true
+    l.run(1000.0)
+    let half = l.p.view.height.to_u32() / 2
+    assert l.checks([
+        ("var w = f.contentWindow, p = w.p, s = new StaticRange({ startContainer: p, startOffset: 0, endContainer: p.firstChild, endOffset: 2 }); [s.startContainer === p, s.endContainer.data, s.endOffset].join()", "true,low,2"),
+        ("try { new StaticRange({ startContainer: w.document.implementation.createDocumentType('a', '', ''), startOffset: 0, endContainer: p, endOffset: 0 }) } catch (e) { e.name }", "InvalidNodeTypeError"),
+        ("[new Touch({ identifier: 1, target: p }).target === p, new Touch({ identifier: 1, target: w }).target === w].join()", "true,true"),
+        // An editor shows what is selected in it when it gets the focus, and so does the page around its frame.
+        ("w.getSelection().selectAllChildren(p); a.focus(); w.scrollTo(0, 0); scrollTo(0, 0); w.document.body.focus(); [w.scrollY, scrollY].join()", "2960,${5050 - half}"),
+    ]) == ""
+}
+
+test "a frame that its page shows smaller knows how much of it is in sight" {
+    let l = lab("<body style='margin: 0; overflow: hidden'><iframe id=f style='position: absolute; left: 0; border: 0; width: 400px; height: 300px; transform: scale(.5); transform-origin: 0 0' srcdoc='<body style=\"margin: 0\"><p id=p style=\"margin: 0; height: 300px\">'></iframe>")
+    l.is_near = true
+    l.run(1000.0)
+    assert l.checks([
+        ("var ratio, w = f.contentWindow; new w.IntersectionObserver(all => ratio = all.at(-1).intersectionRatio, { threshold: [0, .5, 1] }).observe(w.p); 'on'", "on"),
+        ("const seen = ratio + ''; f.style.left = innerWidth - 100 + 'px'; seen", "1"),
+        ("ratio + ''", "0.5"),
+    ]) == ""
+}
+
+test "a test suite gets a node in a frame of the same origin, and may hand it to the page around" {
+    let l = lab("<iframe id=f srcdoc='<p id=p class=a><b>in</b>'></iframe>")
+    l.is_near = true
+    l.run(1000.0)
+    // The browser says to every page what the suite calls it.
+    l.p.hear(.For(1), l.now)
+    let _ = l.ask(.Drive { name: "evaluate", params: "{\"here\":\"f21-1\",\"page\":28,\"params\":{\"expression\":\"1\"}}" })
+    l.p.hear(.For(0), l.now)
+    for (expression, name) in [("f.contentWindow.p", "f21-1.28.0"), ("f", "w1.21.0")] {
+        let got = l.ask(.Drive { name: "evaluate", params: "{\"here\":\"w1\",\"page\":21,\"params\":{\"expression\":\"$expression\"}}" })
+        assert (if got.contains("\"type\":\"node\",\"sharedId\":\"$name\"") { "" } else { got }) == ""
+    }
+    for (name, want) in [("f21-1.28.0", "\"value\":\"B\""), ("w1.21.0", "\"value\":\"IFRAME\""), ("f21-1.27.0", "no such node"), ("w1.20.0", "The node with the reference w1.20.0"), ("w2.21.0", "no such node")] {
+        let got = l.ask(.Drive { name: "callFunction", params: "{\"here\":\"w1\",\"page\":21,\"params\":{\"functionDeclaration\":\"n => (n.firstElementChild ?? n).tagName\",\"arguments\":[{\"sharedId\":\"$name\"}]}}" })
+        assert (if got.contains(want) { "" } else { "$name: $got" }) == ""
+    }
+}
+
+test "a test suite hears which window it is, also in a frame of a frame" {
+    let l = lab("<iframe id=f srcdoc='<iframe id=g></iframe>'></iframe>")
+    l.is_near = true
+    l.run(1000.0)
+    // The empty frame inside is there once somebody looks at it.
+    assert l.eval("frames[0][0].document.body.localName") == "\"body\""
+    l.run(100.0)
+    let inner = l.numbers[l.numbers.len() - 1].2
+    for (number, name) in [(1u32, "f21-1"), (inner, "f28-1")] {
+        l.p.hear(.For(number), l.now)
+        let _ = l.ask(.Drive { name: "evaluate", params: "{\"here\":\"$name\",\"page\":28,\"params\":{\"expression\":\"1\"}}" })
+    }
+    l.p.hear(.For(0), l.now)
+    for (expression, name) in [("window", "w1"), ("frames[0]", "f21-1"), ("frames[0][0]", "f28-1")] {
+        let got = l.ask(.Drive { name: "evaluate", params: "{\"here\":\"w1\",\"page\":21,\"params\":{\"expression\":\"$expression\"}}" })
+        assert (if got.contains("\"type\":\"window\",\"value\":{\"context\":\"$name\"}") { "" } else { "$expression: $got" }) == ""
+    }
+}
+
+test "the scripts that a test suite wants first have run in an empty window or frame before the next line of whoever made it" {
+    let words = "{\"here\":\"w1\",\"page\":0,\"scripts\":[{\"functionDeclaration\":\"() => { window.first = (window.first ?? 0) + 1 }\"}]}"
+    let l = lab_of([("https://a.example/", "<p>")], Opening { driven: .Some(words.clone()), may_open: true, ..Opening.blank() })
+    l.is_near = true
+    l.run(100.0)
+    assert l.eval("first + open('about:blank').first + document.body.appendChild(document.createElement('iframe')).contentWindow.first") == "3"
+    l.run(100.0)
+    assert l.eval("first + frames[0].first") == "2"
+    l.p.hear(.Driven(words.replace("?? 0) + 1", "?? 4) + 1")), l.now)
+    assert l.eval("open('about:blank').first") == "5"
 }

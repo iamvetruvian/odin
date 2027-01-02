@@ -98,6 +98,14 @@ test "custom elements hear what happens to them" {
     assert d.run("let e; try { new (class extends HTMLElement {}) } catch (x) { e = x } String(e)") == "TypeError: Illegal constructor"
 }
 
+test "functions of an interface take no other nodes, though those have such functions as well" {
+    let d = Desk.new()
+    // As in Chrome. DOMPurify takes nodes out with `Element.prototype.remove`, and keeps comments because that fails.
+    assert d.run(r##"
+        const by = (i, x, name, ...a) => { const d = Object.getOwnPropertyDescriptor(i.prototype, name); try { (d.value ?? d.get).apply(x, a); return 'fine' } catch (e) { return e.message } }, note = document.createComment('a'), part = document.createDocumentFragment(), el = document.createElement('p'), root = el.attachShadow({ mode: 'open' })
+        ;[by(Element, note, 'remove'), by(Element, document, 'append'), by(Element, note, 'id'), by(Element, root, 'querySelector', 'a'), by(CharacterData, el, 'remove'), by(CharacterData, document.createProcessingInstruction('a', 'b'), 'data'), by(DocumentType, note, 'remove'), by(Document, el, 'querySelector', 'a'), by(Document, el, 'body'), by(DocumentFragment, el, 'append'), by(DocumentFragment, root, 'append'), by(ShadowRoot, part, 'host'), by(ShadowRoot, root, 'host'), by(Element, el, 'remove'), by(Node, note, 'cloneNode')].map(x => x === 'fine' ? 1 : x === 'Illegal invocation' ? 0 : x).join('')"##) == "000001000010111"
+}
+
 test "a tree can have custom elements of its own" {
     let d = Desk.new()
     assert d.run(r##"
@@ -316,6 +324,58 @@ test "lists by class, name and form follow each change that matters to them" {
     assert d.run("told.join()") == "21021,21021,11021,11121,12121,12131,12121,12120,12110,12111,11100"
 }
 
+test "deleting a property of a style or a field of a form does nothing, and is no error" {
+    let d = Desk.new()
+    assert d.run(r##"(() => { 'use strict'; document.body.innerHTML = '<form><input name=a style="color: red">'; const [form] = document.forms, { style } = form.a
+        const told = [delete style.color, delete style.opacity, delete getComputedStyle(form.a).color, delete form.a, style.color, form.a.name]; try { delete style[0] } catch (e) { told.push(e.name) } return told.join() })()"##) == "true,true,true,true,red,a,TypeError"
+}
+
+test "lists of elements stay as they are while only text comes and goes" {
+    let d = Desk.new()
+    let _ = d.run("document.body.innerHTML = '<table><tr><td>a<td>b</table>'; const [row] = document.querySelector('table').rows; row.cells.length")
+    let version = d.p.dom.tree_version - d.p.dom.words_moved
+    assert d.run("row.cells[0].innerHTML = 'c &amp; d'; row.cells[1].textContent = 'e'; row.cells[1].append('f'); [row.cells.length, row.cells[1].childNodes.length].join()") == "2,2"
+    assert d.p.dom.tree_version - d.p.dom.words_moved == version
+    assert d.run("const cells = row.cells, was = cells.length; row.append('x', document.createElement('td')); was + ',' + cells.length") == "2,3"
+}
+
+test "a form finds what it has by name wherever that is, and however many share one" {
+    let d = Desk.new()
+    let _ = d.run(r##"document.body.innerHTML = '<input name=many form=f id=first><form id=f><select name=s></select><img name=s id=no><img name=pic><input type=image name=pic><fieldset name=set><input name=in></fieldset></form><img name=far>' + '<input name=many form=f>'.repeat(20)
+        const f = document.getElementById('f'), say = x => x === undefined || x === null ? '-' : x.length > 1 ? x.length + x[0].id : x.localName, all = () => ['s', 'pic', 'many', 'in', 'set', 'far'].map(k => say(f[k]) + say(f.elements[k])).join()"##)
+    assert d.run("all()") == "selectselect,img-,21first21first,inputinput,fieldsetfieldset,--"
+    // Where few share a name, an index knows them.
+    let word = d.p.dom.words.find("s") ?? dom.NO_WORD
+    assert (d.p.dom.with_id(word, dom.DOCUMENT, true) ?? []).len() == 2 && d.p.dom.with_id(word, dom.DOCUMENT) == .Some([])
+    assert d.run("f.s.name = 'in'; f.elements.set.elements.in.id = 'x'; document.getElementById('first').removeAttribute('form'); [all(), f.x.name, f.elements.set.elements.namedItem('in').id, f.elements.set.elements.namedItem('set'), document.getElementsByName('in').length].join()") == "img-,img-,2020,22,fieldsetfieldset,--,in,x,,2"
+    assert d.run("f.remove(); all()") == "img-,img-,--,22,fieldsetfieldset,--"
+}
+
+test "elements whose name is empty are found by name, and no control of a form" {
+    let d = Desk.new()
+    assert d.run(r##"document.body.innerHTML = '<input name=""><div name=""><b><form><input name=""></form>'; const all = document.getElementsByName(''), form = document.forms[0]; [all.length, all[0]?.localName, form[''], form.elements[''], form.elements.namedItem('')].join()"##) == "3,input,,,"
+}
+
+test "a form still finds a field by the name that it had when a script asked for it" {
+    let d = Desk.new()
+    let _ = d.run("document.body.innerHTML = '<form id=f><input name=a value=1><input name=b value=2></form>'; const f = document.getElementById('f'), one = f.a; one.name = 'c'; f.elements.b.name = 'd'; 1")
+    // Only what was asked for on the form itself, and only while it is one of its own: .work/exp/tmp/lang/frames/pastnames.js.
+    assert d.run("[f.a.value, 'a' in f, f.elements.a, f.b, f.c.value, f.d.value].join()") == "1,true,,,1,2"
+    assert d.run("const w = document.createElement('input'); w.name = 'a'; w.value = 3; f.append(w); const now = f.a.value; one.remove(); w.remove(); now + f.a") == "3undefined"
+    // A page may make up new names for as long as it is open.
+    assert d.run("const x = f.elements[0]; for (let i = 0; i < 25000; i++) { x.name = 'row' + i; f['row' + i] } [f.row24999 === x, f.row24998 === x].join()") == "true,true"
+    d.p.dom.forget_words()
+    assert d.p.dom.past_names.len() <= 10_000 && d.p.dom.words.find("row24998").is_some() && d.p.dom.words.find("row2").is_none()
+    assert d.run("document.body.innerHTML = '<form id=f><input name=a value=1></form>'; const f2 = document.getElementById('f'), e2 = f2.a; e2.remove(); const x2 = f2.a; f2.append(e2); e2.name = 'c'; [String(x2), String(f2.a)].join()") == "undefined,undefined"
+    assert d.run("document.body.innerHTML = '<form id=f><input name=a value=1></form><form id=g></form>'; const f3 = document.getElementById('f'), g3 = document.getElementById('g'), e3 = f3.a; e3.name = 'b'; g3.append(e3); const one3 = [String(f3.a), String(g3.a)].join(); f3.append(e3); one3 + '|' + String(f3.a)") == "undefined,undefined|undefined"
+}
+
+test "a box that is half on isn't :checked, whatever its own state is" {
+    let d = Desk.new()
+    let _ = d.run("document.body.innerHTML = '<input id=x type=checkbox checked>'; const x = document.getElementById('x'), s = () => +x.matches(':checked') + '' + +x.matches(':indeterminate')")
+    assert d.run("const r = [s()]; x.indeterminate = true; r.push(s(), x.checked); x.type = 'radio'; r.push(s()); x.type = 'checkbox'; x.indeterminate = false; r.push(s()); r.join()") == "10,01,true,10,10"
+}
+
 test "a new last row goes behind the one that was last, wherever that is" {
     let d = Desk.new()
     let _ = d.run("const table = document.body.appendChild(document.createElement('table')), made = html => { table.innerHTML = html; const row = table.insertRow(-1), is_last = [...table.rows].at(-1) === row; row.id = 'new'; return is_last + row.parentNode.outerHTML }")
@@ -380,6 +440,11 @@ test "what a script read of a rule doesn't outlive the next change" {
         ("0", "red,1px,5,color"), ("style.color = 'blue'", "blue,1px,5,color"), ("sheet.insertRule('b { color: lime }', 0)", "blue,1px,5,color"), ("sheet.cssRules[0].style.color = 'green'", "blue,1px,5,color"),
         ("style.removeProperty('margin-top')", "blue,,4,color"), ("rule.selectorText = 'a'", "blue,,4,color"), ("style.cssText = 'top: 0; color: tan'", "tan,,2,top"), ("style.cssText = ''", ",,0,"), ("style.setProperty('color', 'red')", "red,,1,color"),
     ] { assert d.run("say(); $change; say()") == want }
+}
+
+test "a style attribute comes with cssText, however empty, but not with a property that is taken away" {
+    let d = Desk.new()
+    assert d.run("const p = document.createElement('p'), has = () => p.hasAttribute('style'); p.style.color = ''; const first = has(); p.style.cssText = ''; [first, has(), p.outerHTML].join()") == "false,true,<p style=\"\"></p>"
 }
 
 test "what `&` weighs, also after the rule around it has changed" {
@@ -451,6 +516,7 @@ test "rules are lists of what is in them, and gone with the rule around them" {
         ("[(k.appendRule('50% { top: 2px }'), k[2].keyText), (k.deleteRule('from'), k[0].keyText), k[2], k.length]", "50%,100%,,2"),
         ("[(k[0].style.setProperty('animation-name', 'x'), k[0].style.animationTimingFunction = 'linear', k[0].cssText)]", "100% { top: 1px; animation-timing-function: linear; }"),
         ("['src' in f.style, f.style.fontFamily, f.style instanceof CSSFontFaceDescriptors, (f.style.src = 'local(y)', f.style.src.replace(/\"/g, ''))]", "true,x,true,local(y)"),
+        ("[(f.style.cssText = 'color: red; SRC: url(q); font-display: swap; unicode-range: nope', f.cssText.replace(/\"/g, ''))]", "@font-face { src: url(q); font-display: swap; }"),
         ("[v.styleset.size, v.styleset.get('b'), v.annotation.size, v.fontFamily]", "2,2,3,0,F"),
         ("[v.styleset.set('a', [4, 5]).get('a').length, v.styleset.delete('b'), v.annotation.set('c', 6).has('c'), v.cssText]", "2,true,true,@font-feature-values F { @annotation { c: 6; } @styleset { a: 4 5; } }"),
         ("[(v.styleset.clear(), v.cssText)]", "@font-feature-values F { @annotation { c: 6; } }"),
@@ -464,6 +530,7 @@ test "rules are lists of what is in them, and gone with the rule around them" {
         == r#"p { background: url("a.png") red; }|@font-face { font-family: "a b"; src: url("b.woff2") format("woff2") tech(palettes, variations), local("c d"); font-stretch: condensed; font-display: swap; }"#
     assert d.run("sheet.replaceSync('.a\\\\'); sheet.insertRule('b { }', 0); sheet.cssRules[0].selectorText = 'f\\0oo, \\0'; [sheet.cssRules[0].selectorText, document.querySelector('#foo\\\\')].join()") == "f\u{FFFD}oo, \u{FFFD},"
     assert d.run("['foo', '\"foo', 'url(foo'].map(x => (sheet.replaceSync('p { --a: ' + x + '\\\\'), sheet.cssRules[0].style.getPropertyValue('--a'))).join()") == "foo\u{FFFD},\"foo\",url(foo\u{FFFD})"
+    assert d.run("[['transition', '\"all 1s\"'], ['transition-property', '\"top\"'], ['animation-name', '\"a\"'], ['unicode-bidi', '-webkit-isolate'], ['unicode-bidi', '-webkit-nope'], ['-webkit-mask-composite', 'destination-out'], ['outline', '2px solid -webkit-focus-ring-color'], ['box-shadow', '0 0 0 3px -webkit-focus-ring-color'], ['color', '-webkit-focus-ring-color']].map(x => CSS.supports(...x) ? 1 : 0).join('')") == "001101100"
     assert d.run("[CSS.supports(' color', 'red'), CSS.supports('color', ' red '), CSS.supports('color', 'red !important'), CSS.supports('--x', ''), CSS.supports('color', 'red; top: 0'), CSS.supports('COLOR', 'RED'), CSS.supports('color:red', '')].join()") == "false,true,false,true,false,true,false"
     let _ = d.run("const { style } = document.body")
     assert d.run("style.cssText = 'color: blue; @media screen { color: red; } top: 1px; b { left: 0 } right: 0; bottom: 0'; style.cssText") == "color: blue; top: 1px; bottom: 0px;"
@@ -477,6 +544,8 @@ test "rules are lists of what is in them, and gone with the rule around them" {
     assert d.run("both('background-size', 'calc(1px + 1%)50%')") == "calc(1% + 1px) 50% = calc(1% + 1px) 50%"
     assert d.run(r#"both('grid-template', '"a"max-content"b"1fr/auto').split(' = ')[0]"#) == r#""a" max-content "b" 1fr / auto"#
     assert d.run("both('--own', 'a(1)b')") == "a(1)b = a(1)b"
+    // What a script leaves open doesn't take the next ones with it.
+    assert d.run(r#"['url("a.png"', "'a)", '{a: [b', 'url(//x/*.png) (b', "c /* don't */ ("].map(v => (style.cssText = '', style.setProperty('--own', v), style.setProperty('--next', '2'), getComputedStyle(document.body).getPropertyValue('--next') + document.body.getAttribute('style').slice(7, -12))).join('|')"#) == r#"2url("a.png")|2'a)'|2{a: [b]}|2url(//x/*.png) (b)|2c /* don't */ ()"#
     assert d.run("both('-webkit-perspective', 1000)") == "1000px = 1000px"
     assert d.run("both('-webkit-max-logical-width', '5px')") == "5px = 5px"
     assert d.run("both('image-rendering', '-webkit-optimize-contrast').endsWith('auto')") == "true"
@@ -520,6 +589,8 @@ test "patterns, forms and what else needs the interpreter" {
     assert d.run("[a.validity.patternMismatch, form.checkValidity(), (a.value = 'abc', form.checkValidity()), r.value, r.length].join()") == "true,false,true,2,2"
     assert d.run(r##"const found = document.evaluate('//input[@type="radio"]/@value', document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE); [found.snapshotLength, found.snapshotItem(1).value].join()"##) == "2,2"
     assert d.run("const m = new DOMMatrix('translate(10px, 5px) scale(2)'); const { x, y } = m.transformPoint({ x: 1, y: 1 }); [x, y, m.a, String(m)].join('|')") == "12|7|2|matrix(2, 0, 0, 2, 10, 5)"
+    // Quarter turns are exact, whatever way they come about.
+    assert d.run("[new DOMMatrix('rotate(90deg)'), new DOMMatrix().rotate(-450), new DOMMatrix().rotateFromVector(-1, 0), new DOMMatrix().rotate(30).a.toFixed(3), new DOMMatrix().rotate(100, 260, 0).rotate(0, 0, 720).is2D, new DOMMatrix().rotate(360).isIdentity].map(String).join()") == "matrix(0, 1, -1, 0, 0, 0),matrix(0, -1, 1, 0, 0, 0),matrix(-1, 0, 0, -1, 0, 0),0.866,false,true"
     assert d.run("const range = document.createRange(); range.selectNodeContents(form); const s = getSelection(); s.addRange(range); [s.rangeCount, s.anchorNode === form, s.isCollapsed].join()") == "1,true,false"
     assert d.run("const doc = new DOMParser().parseFromString('<Feed/>', 'text/xml'); doc.documentElement.append(doc.createElement('Item')); new XMLSerializer().serializeToString(doc)") == "<Feed><Item/></Feed>"
     // What is selected in a shadow tree shows as its host to those who don't know the tree.

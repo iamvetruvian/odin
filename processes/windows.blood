@@ -28,7 +28,7 @@ fn Browser.meant(b: Browser, number: u32, id: u32) -> Option<u64> {
     if id >= page.ELSEWHERE { return b.page(b.known[b.known.find_index({ x => x.by == number && x.id == id })?].page) }
     if id >= page.FAR {
         let k = b.pages.find_index({ p => p.is_open && p.kind is .Frame && far_number(p.window) == id })?
-        return if b.top_of(b.pages[k].number)?.0 == b.top_of(number)?.0 { .Some(k) } else { .None }
+        return if b.top_of(b.pages[k].number)?.0 == b.top_of(number)?.0 || b.is_beyond(number, b.pages[k].number) { .Some(k) } else { .None }
     }
     if b.shared_as(number, id) is .Some(k) { return .Some(k) }
     let found = b.child(number, id)
@@ -47,14 +47,33 @@ fn Browser.called(mut b: Browser, number: u32, other: u32) -> u32 {
     }
     if b.pages[i].role is .Tab(tab) && b.tab(tab) is .Some(t) && !b.tabs[t].is_cut && b.tabs[t].opener is .Some((by, _)) && by == other { return page.OPENER }
     if b.pages[k].role is .Tab(tab) && b.tab(tab) is .Some(t) && b.tabs[t].opener is .Some((by, window)) && by == number { return window }
+    if b.pages[k].kind is .Frame && b.is_beyond(number, other) { return far_number(b.pages[k].window) }
     if b.known.find_index({ x => x.by == number && x.page == other }) is .Some(x) { return b.known[x].id }
     let id = page.ELSEWHERE + b.take_number() % 0x1000_0000
     b.known.push(Acquaintance { by: number, id, page: other })
     id
 }
 
-/// What all pages of a tab call a frame that is neither around them nor right inside of them.
+/// What all pages of a tab, and those that `beyond` finds, call a frame that is neither around them nor right inside of them.
 fn far_number(window: u32) -> u32 { page.FAR + window % 0x1000_0000 }
+
+/// The page that opened the tab of page `top`, and those of the tabs that a page in there opened. Each reaches the frames of the other: Firebase, which many websites
+/// sign in with, looks for its own one through `opener.frames`.
+fn Browser.beyond(b: Browser, top: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for t in b.tabs {
+        let .Some((by, _)) = t.opener else { continue }
+        if t.is_cut { continue }
+        if t.live == top { out.push(by) } else if b.top_of(by) is .Some((x, _)) && x == top { out.push(t.live) }
+    }
+    out
+}
+
+/// Whether two pages are in tabs of which one opened the other.
+priv fn Browser.is_beyond(b: Browser, number: u32, other: u32) -> bool {
+    let (Some((here, _)), Some((there, _))) = (b.top_of(number), b.top_of(other)) else { return false }
+    b.beyond(here).any({ n => b.top_of(n) is .Some((x, _)) && x == there })
+}
 
 /// `Out.Frames`: the frames that a page has now.
 fn Browser.hear_frames(mut b: Browser, number: u32, move frames: Vec<(u32, str)>) needs { Machine } {
@@ -69,33 +88,36 @@ fn Browser.hear_frames(mut b: Browser, number: u32, move frames: Vec<(u32, str)>
     b.tell_frames(number, .None)
 }
 
-/// Tells one page or all others of the tab which frames page `number` has: scripts of any origin may count them, and find
+/// Tells one page, or all others that can reach page `number`, which frames that has: scripts of any origin may count them, and find
 /// them by their names.
 fn Browser.tell_frames(mut b: Browser, number: u32, only: Option<u32>) {
     let (top, _) = b.top_of(number) ?? return
     let i = b.page(number) ?? return
-    let frames = [(b.pages.find_index({ p => p.role == .Child(number) && p.child == x.0 }), cut(x.1, 1000)) for x in b.pages[i].frames]
+    let frames = [(b.pages.find_index({ p => p.role == .Child(number) && p.child == x.0 }), page.known_name(x.1)) for x in b.pages[i].frames]
     let others: Vec<u32> = if only is .Some(n) { [n] } else { b.all_in(top) }
+    if only.is_none() { others.append_move(b.beyond(top)) }
     for other in others {
         let k = b.page(other) ?? continue
         if other == number || !b.pages[k].is_open || b.pages[k].kind is .Worker { continue }
         let window = b.called(other, number)
-        let seen = [if x.0 is .Some(f) { (b.called(other, b.pages[f].number), cut(b.pages[f].name, 1000)) } else { (page.NOBODY, x.1.clone()) } for x in frames]
+        let seen = [if x.0 is .Some(f) { (b.called(other, b.pages[f].number), page.known_name(b.pages[f].name)) } else { (page.NOBODY, x.1.clone()) } for x in frames]
         b.pages[k].send(.Frames { window, frames: seen })
     }
 }
 
-/// Tells a page that has just come about the frames of all others in its tab.
+/// Tells a page that has just come about the frames of all others in its tab, and that of a tab about those in the tabs `beyond`.
 fn Browser.show_frames(mut b: Browser, number: u32) {
     let (top, _) = b.top_of(number) ?? return
     let all = b.children_of(top)
     all.push(top)
+    if number == top { for n in b.beyond(top) { if b.top_of(n) is .Some((there, _)) { all.append_move(b.all_in(there)) } } }
     for other in all { if b.page(other) is .Some(i) && !b.pages[i].frames.is_empty() { b.tell_frames(other, .Some(number)) } }
 }
 
-/// `postMessage` from a page to one that it calls `to`.
-fn Browser.pass_post(mut b: Browser, number: u32, to: u32, move data: Vec<u8>, target: str, ports: Vec<u32>) {
-    let i = b.page(number) ?? return
+/// `postMessage` from a page to one that it calls `to`, or from page `by` in the same process.
+fn Browser.pass_post(mut b: Browser, number: u32, to: u32, move data: Vec<u8>, target: str, ports: Vec<u32>, by: Option<u32> = .None) {
+    let sender = by ?? number
+    let i = b.page(sender) ?? return
     let origin = b.pages[i].origin.clone()
     let k = b.meant(number, to) ?? return
     if !b.pages[k].is_open {
@@ -107,24 +129,34 @@ fn Browser.pass_post(mut b: Browser, number: u32, to: u32, move data: Vec<u8>, t
     }
     if !b.fits(target, k) { return }
     let other = b.pages[k].number
-    let from = b.called(other, number)
+    let from = b.called(other, sender)
     let ports = b.land_ports(other, b.lift_ports(number, ports))
     b.pages[k].send(.Posted { from, data, origin, ports })
 }
 
 // --- Going elsewhere ----------------------------------------------------------------------------
 
-/// A page wants to go elsewhere, or to send another one there.
-fn Browser.steer(mut b: Browser, id: u32, number: u32, move n: page.Navigation) needs { Machine } {
+/// A page wants to go elsewhere, or to send another one there. `asked`: nobody knows what is behind its `blob:` address.
+fn Browser.steer(mut b: Browser, id: u32, number: u32, move n: page.Navigation, asked: bool = false) needs { Machine } {
     if b.page(number) is .Some(i) && b.pages[i].is_error {
         // Only the hands of a person let a device in: `used` knows nothing of what agents do, and where one is it could have been that one's click.
         let by_hand = b.is_seen(number) && !b.is_driven && !b.is_joined(number) && std.sys.Clock.now() <= b.pages[i].used + ACTIVATION
         if n.url == LET_IN && b.pages[i].role is .Tab(_) && by_hand { b.net.let_in(b.pages[i].url) }
         if n.url == GO_PLAIN && b.pages[i].role is .Tab(tab) && by_hand && b.pages[i].plain != "" { return b.load(tab, .None, typed(b.pages[i].plain), .Replace) }
+        if n.url == ASK_PLUGIN && b.pages[i].role is .Tab(_) && by_hand {
+            let why = b.ask_about_plugin(b.pages[i].url)
+            if why != "" { b.news.push(.NoPlugin(why)) }
+            // Or the same link does nothing from then on, also after No.
+            b.pages[i].send(.Stay)
+            return
+        }
         // An error page can only ask for the same once more, and that counts as if the user or the page around it did.
         return match b.pages[i].role { .Tab(tab) => b.reload(tab), .Child(around) => b.leave_frame(id, number, around, typed(b.pages[i].url), b.pages[i].initiator.clone()), _ => {} }
     }
     if n.method == "GET" && b.page(number) is .Some(i) && b.pages[i].role is .Tab(tab) && b.tab(tab) is .Some(t) && b.tabs[t].is_own() { b.profile.went(b.pages[i].origin, n.url) }
+    // What a page made itself is only there under an address of its own.
+    if n.source.is_some() && !(n.url.starts_with("blob:") && (try url.parse(n.url, .None)) is .Ok(u) && u.origin() != "null" && u.origin() == b.net.origin(number)) { n.source = .None }
+    if !asked && n.source.is_none() && n.download.is_none() && n.url.starts_with("blob:") { n = b.seek_blob(id, number, move n) ?? return }
     // Nothing may be in a tab yet that a script opened just now.
     if n.window != 0 && !n.new_tab && b.opened_tab(number, n.window) is .Some(t) {
         n.reload = n.reload && b.may_repeat(number, b.tabs[t].live)
@@ -168,12 +200,12 @@ priv fn Browser.page_named(b: Browser, number: u32, name: str) -> Option<u32> ne
 /// page of a tab can also go after the user did something in the frame that wants it.
 fn Browser.may_steer(b: Browser, number: u32, to: u32) -> bool needs { std.sys.Clock } {
     let i = b.page(number) ?? return false
-    let is_ours = false
+    let (is_ours, is_file) = (false, b.is_file(i))
     let at = to
     loop {
         if at == number { return true }
         let k = b.page(at) ?? return false
-        if b.pages[i].origin != "null" && b.pages[k].origin == b.pages[i].origin { is_ours = true }
+        if b.pages[i].origin != "null" && b.pages[k].origin == b.pages[i].origin || is_file && b.is_file(k) { is_ours = true }
         let .Child(around) = b.pages[k].role else { break }
         at = around
     }
@@ -206,12 +238,13 @@ fn Browser.pass_windows(mut b: Browser, old: u32, new: u32) {
     let (Some(o), Some(n)) = (b.page(old), b.page(new)) else { return }
     let origin = b.pages[n].origin.clone()
     if origin == "null" || b.pages[o].origin != origin || b.pages[o].coop != b.pages[n].coop { return }
-    let all: Vec<(u32, str, str)> = []
+    let all: Vec<(u32, (str, str), Option<u32>)> = []
     for t in 0..b.tabs.len() {
         if !(b.tabs[t].opener is .Some((by, _)) && by == old) || b.little(b.tabs[t].window).is_some() { continue }
         let id = page.HANDED + b.take_number() % 0x1000_0000
         b.tabs[t].opener = .Some((new, id))
-        all.push((id, b.tabs[t].window_name.clone(), if origin_of(b.tabs[t].url) == origin { b.tabs[t].url.clone() } else { "" }))
+        let near: Option<u32> = if b.page(b.tabs[t].live) is .Some(k) && b.host_of(b.tabs[t].live) == b.host_of(new) { .Some(b.pages[k].alias) } else { .None }
+        all.push((id, (b.tabs[t].window_name.clone(), if origin_of(b.tabs[t].url) == origin { b.tabs[t].url.clone() } else { "" }), near))
     }
     if !all.is_empty() { b.pages[n].send(.Windows(move all)) }
 }
@@ -314,9 +347,11 @@ pub fn Browser.leave_little(mut b: Browser, token: str) needs { Machine } {
     b.news.push(.Raise(token.clone()))
 }
 
-/// A page closes a tab that it opened, or wants it in front, which it can have after the user did something there.
+/// A page closes a tab that it opened, or wants it in front, which it can have after the user did something there. The tab that opened its own comes to the front when
+/// the page names it: by the target of a link or a form, or by `open('', 'its name')`.
 fn Browser.tend_window(mut b: Browser, number: u32, window: u32, close: bool) needs { Machine } {
-    let t = b.opened_tab(number, window) ?? return
+    let opener: Option<(u32, u32)> = if window == page.OPENER && !close && b.meant(number, window) is .Some(k) { b.top_of(b.pages[k].number) } else { .None }
+    let t = (if opener is .Some((_, tab)) { b.tab(tab) } else { b.opened_tab(number, window) }) ?? return
     let id = b.tabs[t].id
     if close { return b.shut(id) }
     if !b.is_real(number) { return }

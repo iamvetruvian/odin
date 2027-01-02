@@ -119,7 +119,7 @@ priv fn control_set(mut p: page.Page, x: Extra, n: dom.NodeId, v: js.Value) fail
                 // The first time, what was there becomes the default.
                 if !p.dom.controls[c].value_set { p.dom.controls[c].value = p.dom.text_content(n) }
                 p.dom.controls[c].value_set = true
-                p.dom.replace_children_with_text(n, move text)
+                put_output(mut p, n, text)
             }
             .Input if p.dom.input_type(n) is .Hidden | .Submit | .Image | .Reset | .Button | .Checkbox | .Radio => {
                 p.dom.set_attr(n, "value", text_or_empty(mut p, v)?)
@@ -130,7 +130,14 @@ priv fn control_set(mut p: page.Page, x: Extra, n: dom.NodeId, v: js.Value) fail
                 }
                 p.dom.set_files(n, [])
             }
-            _ => p.dom.set_value(n, text_or_empty(mut p, v)?, false)
+            _ => {
+                let text = text_or_empty(mut p, v)?
+                let c = p.dom.control(n)
+                let was = (p.dom.controls[c].from, p.dom.controls[c].to)
+                p.dom.set_value(n, text, false)
+                // Chrome says so of every field, but it means something only where the caret is.
+                if n == p.dom.focus && p.dom.is_text_field(n) && (p.dom.controls[c].from, p.dom.controls[c].to) != was { send_soon(mut p, n, "selectionchange") }
+            }
         }
         .Min | .Max | .Low | .High | .Optimum => set_gauge(mut p, x, n, v)?
         .DefaultValue => {
@@ -227,7 +234,7 @@ priv fn control_do(mut p: page.Page, x: ExtraDo, n: dom.NodeId, a: js.Args) -> j
         }
         .SetRangeText => set_range_text(mut p, n, a)?
         .StepUp | .StepDown => {
-            let by = if a.len == 0 { 1 } else { js.to_int32(mut p, p.vm.arg(a, 0))? }
+            let by = if p.vm.arg(a, 0).is_undefined() { 1 } else { js.to_int32(mut p, p.vm.arg(a, 0))? }
             step(mut p, n, if x is .StepUp { by.to_f64() } else { -by.to_f64() })?
         }
         .Item => {
@@ -336,7 +343,10 @@ priv fn stepped(d: dom.Dom, n: dom.NodeId, by: f64) -> Option<str> {
     let kind = d.input_type(n)
     let l = d.limits(n)
     if (l.min ?? std.f64.NEG_INFINITY) > (l.max ?? std.f64.INFINITY) { return .None }
-    let before = dom.to_number(kind, d.value(n)) ?? 0.0
+    let now = dom.to_number(kind, d.value(n))
+    let before = now ?? 0.0
+    // A day ends, for whoever goes in steps.
+    if kind == .Time { l = dom.Limits { min: .Some(l.min ?? 0.0), max: .Some(l.max ?? 86_399_999.0), ..l } }
     let .Some(size) = l.step else {
         // With `step=any` the arrows go on by 1 from any number.
         let after = before + by
@@ -344,11 +354,13 @@ priv fn stepped(d: dom.Dom, n: dom.NodeId, by: f64) -> Option<str> {
     }
     let at = (before - l.base) / size
     // From between two steps, the first one only goes to the next.
-    let k = if l.at(at.round()) == before { at.round() + by } else if by > 0.0 { at.floor() + by } else { at.ceil() + by }
+    let fits = l.fits(before)
+    let k = if fits { at.round() + by } else if by > 0.0 { at.floor() + by } else { at.ceil() + by }
     if l.min is .Some(min) { k = k.max(((min - l.base) / size - 1.0e-9).ceil()) }
     if l.max is .Some(max) { k = k.min(((max - l.base) / size + 1.0e-9).floor()) }
     let after = l.at(k)
-    if by > 0.0 && after < before || by < 0.0 && after > before { return .None }
+    // From nothing it goes to the first that is possible, also the other way, and so does one step from between two of them, as in Chrome.
+    if now.is_some() && (fits || by.abs() > 1.0) && (by > 0.0 && after < before || by < 0.0 && after > before) { return .None }
     .Some(dom.from_number(kind, after))
 }
 
@@ -394,6 +406,7 @@ priv fn known_controls(mut p: page.Page, n: dom.NodeId) -> u32 fails { js.Throw 
 
 /// `select.add(option, before)`
 priv fn add_option(mut p: page.Page, select: dom.NodeId, a: js.Args) fails { js.Throw } {
+    bring_element(mut p, p.vm.arg(a, 0), [.Option, .Optgroup])?
     let option = node_arg(mut p, a, 0)?
     if !p.dom.is_tag(option, .Option) && !p.dom.is_tag(option, .Optgroup) {
         fail js.type_error(mut p, "The value provided is not of type '(HTMLOptionElement or HTMLOptGroupElement)'.")
@@ -429,6 +442,7 @@ priv fn set_option_count(mut p: page.Page, select: dom.NodeId, count: u32) {
 
 /// `select[i] = option`, and the same on its `options`.
 priv fn set_option(mut p: page.Page, select: dom.NodeId, i: u32, v: js.Value) fails { js.Throw } {
+    bring_element(mut p, v, [.Option])?
     let all = p.dom.options(select)
     if v.is_nullish() {
         if i < all.len() { p.dom.remove(all[i]) }
@@ -482,22 +496,23 @@ priv fn element_prop(mut p: page.Page, n: dom.NodeId, k: js.Key) -> Option<js.De
     }
     if !p.dom.is_tag(n, .Form) || p.vm.is_symbol_key(k) || p.vm.is_private_key(k) { return .None }
     let word = p.dom.words.find(p.vm.key_text(k)) ?? return .None
-    let id = (try known_controls(mut p, n)).ok()?
-    let found = p.web.lists.cells[id].nodes.filter { c => is_called(p.dom, c, word) }
+    if word == dom.NO_WORD { return .None }
+    let found = controls_called(p.dom, n, word)
     if found.is_empty() {
-        // Images count only when there is no control of that name.
-        let image = p.dom.following(n, n)
-        while image.is_some() && !(p.dom.is_tag(image, .Img) && is_called(p.dom, image, word)) { image = p.dom.following(image, n) }
-        // The parser can have given it some that are elsewhere.
-        p.dom.owners.for_each { k, form =>
-            let x = dom.NodeId { i: k }
-            if image.is_none() && form == n && p.dom.is_tag(x, .Img) && p.dom.form_of(x) == n && is_called(p.dom, x, word) { image = x }
-        }
-        if image.is_none() { return .None }
-        found.push(image)
+        // Images count only when there is no control of that name. The parser can have given it some that are elsewhere.
+        found.push(p.dom.called(word, controls_top(p.dom, n)).find({ x => p.dom.is_tag(x, .Img) && p.dom.form_of(x) == n }) ?? once_called(mut p.dom, n, word)?)
     }
+    if found.len() == 1 { p.dom.note_name(n, word, found[0]) }
     let v = if found.len() > 1 { new_list(mut p, .Group, n, [word]) } else { wrap(mut p, found[0]) }
     .Some(js.Desc.data(v, js.CONFIGURABLE))
+}
+
+/// What a script already got from this form by a name that it no longer has. The standard forgets it when it leaves the form, also if it comes back.
+priv fn once_called(mut d: dom.Dom, form: dom.NodeId, word: dom.Word) -> Option<dom.NodeId> {
+    let (n, turn) = d.past_names.get_cloned((form, word))?
+    if d.nodes[n.i].turn == turn && d.form_of(n) == form { return .Some(n) }
+    let _ = d.past_names.remove((form, word))
+    .None
 }
 
 /// The value of a RadioNodeList: that of the radio button that is on.
@@ -527,6 +542,9 @@ priv fn output_default(d: dom.Dom, n: dom.NodeId) -> str {
     let c: view dom.Control = d.controls[d.nodes[n.i].control]
     if c.value_set { c.value.clone() } else { d.text_content(n) }
 }
+
+/// Puts text into an `<output>`. What says that already stays, as in Chrome (`site/js/outreset.html`): Svelte goes on with the text node that it knows.
+priv fn put_output(mut p: page.Page, n: dom.NodeId, text: str) { if p.dom.text_content(n) != text { p.dom.replace_children_with_text(n, text.clone()) } }
 
 // --- Progress and meter -------------------------------------------------------------------------
 

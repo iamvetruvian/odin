@@ -25,14 +25,14 @@ test "the tab that nobody looked at for the longest time sleeps, and is there ag
             }
             for (k, left) in [(0u64, 3u64), (1, 1), (2, 2)] { b.pages[b.page(b.tabs[k].live) ?? 0].left_at = left * SECOND }
             let (now, first) = (STAYS_FRESH + 2 * SECOND, b.tabs[1].live)
-            b.tabs[1].visits[0].scroll_y = 700.0
+            b.tabs[1].visits[0].scroll = (0.0, 700.0)
             assert b.make_room(now) && asleep_in(b) == [ids[1]] && b.pages[b.page(first) ?? 0].process.is_none() && b.tabs[1].page == first && b.tabs[1].title == "b"
             assert b.make_room(now) && asleep_in(b) == [ids[1], ids[2]]
             // The next one was seen a second too late for that, and the last one shows.
             assert !b.make_room(now) && b.make_room(now + SECOND) && !b.make_room(now * 9) && asleep_in(b) == [ids[0], ids[1], ids[2]]
             b.select(ids[1])
             b.tick()
-            assert asleep_in(b) == [ids[0], ids[2]] && b.tabs[1].going is .Some(g) && g.url == "https://b.example/" && g.how is .To(0) && b.tabs[1].visits[0].scroll_y == 700.0
+            assert asleep_in(b) == [ids[0], ids[2]] && b.tabs[1].going is .Some(g) && g.url == "https://b.example/" && g.how is .To(0) && b.tabs[1].visits[0].scroll == (0.0, 700.0)
         }
     } }
 }
@@ -53,8 +53,13 @@ test "a tab stays awake for whoever still needs its page" {
             b.pages[i].acted = true
             assert !b.may_sleep(t)
             b.pages[i].minds_before = false
-            b.pages[i].is_written = true
-            assert !b.may_sleep(t)
+            // Keys alone are no writing: only the page says what somebody changed there.
+            for (key, text, down) in [("Enter", "", false), (" ", " ", true), ("Enter", "\r", true), ("a", "a", true)] {
+                b.pages[i].send(.Key(page.KeyPress { down, key: key.clone(), code: "", text: text.clone(), mods: 0, repeat: false }))
+                assert b.may_sleep(t)
+            }
+            b.say(n, .Wrote)
+            assert !b.may_sleep(t) && !b.put_to_sleep(id) && asleep_in(b) == []
             b.pages[i].is_written = false
             b.tabs[t].home = "https://a.example/"
             assert !b.may_sleep(t)
@@ -67,9 +72,31 @@ test "a tab stays awake for whoever still needs its page" {
             b.grants = []
             // The answer to a form would have to be asked for again.
             b.tabs[t].visits[0].form = .Some(("text/plain", [1]))
-            assert !b.may_sleep(t)
+            assert !b.may_sleep(t) && !b.put_to_sleep(id) && asleep_in(b) == []
             b.tabs[t].visits[0].form = .None
+            assert b.may_sleep(t) && b.put_to_sleep(id) && b.put_to_sleep(id) && asleep_in(b) == [id]
+        }
+    } }
+}
+
+test "a page that was only clicked and scrolled sleeps, and a frame that says somebody wrote keeps it awake" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (id, top) = b.pretend_tab("https://a.example/")
+            b.settle_in(top, "a")
+            let t = b.tab(id) ?? 0
+            let _ = b.pretend_tab("https://b.example/")
             assert b.may_sleep(t)
+            // A click and a wheel reach the page, and nothing there says that somebody changed something.
+            b.send(top, press(.Down))
+            b.send(top, press(.Up))
+            b.send(top, .Wheel { x: 5.0, y: 6.0, dx: 0.0, dy: 120.0, mods: 0, at: 0.0 })
+            assert b.may_sleep(t)
+            let frame = b.pretend(.Child(top), 1, "https://a.example/in")
+            assert !b.pages[b.page(frame) ?? 0].is_written
+            b.say(frame, .Wrote)
+            assert b.pages[b.page(frame) ?? 0].is_written && b.pages[b.page(top) ?? 0].is_written
+            assert !b.may_sleep(t) && !b.put_to_sleep(id) && asleep_in(b).is_empty()
         }
     } }
 }
