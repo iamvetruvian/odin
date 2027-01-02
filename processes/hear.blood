@@ -411,12 +411,12 @@ priv fn clean_console_message(m: page.Message, origin_page: u32, elsewhere: bool
     }
 }
 
-priv fn Browser.deliver_console_tab(mut b: Browser, t: u64, m: page.Message) {
+priv fn Browser.deliver_console_tab(mut b: Browser, t: u64, move m: page.Message) {
     // Requests that failed are told anyway.
     if m.level is .Error && !m.elsewhere && !m.text.starts_with("Failed to load ") { b.tabs[t].note(console_line(m)) }
     if m.level is .Error { b.tabs[t].tools_errors = b.tabs[t].tools_errors.saturating_add(1) }
     else if m.level is .Warning { b.tabs[t].tools_warnings = b.tabs[t].tools_warnings.saturating_add(1) }
-    b.tabs[t].say(m)
+    b.tabs[t].say(move m)
     b.stir_bits(t, page.DIRTY_CONSOLE)
 }
 

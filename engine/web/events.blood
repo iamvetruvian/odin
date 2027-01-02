@@ -1801,7 +1801,7 @@ priv fn push_listener_bucket(mut buckets: Vec<(str, Vec<js.Value>)>, ev_type: st
             return
         }
     }
-    buckets.push((ev_type, [entry]))
+    buckets.push((ev_type.clone(), [entry]))
 }
 
 priv fn log_monitored_event(mut p: page.Page, target: js.Object, e: js.Object, ev_type: str) {
@@ -1821,7 +1821,7 @@ priv fn log_monitored_event(mut p: page.Page, target: js.Object, e: js.Object, e
     p.tools.has_event_monitors = false
     let type_val = p.vm.new_str(ev_type.clone())
     if p.tools.active {
-        let (plain, parts) = (try format_console_args(mut p, [type_val.value(), e.value()])) ?? (ev_type.clone(), "[{\"t\":${json(ev_type)}}]")
+        let (plain, parts) = (try format_console_args(mut p, [type_val.value(), e.value()])).ok() ?? (ev_type.clone(), "[{\"t\":${json(ev_type)}}]")
         say_rich(mut p, .Log, plain, rich_envelope(p, "plain", parts, ""))
     } else {
         say(mut p, .Log, "$ev_type ${inspect(mut p, e.value())}")

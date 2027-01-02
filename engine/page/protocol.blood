@@ -7,6 +7,7 @@ namespace page
 
 /// From the browser to the page. `Start` comes first, then `Open`, then the document itself as
 /// the response to request 0. Several pages can share a process: `near.blood`.
+@budget(max_steps: 20000000)
 @derive(bind.Pack)
 pub enum In {
     /// Whatever follows is for the page that the browser calls this, until the next one. 0 is the first page of

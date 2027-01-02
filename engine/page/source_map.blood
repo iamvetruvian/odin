@@ -131,11 +131,11 @@ fn Page.map_came(mut p: Page, address: str, l: Load) {
 
 priv fn resolve_mapped_place_parts(address: str, name: str, row: u32, at: u32) -> (str, u32, u32) {
     let path = if name.starts_with("file://") { name[7..].clone() }
-        else if name.find("/./") is .Some(dot) { name[dot + 3..].clone() }
-        else if name.contains("/") { name }
+        else if (try name.find("/./")).ok() is .Some(dot) { name[dot + 3..].clone() }
+        else if name.contains("/") { name.clone() }
         else {
             let bare = address.split("?")[0].clone()
-            if bare.rfind("/") is .Some(slash) { "${bare[..slash + 1]}$name" } else { name }
+            if (try bare.rfind("/")).ok() is .Some(slash) { "${bare[..slash + 1]}$name" } else { name.clone() }
         }
     (path, row, at)
 }

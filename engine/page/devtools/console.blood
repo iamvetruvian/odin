@@ -25,7 +25,7 @@ pub fn sanitize_console_style(raw: str) -> str {
     for decl in decls {
         if seen >= MAX_CONSOLE_STYLE_DECLS { break }
         seen += 1
-        let .Some(colon) = decl.find(":") else { continue }
+        let .Some(colon) = (try decl.find(":")).ok() else { continue }
         let key = decl[..colon].trim().lower()
         let val = decl[colon + 1..].trim()
         if val.is_empty() || val.len() > MAX_CONSOLE_STYLE_VALUE { continue }
@@ -84,7 +84,7 @@ priv fn is_safe_color_value(lo: str) -> bool {
 }
 
 priv fn sanitize_font_weight(lo: str) -> Option<str> {
-    if lo is "normal" | "bold" | "bolder" | "lighter" { return .Some(lo) }
+    if lo is "normal" | "bold" | "bolder" | "lighter" { return .Some(lo.clone()) }
     let n = std.num.parse_u64(lo)?
     if n >= 100 && n <= 900 { .Some("$n") } else { .None }
 }
@@ -102,7 +102,7 @@ priv fn sanitize_text_decoration(lo: str) -> Option<str> {
 }
 
 priv fn sanitize_font_size(lo: str) -> Option<str> {
-    if lo is "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large" | "xx-large" | "smaller" | "larger" { return .Some(lo) }
+    if lo is "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large" | "xx-large" | "smaller" | "larger" { return .Some(lo.clone()) }
     if lo.ends_with("px") {
         let n = parse_finite(lo[..lo.len() - 2])?
         return .Some("${format_num(n.max(8.0).min(32.0))}px")
@@ -398,9 +398,9 @@ priv fn push_candidate(mut seen: Set<str>, mut exact_own: Vec<str>, mut ci_own: 
     if !is_exact && !is_ci { return }
     let _ = seen.insert(name.clone())
     if own {
-        if is_exact { exact_own.push(name) } else { ci_own.push(name) }
+        if is_exact { exact_own.push(name.clone()) } else { ci_own.push(name.clone()) }
     } else {
-        if is_exact { exact_inh.push(name) } else { ci_inh.push(name) }
+        if is_exact { exact_inh.push(name.clone()) } else { ci_inh.push(name.clone()) }
     }
 }
 
@@ -416,7 +416,7 @@ priv fn collect_obj_keys(mut p: Page, start_obj: js.Object, prefix: str, allow_n
     while cur.is_some() && depth < MAX_COMPLETE_PROTO_DEPTH {
         let own = depth == 0
         let shape = p.vm.objs[cur.id].shape
-        let props = p.vm.props_of(shape)
+        let props = p.vm.props_of(shape).to_vec()
         let n_props = std.num.min(props.len(), 512)
         for i in 0..n_props {
             let k = props[i].key
@@ -489,7 +489,7 @@ pub fn Page.complete_expr(mut p: Page, source: str, cursor: u32) -> str {
         let depth = 0u32
         while cur.is_some() && depth < MAX_COMPLETE_PROTO_DEPTH {
             let shape = p.vm.objs[cur.id].shape
-            let props = p.vm.props_of(shape)
+            let props = p.vm.props_of(shape).to_vec()
             let n_props = std.num.min(props.len(), 512)
             for i in 0..n_props {
                 let k = props[i].key
@@ -566,7 +566,7 @@ priv fn find_key_for_getter(mut p: Page, obj: js.Object, key: str, is_symbol: bo
     let depth = 0u32
     while cur.is_some() && depth < MAX_COMPLETE_PROTO_DEPTH {
         let shape = p.vm.objs[cur.id].shape
-        let props = p.vm.props_of(shape)
+        let props = p.vm.props_of(shape).to_vec()
         for i in 0..props.len() {
             let k = props[i].key
             if k == js.NO_KEY { continue }
@@ -617,7 +617,7 @@ priv fn parse_config_value(mut p: Page, config: str) -> js.Value {
     let r = try js.json_parse(mut p, p.vm.new_str(config.clone()), false)
     match r {
         .Ok(v) => v
-        .Err(_) => p.vm.new_str(config).value()
+        .Err(_) => p.vm.new_str(config.clone()).value()
     }
 }
 

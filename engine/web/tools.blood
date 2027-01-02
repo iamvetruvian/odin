@@ -265,7 +265,7 @@ pub fn maybe_log_monitored_call(mut p: page.Page, f: js.Value, at: u32, count: u
 priv fn expand_event_types(mut p: page.Page, spec: js.Value) -> Vec<str> fails { js.Throw } {
     let raw: Vec<str> = []
     if spec.is_undefined() {
-        for cat in ["mouse", "key", "touch", "pointer", "control"] { raw.push(cat) }
+        for cat in ["mouse", "key", "touch", "pointer", "control"] { raw.push(cat.clone()) }
     } else if spec.is_str() {
         raw.push(p.vm.text(spec.as_str()))
     } else if spec.is_obj() {
@@ -292,7 +292,7 @@ priv fn expand_event_types(mut p: page.Page, spec: js.Value) -> Vec<str> fails {
 
 priv fn push_unique_str(mut out: Vec<str>, s: str) {
     for i in 0..out.len() { if out[i] == s { return } }
-    out.push(s)
+    out.push(s.clone())
 }
 
 priv fn util_monitor_events(mut p: page.Page, target_val: js.Value, types_val: js.Value, on: bool) fails { js.Throw } {

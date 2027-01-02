@@ -69,7 +69,7 @@ priv fn obey_console(mut p: page.Page, f: ConsoleDo, a: js.Args) fails { js.Thro
                 for x in args {
                     let calls = js.error_calls(mut p, x)
                     if !calls.is_empty() {
-                        for c in calls { all_calls.push(c) }
+                        for c in calls { all_calls.push(c.clone()) }
                     }
                 }
                 if all_calls.is_empty() { all_calls = js.error_calls(mut p, js.type_error(mut p, "").value) }
@@ -218,7 +218,7 @@ priv fn say_rich(mut p: page.Page, level: page.Level, text: str, rich: str) {
     let (url, line, column) = js.error_position(mut p, js.type_error(mut p, "").value)
     let indent = "  ".repeat(console_depth(p))
     let shown = shortened(text, MAX_MESSAGE)
-    let bounded = if rich.len() <= MAX_RICH_BYTES { rich } else { "" }
+    let bounded = if rich.len() <= MAX_RICH_BYTES { rich.clone() } else { "" }
     p.out.push(.Console(page.Message { level, text: "$indent${shown.replace("\n", "\n$indent")}", url, line, column, rich: bounded }))
 }
 
