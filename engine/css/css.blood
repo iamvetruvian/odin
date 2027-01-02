@@ -754,6 +754,15 @@ priv fn split_top_comma(s: str) -> (str, Option<str>) {
     (s.trim().clone(), .None)
 }
 
+priv fn starts_ci(s: str, at: u64, lit: str) -> bool {
+    let n = lit.len()
+    if at + n > s.len() { return false }
+    for k in 0..n {
+        if std.text.ascii_lower(s.byte(at + k)) != lit.byte(k) { return false }
+    }
+    true
+}
+
 priv fn Css.trace_expand(
     mut c: Css, d: dom.Dom, n: dom.NodeId, set: u32, input: str,
     mut seen: Vec<str>, mut steps: Vec<TraceStep>, depth: u32,
@@ -767,11 +776,10 @@ priv fn Css.trace_expand(
         let ch = input.byte(i)
         let fn_name = ""
         if (ch is 'v' | 'V' | 'e' | 'E' | 'a' | 'A' | 'i' | 'I') && (i == 0 || !is_name(input.byte(i - 1))) {
-            let head = input[i..std.num.min(i + 5, len)].ascii_lower_str()
-            if head.starts_with("var(") { fn_name = "var" }
-            else if head.starts_with("env(") { fn_name = "env" }
-            else if head.starts_with("attr(") { fn_name = "attr" }
-            else if head.starts_with("if(") { fn_name = "if" }
+            if starts_ci(input, i, "var(") { fn_name = "var" }
+            else if starts_ci(input, i, "env(") { fn_name = "env" }
+            else if starts_ci(input, i, "attr(") { fn_name = "attr" }
+            else if starts_ci(input, i, "if(") { fn_name = "if" }
         }
         if fn_name == "" {
             out.push_byte(input.byte(i))
@@ -902,7 +910,7 @@ priv fn Css.trace_if(
         let cond = b[..split_at].trim()
         let val = b[split_at + 1..].trim()
         let matched = cond.eq_ignore_ascii_case("else")
-        if !matched && cond.ascii_lower_str().starts_with("style(") && cond.ends_with(")") {
+        if !matched && starts_ci(cond, 0, "style(") && cond.ends_with(")") {
             let sc = cond[6..cond.len() - 1].trim()
             if (try sc.find(":")) is .Ok(sc_at) {
                 let lhs = sc[..sc_at].trim()
