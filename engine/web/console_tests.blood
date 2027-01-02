@@ -280,11 +280,11 @@ test "all 17 Console Utilities, Worker vs Document split, monitor/unmonitor, mon
     let _ = d.tools_ask(.Enter { custom_formatters: false })
     let _ = d.run("document.body.innerHTML = '<button id=b>go</button><span class=s>1</span>'; class Foo {} globalThis.f1 = new Foo(); globalThis.f2 = new Foo(); globalThis.hot = x => x + 1;")
     // Document has all DOM + common utilities.
-    let doc_ok = d.tools_ask(.RunOpts { source: "[typeof $_, typeof $0, typeof $, typeof $$, typeof $x, typeof dir, typeof dirxml, typeof table, typeof copy, typeof inspect, typeof getEventListeners, typeof monitor, typeof unmonitor, typeof monitorEvents, typeof unmonitorEvents, typeof debug, typeof undebug, typeof queryObjects, typeof clear, typeof profile, typeof profileEnd].every(t => t === 'function' || t === 'undefined')", user_activation: false })
+    let doc_ok = d.tools_ask(.RunOpts { source: r"[typeof $_, typeof $0, typeof $, typeof $$, typeof $x, typeof dir, typeof dirxml, typeof table, typeof copy, typeof inspect, typeof getEventListeners, typeof monitor, typeof unmonitor, typeof monitorEvents, typeof unmonitorEvents, typeof debug, typeof undebug, typeof queryObjects, typeof clear, typeof profile, typeof profileEnd].every(t => t === 'function' || t === 'undefined')", user_activation: false })
     assert doc_ok.contains("\"threw\":false") && doc_ok.contains("true")
     let _ = d.tools_ask(.RunOpts { source: "globalThis.lastCheck = 42; 42", user_activation: false })
-    assert d.tools_ask(.RunOpts { source: "$_", user_activation: false }).contains("\"text\":\"42\"")
-    assert d.tools_ask(.RunOpts { source: "$x('//button')[0].id", user_activation: false }).contains("\"text\":\"b\"")
+    assert d.tools_ask(.RunOpts { source: r"$_", user_activation: false }).contains("\"text\":\"42\"")
+    assert d.tools_ask(.RunOpts { source: r"$x('//button')[0].id", user_activation: false }).contains("\"text\":\"b\"")
     assert d.tools_ask(.RunOpts { source: "queryObjects(Foo).length", user_activation: false }).contains("\"text\":\"2\"")
     assert d.tools_ask(.RunOpts { source: "dir({x:1}); dirxml(document.body); table([{a:1}]); debug(hot); undebug(hot); profile('p'); profileEnd('p'); clear(); 7", user_activation: false }).contains("\"text\":\"7\"")
     // copy() allowed during direct sync REPL eval and top-level await even when user_activation == false.
@@ -311,13 +311,13 @@ test "all 17 Console Utilities, Worker vs Document split, monitor/unmonitor, mon
     let _ = d.tools_ask(.RunOpts { source: "monitor(Math.abs); Math.abs(-5); unmonitor(Math.abs)", user_activation: false })
     assert d.p.tools.monitored_natives.is_empty()
     // monitorEvents category presets + getEventListeners.
-    let _ = d.tools_ask(.RunOpts { source: "const b = $('#b'); const fn = () => {}; b.addEventListener('click', fn, { once: true }); monitorEvents(b, 'mouse')", user_activation: false })
-    let gl = d.tools_ask(.RunOpts { source: "getEventListeners($('#b')).click.length", user_activation: false })
+    let _ = d.tools_ask(.RunOpts { source: r"const b = $('#b'); const fn = () => {}; b.addEventListener('click', fn, { once: true }); monitorEvents(b, 'mouse')", user_activation: false })
+    let gl = d.tools_ask(.RunOpts { source: r"getEventListeners($('#b')).click.length", user_activation: false })
     assert gl.contains("\"text\":\"1\"")
     d.p.out.clear()
     let _ = d.run("document.getElementById('b').click()")
     assert d.console_messages().any({ m => m.text.contains("click") })
-    let _ = d.tools_ask(.RunOpts { source: "unmonitorEvents($('#b'))", user_activation: false })
+    let _ = d.tools_ask(.RunOpts { source: r"unmonitorEvents($('#b'))", user_activation: false })
     assert !d.p.tools.has_event_monitors
     // Worker realm excludes DOM utilities while retaining common utilities.
     let w = page.Page.new()
@@ -325,8 +325,8 @@ test "all 17 Console Utilities, Worker vs Document split, monitor/unmonitor, mon
     let w_scope = typed_scope(mut w)
     let w_shape = w.vm.objs[w_scope.id].shape
     let w_names: Vec<str> = [w.vm.key_text(w.vm.props_of(w_shape)[i].key) for i in 0..w.vm.props_of(w_shape).len()]
-    assert w_names.contains("$_") && w_names.contains("copy") && w_names.contains("queryObjects")
-    assert !w_names.contains("$0") && !w_names.contains("$") && !w_names.contains("$x") && !w_names.contains("getEventListeners") && !w_names.contains("monitorEvents")
+    assert w_names.contains(r"$_") && w_names.contains("copy") && w_names.contains("queryObjects")
+    assert !w_names.contains(r"$0") && !w_names.contains(r"$") && !w_names.contains(r"$x") && !w_names.contains("getEventListeners") && !w_names.contains("monitorEvents")
 }
 
 test "lazy getter metadata, private/Promise/Proxy/memory tags, and custom devtoolsFormatters" {

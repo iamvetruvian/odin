@@ -1775,7 +1775,7 @@ pub fn get_event_listeners(mut p: page.Page, target: js.Value) -> js.Value {
             }
             if already { continue }
             let ts = p.vm.new_str(ev_type.clone())
-            let fn_val = handler_function(mut p, o, ts.as_str())
+            let fn_val = handler_function(mut p, o, ts)
             if fn_val.is_nullish() { continue }
             let entry = p.vm.new_object()
             p.vm.put(entry, "listener", fn_val)
