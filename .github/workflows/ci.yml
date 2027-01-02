@@ -64,7 +64,9 @@ jobs:
       matrix:
         chunk:
           - name: engine-page
-            cmd: 'blood test $(git grep -l ''^test "'' -- engine/page | grep -v ''^engine/page/devtools/'') --timeout 90'
+            cmd: 'blood test $(git grep -l ''^test "'' -- engine/page | grep -vE ''^engine/page/(devtools/|lab_tests\.blood$)'') --timeout 90'
+          - name: engine-page-lab
+            cmd: 'blood test engine/page/lab_tests.blood --timeout 90'
           - name: engine-page-devtools
             cmd: 'blood test engine/page/devtools --timeout 90'
           - name: engine-web-layout
