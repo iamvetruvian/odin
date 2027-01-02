@@ -38,7 +38,7 @@ jobs:
           persist-credentials: false
       - run: |
           avail_mb=$(df -Pm /mnt | awk 'NR==2{print $4}')
-          free_mb=$((avail_mb - 7168))
+          free_mb=$((avail_mb - 2048))
           if [ "$free_mb" -ge 3072 ]; then
             swap_gb=$((free_mb / 1024))
             [ "$swap_gb" -gt 20 ] && swap_gb=20
@@ -94,7 +94,7 @@ jobs:
       # The compiler and full page.Page tests can take more than the 16 GB of these machines at one moment.
       - run: |
           avail_mb=$(df -Pm /mnt | awk 'NR==2{print $4}')
-          free_mb=$((avail_mb - 7168))
+          free_mb=$((avail_mb - 2048))
           if [ "$free_mb" -ge 3072 ]; then
             swap_gb=$((free_mb / 1024))
             [ "$swap_gb" -gt 20 ] && swap_gb=20
@@ -124,7 +124,7 @@ jobs:
           persist-credentials: false
       - run: |
           avail_mb=$(df -Pm /mnt | awk 'NR==2{print $4}')
-          free_mb=$((avail_mb - 7168))
+          free_mb=$((avail_mb - 2048))
           if [ "$free_mb" -ge 3072 ]; then
             swap_gb=$((free_mb / 1024))
             [ "$swap_gb" -gt 20 ] && swap_gb=20
