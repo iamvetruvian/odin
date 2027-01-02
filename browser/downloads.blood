@@ -830,7 +830,7 @@ fn Browser.begin_download(mut b: Browser, tab: u32, number: u32, h: page.Head, s
     // The server's name wins. Only a suggestion or a URL needs an ending.
     let name = disposition_name(header(h, "content-disposition")) ?? url.download_name(name_of(suggestion, h.url), header(h, "content-type"))
     let save_to = if b.downloads.find_index({ d => d.number == number }) is .Some(p) { b.downloads[p].save_to.clone() } else { "" }
-    let target = if save_to == "" { b.save_choice(tab, by) } else { .None }
+    let target: Option<SaveAs> = if save_to == "" { b.save_choice(tab, by) } else { .None }
     let ask_now = b.should_ask_download(tab) && save_to == "" && target.is_none()
     let (temp_dir, temp_path, path) = if ask_now {
         let (dir, tp) = make_save_temp(name) catch {

@@ -73,17 +73,20 @@ jobs:
         #    workspace, and warm cache hits lift the 500-test cap (starving 16 GiB runners).
         #    Use directory targets, pure *_tests.blood file lists, or exact <ns>.<test name>
         #    targets via Python subprocess.call (as in engine-page-inline).
-        # 2. Keep the 6 engine/page shards disjoint and gap-free across all 67 test-bearing
-        #    files / 1,341 tests (tests-a + tests-b + inline + lab-a + lab-b + devtools).
-        # 3. Use directory targets for all other subsystems (never pass non-test file paths).
-        # 4. Keep BLOOD_JOBS: 1, timeout-minutes: 60, and --timeout 90 on test shards to
-        #    contain peak RAM and absorb ~2x GitHub-hosted runner speed variance.
+        # 2. Keep the 7 engine/page shards disjoint and gap-free across all 67 test-bearing
+        #    files / 1,341 tests (tests-a + tests-b + tests-c + inline + lab-a + lab-b + devtools).
+        # 3. Keep all 20 shards on directory targets (other subsystems), pure *_tests.blood lists,
+        #    or exact <ns>.<test name> targets (never pass non-test file paths).
+        # 4. Keep BLOOD_JOBS: 1, timeout-minutes: 60, --timeout 90, and shell: bash .github/room.sh {0}
+        #    (13G MemoryMax) on test shards to contain peak RAM and prevent 16 GiB VM freezes.
         # 5. Validate edits statically with yaml.safe_load, partition checks, and ast.parse.
         chunk:
           - name: engine-page-tests-a
             cmd: 'blood test $(git grep -l ''^test "'' -- engine/page | grep -E ''^engine/page/[a-m][^/]*_tests\.blood$'' | grep -v ''^engine/page/lab_tests\.blood$'') --timeout 90'
           - name: engine-page-tests-b
-            cmd: 'blood test $(git grep -l ''^test "'' -- engine/page | grep -E ''^engine/page/[^a-m/][^/]*_tests\.blood$'') --timeout 90'
+            cmd: 'blood test $(git grep -l ''^test "'' -- engine/page | grep -E ''^engine/page/[n-r][^/]*_tests\.blood$'') --timeout 90'
+          - name: engine-page-tests-c
+            cmd: 'blood test $(git grep -l ''^test "'' -- engine/page | grep -E ''^engine/page/[^a-r/][^/]*_tests\.blood$'') --timeout 90'
           - name: engine-page-inline
             cmd: 'python3 -c ''import re, subprocess; q = chr(34); fs = [f for f in subprocess.check_output(["git", "grep", "-l", "^test " + q, "--", "engine/page"], text=True).splitlines() if not f.startswith("engine/page/devtools/") and not re.match(r"^engine/page/[^/]*_tests\.blood$", f)]; ts = [re.search(r"^namespace\s+(\S+)", t, re.M).group(1) + "." + n for f in fs for t in [open(f, encoding="utf-8").read()] for n in re.findall("^test " + q + "([^" + q + "]+)" + q, t, re.M)]; assert ts; print("Running", len(ts), "inline tests across", len(fs), "files", flush=True); raise SystemExit(subprocess.call(["blood", "test", *ts, "--timeout", "90"]))'''
           - name: engine-page-lab-a
@@ -104,8 +107,10 @@ jobs:
             cmd: 'blood test processes system sound --timeout 90'
           - name: browser
             cmd: 'blood test browser --timeout 90'
-          - name: profile-adblock-agent-driver
-            cmd: 'blood test profile adblock agent driver --timeout 90'
+          - name: profile-adblock
+            cmd: 'blood test profile adblock --timeout 90'
+          - name: agent-driver
+            cmd: 'blood test agent driver --timeout 90'
           - name: vulkan
             cmd: 'blood test vulkan --timeout 90'
           - name: plugin
@@ -151,6 +156,7 @@ jobs:
       - run: sh .github/blood.sh
       - run: blood pkg fetch
       - run: ${{ matrix.chunk.cmd }}
+        shell: bash .github/room.sh {0}
 
   build-dev:
     runs-on: ubuntu-24.04
@@ -186,6 +192,7 @@ jobs:
       - run: sh .github/blood.sh
       - run: blood pkg fetch
       - run: blood build odin.main -o ./odin
+        shell: bash .github/room.sh {0}
       - name: Smoke test binary
         run: |
           ./odin --version

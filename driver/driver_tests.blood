@@ -126,7 +126,7 @@ priv fn masked_ws_frame(fin: bool, opcode: u8, payload: [u8], mask: [u8; 4]) -> 
 
 priv fn make_front() -> Front needs { std.sys.Poll } {
     let poll = std.sys.Poll.open() ?? std.sys.test_poller()
-    Front { program: "/usr/bin/true", port: 4444, poll: move poll, listener: -1, launched: .None }
+    Front { program: "/usr/bin/true", port: 4444, poll: move poll, listener: -1, launched: .None, folder: "", start: "" }
 }
 
 test "WebSocket open_socket enforces RFC 6455 handshake and session existence" {

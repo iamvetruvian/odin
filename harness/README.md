@@ -67,7 +67,7 @@ All three Blood-compiling jobs share the same swap setup before `actions/cache@v
 
 - Delete unused pre-installed runner SDKs (`/usr/local/lib/android`, `/usr/share/dotnet`, `/opt/ghc`, `/opt/hostedtoolcache/CodeQL`, `/usr/local/share/boost`, `/usr/local/.ghcup`) first so `/mnt` has ample free space.
 - Reserve `8192 MB` free on `/mnt`, skip swap allocation if `< 3072 MB` remains, cap `/mnt/room` at `16G`, and set `vm.swappiness=10`.
-- `blood check` additionally runs under `shell: bash .github/room.sh {0}` (`MemoryMax=13G` cgroup scope) so peak compiler memory swaps rather than freezing the runner VM.
+- `blood check`, `test` (`${{ matrix.chunk.cmd }}`), and `build-dev` (`blood build`) all run under `shell: bash .github/room.sh {0}` (`MemoryMax=13G` cgroup scope with `prlimit --core=0:unlimited`) so peak compiler memory swaps rather than freezing the 16 GiB runner VM.
 - Prevents both OOM kills (`exit 137`) on ~10–12+ GiB `page.Page` / `with_lab` cohorts and `/mnt` disk exhaustion (`No space left on device`).
 
 ### 2. Avoid Blood `0.0.26` Non-Test File `scope=local` 1-Hop Widening
@@ -77,24 +77,25 @@ Passing a non-test production `.blood` file path (for example `engine/page/proto
 | Target Form | Blood Behavior | When to Use in CI |
 |---|---|---|
 | Directory (`engine/page/devtools`, `browser`, `vulkan`, `plugin`) | Runs tests in that folder (`scope=reaching`) | Default for all non-`engine/page` subsystems and `engine/page/devtools` |
-| Pure `*_tests.blood` list (`engine-page-tests-a`, `engine-page-tests-b`) | Runs only tests in those files (no caller widening) | When splitting a heavy folder |
+| Pure `*_tests.blood` list (`engine-page-tests-a`, `engine-page-tests-b`, `engine-page-tests-c`) | Runs only tests in those files (no caller widening) | When splitting a heavy folder |
 | Exact `<namespace>.<test name>` via Python `subprocess.call` (`engine-page-inline`, `engine-page-lab-a`, `engine-page-lab-b`) | Runs only the named tests; handles apostrophes/backticks/spaces safely without moving upstream tests | When a split folder has inline `test "..."` blocks or a single `*_tests.blood` exceeds ~500 tests |
 | Non-test production `.blood` file path | Widens to sibling `*_tests.blood` + 1-hop callers; cache hits lift 500-test cap | **Never use in CI** |
 
-### 3. Post-Sync 18-Shard CI Layout (`477` files, `5,713` tests)
+### 3. Post-Sync 20-Shard CI Layout (`477` files, `5,713` tests)
 
-All `67` test-bearing files (`1,341` tests) under `engine/page/` are partitioned into 6 disjoint shards with zero overlap and zero gaps:
+All `67` test-bearing files (`1,341` tests) under `engine/page/` are partitioned into 7 disjoint shards with zero overlap and zero gaps:
 
 | Shard | Selection | Files | Tests | Target Form |
 |---|---|---:|---:|---|
 | `engine-page-tests-a` | `[a-m][^/]*_tests.blood` (excl. `lab_tests.blood`) | 24 | 257 | Pure `*_tests.blood` list |
-| `engine-page-tests-b` | `[^a-m/][^/]*_tests.blood` | 24 | 471 | Pure `*_tests.blood` list |
+| `engine-page-tests-b` | `[n-r][^/]*_tests.blood` | 10 | 289 | Pure `*_tests.blood` list |
+| `engine-page-tests-c` | `[^a-r/][^/]*_tests.blood` | 14 | 182 | Pure `*_tests.blood` list |
 | `engine-page-inline` | Non-`*_tests.blood` files outside `devtools/` | 14 | 26 | Exact `page.<name>` targets |
 | `engine-page-lab-a` | `engine/page/lab_tests.blood` (`a`–`m`) | 1 | 314 | Exact `page.<name>` targets |
 | `engine-page-lab-b` | `engine/page/lab_tests.blood` (non-`a`–`m`) | *(same 1)* | 254 | Exact `page.<name>` targets |
 | `engine-page-devtools` | `engine/page/devtools` | 4 | 19 | Directory target |
 
-The remaining `410` test-bearing files (`4,372` tests) use 12 pure directory-target shards (0 non-test file paths passed directly to `blood test`):
+The remaining `410` test-bearing files (`4,372` tests) use 13 pure directory-target shards (0 non-test file paths passed directly to `blood test`):
 
 | Shard | Directory Targets | Files | Tests |
 |---|---|---:|---:|
@@ -104,7 +105,8 @@ The remaining `410` test-bearing files (`4,372` tests) use 12 pure directory-tar
 | `net-fido` | `net fido` | 31 | 196 |
 | `processes-system-sound` | `processes system sound` | 41 | 159 |
 | `browser` | `browser` | 27 | 307 |
-| `profile-adblock-agent-driver` | `profile adblock agent driver` | 45 | 209 |
+| `profile-adblock` | `profile adblock` | 27 | 104 |
+| `agent-driver` | `agent driver` | 18 | 105 |
 | `vulkan` | `vulkan` *(Linux-only)* | 3 | 12 |
 | `plugin` | `plugin` | 6 | 37 |
 | `engine-other` | `engine/{audio,crypto,dom,gl,html,media,paint,pdf,rtc,spell,url,wasm}` | 65 | 486 |

@@ -70,7 +70,7 @@ fn Browser.save_unfinished_downloads(mut b: Browser) needs { Machine } {
         if address == "" || first == "" { continue }
         let ask = d.target.is_some() || d.save_to != ""
         // A failed download without a mark has already given its name back. Confirmed post-Save-As temp streams lose their temp dir on exit.
-        let part = if d.temp_dir != "" { .None } else { d.piece }
+        let part: Option<(u64, u64, u64)> = if d.temp_dir != "" { .None } else { d.piece }
         if d.temp_dir != "" || !d.is_running() && !d.can_go_on() { part = .None }
         else if part.is_none() && piece_at(d.path, ask) is .Some((id, _)) { part = .Some(id) }
         // As with tabs, the origin is enough to remember who led there.

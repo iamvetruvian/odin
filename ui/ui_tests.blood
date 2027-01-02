@@ -3048,7 +3048,7 @@ test "the list of the parts of Settings marks the one that somebody went to, als
 
 test "Find in Settings searches headings, choices and hints without changing the search engine" {
     let (state, answers) = settings_shown("\"c.example\",\"z.example\"")
-    let dl_answers = [(answers[0].0.clone(), answers[0].1.replace("\"grants\"", "\"download_dir\":\"/tmp/Downloads\",\"ask_download\":false,\"grants\"")), answers[1].clone()]
+    let dl_answers: Vec<(str, str)> = [(answers[0].0.clone(), answers[0].1.replace("\"grants\"", "\"download_dir\":\"/tmp/Downloads\",\"ask_download\":false,\"grants\"")), answers[1].clone()]
     for (keys, field, count) in [
         ("ask where to save\t", "Always ask where to save each file before downloading", "1 result"), ("photos\t", "Darken websites", "1 result"),
         ("Light\t", "As the system", "1 result"), ("bookmarks", "Search settings", "2 results"),
@@ -3063,8 +3063,9 @@ test "Find in Settings searches headings, choices and hints without changing the
         assert !asked.any({ s => s.contains("\"ui.set\"") || s.contains("ui.find") || s.contains("ui.suggest") })
     }
     // In sidebar mode #bar-setting stays visible too, controlling the sidebar #books row.
+    // Default "side 240" has bar='never', so Tab enters the radiogroup on the checked radio.
     let (_, problem, side) = interface_told([state.clone()], answers, [], 1000.0, "⌕bookmarks\t", 1, .None, 0, "side 240")
-    assert problem == "" && side.contains("Always show bookmarks bar") && side.contains("2 results")
+    assert problem == "" && side.contains("Never show bookmarks bar") && side.contains("2 results")
     let (asked, wrong, here) = interface_told([state], answers, [], 1000.0, "⌕zzzz\u{1b}\t", 1, .None, 0, "{SIDE}", 600.0, 1.0, false, INTERFACE, 900.0, .Some(700.0))
     assert wrong == "" && here.contains("As the system") && !here.contains("Nothing matches.")
     assert asked.contains("polite: All settings shown.")
@@ -3238,13 +3239,13 @@ test "the Home button and its keys go here or behind, even after hiding the butt
         odin.with_lab(true) { mut b =>
             let (id, _) = b.pretend_tab("https://a.example/", 0, 1)
             let (s, d) = (plain_shell(1), Desktop { display: odin.window.Display.new(-1), wishes: odin.window.Wishes.open() })
-            assert !describe_settings(d, b).contains("\"home\"")
+            assert !describe_settings(s, d, b).contains("\"home\"")
             let home = std.json.Value.parse(r#"{"do":"home"}"#) ?? .Null
             let behind = std.json.Value.parse(r#"{"do":"home behind"}"#) ?? .Null
             let _ = serve(mut s, mut d, mut b, "ui.key", home)
             assert b.tabs.len() == 1 && b.tabs[0].going.is_none()
             b.options.only_opens = true
-            assert describe_settings(d, b).contains("\"home\":false")
+            assert describe_settings(s, d, b).contains("\"home\":false")
             assert change_setting(mut d, mut b, "home", true, "")
             assert change_setting(mut d, mut b, "home-address", false, "https://b.example/")
             assert !change_setting(mut d, mut b, "home-address", false, "https://")
@@ -4058,7 +4059,7 @@ test "bookmarks bar modes and renamed settings labels work across browser and we
     dl_t.arrive(.Push, "about:blank", .None, 3)
     let fresh_t = odin.Tab { id: 4, page: 4, live: 4, url: "about:blank", title: "", session: Map.new(), told: Set.new() }
     fresh_t.arrive(.Push, "about:blank", .None, 4)
-    let probe = "run('ui.ready'); setTimeout(async () => { await draw_settings(); const h2 = $('of-look').textContent, theme = $('shades-of').textContent, bsec = $('bar-of').textContent, places = settings.querySelector('[name=places]').nextElementSibling.firstChild.textContent; const rl = $('recent-limit'); const rl_val = rl.value, rl_max = rl.max; const on_settings = !$('shelf').hidden; run('ui.says', { h2, theme, bsec, places, rl_val, rl_max, on_settings }) }, 2800)"
+    let probe = "run('ui.ready'); setTimeout(async () => { await draw_settings(); const h2 = $('of-look').textContent, theme = $('shades-of').textContent, bsec = $('bar-of').firstChild.textContent, places = settings.querySelector('[name=places]').nextElementSibling.firstChild.textContent; const rl = $('recent-limit'); const rl_val = rl.value, rl_max = rl.max; const on_settings = !$('shelf').hidden; run('ui.says', { h2, theme, bsec, places, rl_val, rl_max, on_settings }) }, 2800)"
     let html = INTERFACE.replace("run('ui.ready')", probe).replace("const is = await run('ui.settings')", "const is = { search: 'https://duckduckgo.com/?q=%s', grants: [], dark: 'light', night: false, places: true, recent_limit: 5, small: false, newer: false }")
     let st_settings = "{\"name\":\"state\",\"data\":${describe(0, [web.clone(), settings_t, dl_t.clone(), fresh_t.clone()], [], 2, false, false, false, [])}}"
     let (asked_s, wrong_s, _) = interface_told([st_settings], [], [], 4000.0, "", 1, .None, 0, "top 240 bar-new", 600.0, 1.0, false, html)
@@ -4088,17 +4089,21 @@ test "Ctrl+Shift+B toggles between never and last_bar_mode in both top-tab and s
 
 test "bare new tab hides Reopen preview titles even when non-empty last entries arrive" {
     let t = odin.Tab { id: 1, page: 1, live: 1, url: "about:blank", title: "", session: Map.new(), told: Set.new() }
+    t.arrive(.Push, "about:blank", .None, 1)
     let new_state = "{\"name\":\"state\",\"data\":${describe(0, [t], [], 1, false, false, false, [])}}"
     let bare = "{\"found\":[],\"last\":[\"Secret Work Tab\",\"Bank Statement\"],\"bare\":true}"
-    let heard = INTERFACE.replace("run('ui.ready')", "run('ui.ready'); addEventListener('focusin', e => run('ui.says', { text: e.target.ariaLabel || '' }))")
-    let (asked, wrong, here) = interface_told([new_state], [("ui.suggest", bare)], [], 1000.0, "↓", 1, .None, 0, "{SIDE}", 600.0, 1.0, false, heard)
+    let there = INTERFACE.replace("run('ui.ready')", "run('ui.ready'); setInterval(() => { const e = $('offer0'); if (e) e.tabIndex = -1, e.focus() }, 200)")
+    let heard = there.replace("e.tabIndex = -1, e.focus()", "e.tabIndex = -1, e.focus(), run('ui.says', { hint: $('address').ariaDescription, text: [...e.querySelectorAll('span:not([aria-hidden=true])')].map(x => x.textContent).join(''), label: e.ariaLabel || '' })")
+    let (asked, wrong, here) = interface_told([new_state], [("ui.suggest", bare)], [], 1000.0, "", 1, .None, 0, "{SIDE}", 600.0, 1.0, false, heard)
     assert wrong == "" && here.contains("Reopen the last 2 tabs")
+    assert asked.any({ x => x.contains("ui.says") && x.contains("\"hint\":\"Down arrow: Reopen the last 2 tabs\"") && x.contains("\"text\":\"Reopen the last 2 tabs\"") && x.contains("\"label\":\"\"") })
     assert !here.contains("Secret Work Tab") && !here.contains("Bank Statement")
     assert !asked.any({ x => x.contains("Secret Work Tab") || x.contains("Bank Statement") })
 }
 
 test "downloads-page supports keyboard navigation and right-click context menu" {
     let t = odin.Tab { id: 1, page: 1, live: 1, url: "about:blank", title: "Downloads", has_downloads: true, session: Map.new(), told: Set.new() }
+    t.arrive(.Push, "about:blank", .None, 1)
     let state = "{\"name\":\"state\",\"data\":${describe(0, [t], [], 1, false, false, false, [])}}"
     let files = r#"{"name":"files","data":[{"id":1,"name":"Alpha.zip","state":"done","part":1,"text":"10 B","copy":true,"shows":false},{"id":2,"name":"Beta.pdf","state":"done","part":1,"text":"19 B","copy":true,"shows":true}]}"#
     let probe = INTERFACE.replace("run('ui.ready')", "run('ui.ready'); odin.on('dlfocus', () => $('dl-list').querySelector('.what')?.focus())")
@@ -4114,12 +4119,13 @@ test "downloads-page supports keyboard navigation and right-click context menu" 
 }
 
 test "docked DevTools auto-retargets when focusing another pane in a Split View row" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, odin.Sockets, odin.Paper, odin.window.Memory, odin.Jail, std.Unsafe, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, odin.Sockets, odin.Paper, odin.window.Memory, odin.Jail, std.Unsafe, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
         odin.with_lab(true) { mut b =>
             let (t1, _) = b.pretend_tab("https://a.example/", 0, 1)
             let (t2, _) = b.pretend_tab("https://b.example/", 0, 1)
             let _ = b.put_beside(t2, t1, false)
             let tools_page = b.pretend(.Tools(1), 0, "about:devtools")
+            b.flush_tools_window(1)
             b.open_tools(t1, true)
             b.select(t1)
             let shells: Vec<Shell> = [Shell { tools_page, tools_dock: .Right, ..plain_shell(1) }]
@@ -4134,5 +4140,5 @@ test "docked DevTools auto-retargets when focusing another pane in a Split View 
                 assert !b.tabs[i1].has_tools && b.tabs[i2].has_tools
             }
         }
-    }
+    } }
 }
