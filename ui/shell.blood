@@ -4304,9 +4304,11 @@ priv fn Shell.tell_focus(mut s: Shell, mut d: Desktop, mut b: odin.Browser) need
         if s.tools_page != 0 { b.send(s.tools_page, .Focused(is_focused)) }
         return s.tell_caret(mut d, mut b)
     }
-    b.send(s.face, .Focused(is_focused && s.focus_target == .Interface))
-    b.send(s.live, .Focused(is_focused && (s.focus_target == .Page || s.is_choosing)))
-    if s.tools_page != 0 { b.send(s.tools_page, .Focused(is_focused && s.focus_target == .Tools)) }
+    let in_face = s.focus_target == .Interface || s.is_typing
+    let in_tools = !in_face && s.focus_target == .Tools
+    b.send(s.face, .Focused(is_focused && in_face))
+    b.send(s.live, .Focused(is_focused && ((!in_face && !in_tools) || s.is_choosing)))
+    if s.tools_page != 0 { b.send(s.tools_page, .Focused(is_focused && in_tools)) }
     s.tell_caret(mut d, mut b)
 }
 
