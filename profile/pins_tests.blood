@@ -5,6 +5,7 @@ namespace odin
 fn side_of(b: Browser, window: u32) -> str needs { std.sys.Fs } {
     let (out, strip): (Vec<str>, Vec<u32>) = ([], b.strip(window))
     for k in b.kept() {
+        if !b.profile.side_roots().contains(root_in(k.folder)) { continue }
         let place = b.space_with(k.folder)
         if place != EVERYWHERE && place != b.space_of(window) { continue }
         if k.is_folder { out.push("${k.folder[(k.folder.rfind("/") ?? 0) + 1..]}/"); continue }
@@ -182,18 +183,18 @@ test "the bar of bookmarks has what somebody puts there, and with the tabs at th
             assert b.drop_folder(work) == 2 && bar_of(b) == ":two A link, :z Starred"
             b.set_star("https://n.example/n", "New", true)
             b.bring_folder()
-            assert bar_of(b) == was && b.profile.is_starred("https://n.example/n")
+            assert bar_of(b) == "$was, :n New" && b.profile.is_starred("https://n.example/n")
             assert b.drop_folder(work) == 2
             b.show_side(true)
-            assert bar_of(b) == ":two A link, :z Starred"
+            assert bar_of(b) == ":two A link, :z Starred, :n New"
             // The same page can be a favourite, and stays that whatever becomes of it in the bar.
             let (fave, _) = b.pretend_tab("https://f.example/f")
             b.pin(fave, "", FAVOURITES, "")
             b.pin(0, "https://f.example/f", BAR, "")
             b.pin(one, "", BAR, "")
-            assert b.kept().len() == 5 && b.tabs[b.tab(fave) ?? 0].home == "https://f.example/f" && b.tabs[b.tab(one) ?? 0].home == ""
+            assert b.kept().len() == 6 && b.tabs[b.tab(fave) ?? 0].home == "https://f.example/f" && b.tabs[b.tab(one) ?? 0].home == ""
             b.unpin("https://f.example/f", BAR, 0)
-            assert b.kept().len() == 4 && b.tabs[b.tab(fave) ?? 0].home == "https://f.example/f"
+            assert b.kept().len() == 5 && b.tabs[b.tab(fave) ?? 0].home == "https://f.example/f"
         }
     } }
 }

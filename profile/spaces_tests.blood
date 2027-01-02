@@ -226,7 +226,7 @@ test "what somebody brings along from another side has its place at ours, and co
             // Nobody had done anything with our first one.
             assert [(s.name.clone(), s.colour.clone(), s.is_apart) for s in b.spaces()] == [("Personal", "sky", false), ("Apart", "moss", true), ("Apart 2", "plum", false)]
             assert b.space_of(window) == 0 && side_of(b, window) == "(mail) (one) Soups/ (two) | *today" && b.profile.is_starred("https://t.example/today")
-            assert [k.folder.clone() for k in b.kept()] == ["Favourites", "Pinned", "Pinned/Soups", "Pinned/Soups", "Apart", "Apart 2"]
+            assert [k.folder.clone() for k in b.kept()] == ["Favourites", "Pinned", "Pinned/Soups", "Pinned/Soups", "Apart", "Apart 2", "Bookmarks"]
             assert b.move_in(faves, all) == "Nothing new from Arc. Your sign-ins stayed in Arc." && b.spaces().len() == 3
             all[1].pins.push(shelved_page("Pinned/Soups", "four"))
             assert b.move_in(faves, all) == "From Arc: 1 pinned tab. Your sign-ins stayed in Arc." && side_of(b, window) == "(mail) (one) Soups/ (two) (four) | *today"
@@ -327,14 +327,14 @@ test "importing bookmarks again puts loose ones in their folders after the bar" 
             let path = "${b.profile.folder}/links.html"
             let bar = r##"<H3 PERSONAL_TOOLBAR_FOLDER="true">Bar</H3><DL><A HREF="https://a.example/">A</A></DL>"##
             std.sys.Fs.write(path, std.bytes.of_str(bar)) ?? ()
-            assert b.import_stars("", path).0 == "New bookmarks: 1" && b.profile.stars == ["[$BAR]", "https://a.example/ A"]
+            assert b.import_stars("", path).0 == "New bookmarks: 1" && b.profile.stars == ["https://a.example/ A"]
             assert b.set_star("https://b.example/", "Mine", true)
             // The file starts with the menu. A new address in both places keeps its place on the bar.
             let longer = bar.replace("</DL>", "<A HREF=\"https://d.example/\">D</A></DL>")
             let page = "<DL><H3>Old</H3><DL><A HREF=\"https://b.example/\">B</A></DL><A HREF=\"https://c.example/\">C</A><A HREF=\"https://d.example/\">Again</A>$longer</DL>"
             std.sys.Fs.write(path, std.bytes.of_str(page)) ?? ()
             assert b.import_stars("", path).0 == "New bookmarks: 3" && b.import_stars("", path).0 == "You have all of them already."
-            assert b.profile.stars == ["[$BAR]", "https://a.example/ A", "https://d.example/ D", "[$BAR/Other bookmarks]", "[$BAR/Other bookmarks/Old]", "https://b.example/ Mine", "[$BAR/Other bookmarks]", "https://c.example/ C", "[Bookmarks]"]
+            assert b.profile.stars == ["https://a.example/ A", "https://d.example/ D", "[$BAR/Other bookmarks]", "[$BAR/Other bookmarks/Old]", "https://b.example/ Mine", "[$BAR/Other bookmarks]", "https://c.example/ C", "[Bookmarks]"]
         }
     } }
 }

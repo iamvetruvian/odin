@@ -332,7 +332,7 @@ test "a page slides, but not what lies over it, nor the line around the window" 
             shown[(y * 12 + x).to_u64()] = if is_there { last[(row * 12 + from).to_u64()] } else { next[(y * 12 + x).to_u64()] }
         } }
         let stays: Vec<Part> = if Part.of(0, 8, 5, 2).of_both(sheet) is .Some(p) { [p] } else { [] }
-        stays.append_move(edges(right, down, sheet, 12, 10, round))
+        stays.append_move(edges(right, down, sheet, 12, 10, 15, [round, round]))
         for p in left_behind(stays, right, down, sheet) {
             let p = p.inside(12, 10) ?? continue
             for y in p.y0..p.y1 { for x in p.x0..p.x1 { shown[(y * 12 + x).to_u64()] = next[(y * 12 + x).to_u64()] } }
@@ -1510,7 +1510,7 @@ test "what stays at the side opens with a click, and tabs go there and back with
     } }
     assert missing == ""
     // One that leaves the side has the picture of what hung from the mouse: its place in the list is empty. And it hangs just as it was taken.
-    let (out, _, _) = interface_told(news, [], [third, (60.0, 270.0), (400.0, 300.0)], 1000.0, "", 0)
+    let (out, _, _) = interface_told(news, [], [third, (60.0, 300.0), (400.0, 300.0)], 1000.0, "", 0)
     let asked = std.json.Value.parse(out.find({ x => x.contains("ui.carry") }) ?? "")?
     let its = [asked.get("params")?.get(name)?.as_f64() ?? 0.0 for name in ["left", "x", "top", "y", "width"]]
     assert its[0] == its[1] && its[2] - its[3] == 25.0 && its[4] > 200.0
@@ -1556,7 +1556,7 @@ test "the star gives the keyboard to the name, then the folder, then Remove" {
     assert remove.any({ x => x.contains("\"ui.forget\"") && x.contains("\"folder\":\"Bookmarks\"") })
     assert heard.contains("Bookmark removed.") && !interface_told(news, [("\"ui.forget\"", "false")], [], 1000.0, "\t\t\n").2.contains("Bookmark removed.")
     // The list has each folder by its own name: at the end of the whole way there it would be cut off.
-    let deep = [news[0].clone(), news[1].replace("\"Bookmarks\"", "\"Bookmarks\",\"Bookmarks/Other bookmarks/Trips\"")]
+    let deep = [news[0].clone(), news[1].replace("[\"Bookmarks\"", "[\"Bookmarks\",\"Bookmarks/Other bookmarks/Trips\"")]
     assert interface_told(deep, [], [], 1000.0, "\tt\n").0.any({ x => x.contains("\"into\":\"Bookmarks/Other bookmarks/Trips\"") })
     let (leave, _, _) = interface_told(news, [], [], 1000.0, "No\u{1b}\n")
     assert !leave.any({ x => x.contains("\"ui.star\"") || x.contains("\"ui.forget\"") })
@@ -1619,7 +1619,7 @@ test "the bookmarks directly in a folder open in order behind the page and over 
         for i in 0..n { there.push((work.clone(), "https://$i.example/")) }
         let all = [odin.Pin { folder: folder.clone(), is_folder: url == "", url: url.clone(), title: "", icon: "", is_shut: false } for (folder, url) in there]
         let news = ["{\"name\":\"bar\",\"data\":true}", state.clone(), "{\"name\":\"kept\",\"data\":${describe_kept(all, [odin.Space {}])}}", "{\"name\":\"address\",\"data\":false}"]
-        let (asked, wrong, here) = interface_told(news, [], [], 1000.0, "\t\t\t\t$keys")
+        let (asked, wrong, here) = interface_told(news, [], [], 1000.0, "\t\t\t\t\t\t$keys")
         let opens = [x.clone() for x in asked if x.contains("\"ui.open\"")]
         assert wrong == "" && opens.len() == count
         for i in 0..count { assert opens[i].contains("\"url\":\"https://$i.example/\",\"new_tab\":true,\"behind\":true") }
@@ -1637,7 +1637,7 @@ test "Move to leads to the ninth and later folders of bookmarks, and Escape goes
     for i in 1..=12u64 { there.push(("$work/Sub $i", "")) }
     let all = [odin.Pin { folder: folder.clone(), is_folder: url == "", url: url.clone(), title: "", icon: "", is_shut: false } for (folder, url) in there]
     let news = ["{\"name\":\"bar\",\"data\":true}", "{\"name\":\"state\",\"data\":${describe(0, [t], [], 1, false, false, false, [])}}", "{\"name\":\"kept\",\"data\":${describe_kept(all, [odin.Space {}])}}", "{\"name\":\"address\",\"data\":false}"]
-    let reach = "\t\t\t\t\n☰↓↓↓↓→⇥"
+    let reach = "\t\t\t\t\t\t\n☰↓↓↓↓→⇥"
     for (keys, heard) in [("", "Work/Sub 12"), ("\u{1b}", "Move to"), ("←\u{1b}", "a.example")] {
         let (_, wrong, here) = interface_told(news, [], [], 1000.0, "$reach$keys")
         assert wrong == "" && here.contains(heard)
@@ -1920,7 +1920,7 @@ test "no row moves under the mouse while somebody holds a tab, also when the one
     let all = [odin.Pin { folder: "Pinned/Soups", is_folder: url == "", url: url.clone(), title: "", icon: "", is_shut: url == "" } for url in ["", "https://b.example/b"]]
     let news: Vec<str> = ["{\"name\":\"side\",\"data\":null}", states[0].clone(), "{\"name\":\"kept\",\"data\":${describe_kept(all, [odin.Space {}])}}"]
     // The folder, its only row, the line, and the first and the third tab. The press brings the third one to the front.
-    let drag = [(60.0f32, 224.0f32), (60.0, 214.0), (60.0, 180.0)]
+    let drag = [(60.0f32, 254.0f32), (60.0, 244.0), (60.0, 210.0)]
     let (asked, wrong, _) = interface_told(news, [("\"select\",\"params\":{\"tab\":3}", states[1].clone())], drag, 1000.0, "", 0)
     assert wrong == "" && asked.any({ x => x.contains("\"move\",\"params\":{\"tab\":3,\"to\":0}") })
 }
@@ -2109,7 +2109,7 @@ test "two quick clicks on a tab don't close it, though it has its cross there af
     let tabs = [odin.Tab { id, page: 1, live: 1, url: "https://$id.example/", title: "T$id", session: Map.new(), told: Set.new(), row: 7 } for id in 1..=3u32]
     let states = ["{\"name\":\"state\",\"data\":${describe(0, tabs, [], on, false, false, false, [])}}" for on in [1u32, 3]]
     // Of three beside each other the one in front is 148 pixels wide, and the others 38. Its cross shows once the mouse is there, and takes a first click.
-    let cases: Vec<(Vec<(f32, f32)>, (f32, f32), u64)> = [([(214.0f32, 85.0f32)], (214.0, 85.0), 0), ([(120.0, 500.0), (140.0, 84.0)], (140.0, 85.0), 1)]
+    let cases: Vec<(Vec<(f32, f32)>, (f32, f32), u64)> = [([(214.0f32, 115.0f32)], (214.0, 115.0), 0), ([(120.0, 500.0), (140.0, 114.0)], (140.0, 115.0), 1)]
     for (places, last, closed) in cases {
         let (asked, wrong, _) = interface_told(["{\"name\":\"side\",\"data\":null}", states[0].clone()], [("\"select\"", states[1].clone())], places, 1000.0, "", 0, .Some(last))
         assert wrong == "" && asked.any({ a => a.contains("\"select\"") }) == (closed == 0) && asked.count({ a => a.contains("\"ui.close\"") }) == closed
@@ -2360,7 +2360,7 @@ test "a folder in the bookmark bar has the keyboard again once its new name is t
     // The same comes twice: the bar still stands for the first then.
     let news: Vec<str> = ["{\"name\":\"bar\",\"data\":true}", "{\"name\":\"state\",\"data\":${describe(0, [t], [], 1, false, false, false, [])}}", two_in_the_bar("Work"), two_in_the_bar("Work"), "{\"name\":\"address\",\"data\":false}"]
     for (typed, name, times) in [("Play\n", "Play", 1u64), ("Play\u{1b}", "Work", 0)] {
-        let (asked, wrong, here) = interface_told(news, [("\"ui.name_pin\"", two_in_the_bar("Play"))], [], 1000.0, "\t\t\t\t☰↓\n$typed")
+        let (asked, wrong, here) = interface_told(news, [("\"ui.name_pin\"", two_in_the_bar("Play"))], [], 1000.0, "\t\t\t\t\t\t☰↓\n$typed")
         assert "$name $wrong ${here.contains("button \"$name\"")} $here" == "$name  true $here" && asked.count({ x => x.contains("\"ui.name_pin\"") }) == times
     }
 }
@@ -3281,7 +3281,7 @@ test "the settings have the place and the keyboard of a page, and what somebody 
     let missing = ""
     // From field to field with Tab, and with the arrows within a choice.
     for (keys, wanted) in [
-        ("1→", "{\"what\":\"dark\",\"to\":\"light\"}"), ("2 ", "{\"what\":\"night\",\"to\":true}"), ("3→", "{\"how\":\"side\"}"), ("4←", "\"bar\":\"new\""),
+        ("1→", "{\"what\":\"dark\",\"to\":\"light\"}"), ("2 ", "{\"what\":\"night\",\"to\":true}"), ("3→", "\"how\":\"side\""), ("4←", "\"bar\":\"new\""),
         ("5→", "{\"what\":\"zoom\",\"to\":\"105\"}"), ("6 ", "{\"what\":\"home\",\"to\":true}"), ("7 ", "{\"what\":\"places\",\"to\":false}"), ("8→", "{\"what\":\"recent_limit\",\"to\":\"6\"}"), ("9 ", "{\"what\":\"reopens\",\"to\":true}"),
         ("9\t→", "{\"what\":\"search\",\"to\":\"https://www.google.com/search?q=%s\"}"), ("9\t→→→→→\thttps://a.example/%s\t", "{\"what\":\"search\",\"to\":\"https://a.example/%s\"}"),
         ("9\t\t ", "{\"what\":\"guess\",\"to\":true}"), ("9\t\t\t ", "{\"what\":\"quiet\",\"to\":false}"), ("9\t\t\t\t\n\t\t\t\t\n", "\"ui.clear\""),
@@ -3712,7 +3712,7 @@ test "a tab that is pulled out at the side says where the first one stands, also
         let news = ["{\"name\":\"kept\",\"data\":${describe_kept(all, [odin.Space { id, name: "S$id", ..odin.Space {} } for id in 0..spaces])}}", state.clone()]
         let (asked, wrong, _) = interface_told(news, [], [(100.0, 215.0), (400.0, 300.0), (420.0, 320.0)], 1000.0, "", 0, .None, 0, "side 240", 600.0, 1.0, false, html)
         let told: Vec<str> = [x.split("\"first\":")[1].split("}")[0].clone() for x in asked if x.contains("\"first\":")]
-        assert "$wrong${told.len()}" == "2" && told[0] == told[1] && !found.contains(told[0])
+        assert "$wrong${told.len()}" == "2" && told[0] == told[1] && if spaces == 2 { told[0] == found[1] } else { !found.contains(told[0]) }
         found.push(told[0].clone())
     }
 }
@@ -3748,7 +3748,7 @@ test "a finger on the bar: a tap goes to a tab, and else it takes one along, scr
     ]
     // At the side, where many scroll down.
     let beside: Vec<(Vec<str>, Vec<(f32, f32)>, str)> = [
-        (few, [(100.0, 98.0), (100.0, 110.0), (100.0, 140.0), (100.0, 142.0)], "move {\"tab\":1,\"to\":1}, move {\"tab\":1,\"to\":1}"), (many, [(100.0, 300.0), (100.0, 260.0), (100.0, 200.0), (100.0, 150.0)], ""),
+        (few, [(100.0, 128.0), (100.0, 140.0), (100.0, 170.0), (100.0, 172.0)], "move {\"tab\":1,\"to\":1}, move {\"tab\":1,\"to\":1}"), (many, [(100.0, 300.0), (100.0, 260.0), (100.0, 200.0), (100.0, 150.0)], ""),
     ]
     for (side, all_of) in [("{SIDE}", cases), ("side 240", beside)] { for (states, places, want) in all_of {
         let (asked, wrong, _) = interface_told(["{\"name\":\"state\",\"data\":$x}" for x in states], [], places, 1000.0, "", 1, .None, 0, side)
@@ -3954,7 +3954,7 @@ test "downloads button shows circular progress ring, multi-file progress, and co
     // Dropdown shows both running files with speed/ETA and conditional Full Download History button.
     let (_, wrong_empty, empty_hit) = interface_told([state.clone(), "{\"name\":\"files\",\"data\":[]}", "{\"name\":\"downloads\",\"data\":null}"], [], [], 1000.0, "\t\t")
     assert wrong_empty == "" && !empty_hit.contains("Full Download History")
-    let (asked_all, wrong_all, here_all) = interface_told([state.clone(), two_running, "{\"name\":\"downloads\",\"data\":null}"], [], [], 1000.0, "\t\t\t")
+    let (asked_all, wrong_all, here_all) = interface_told([state.clone(), two_running, "{\"name\":\"downloads\",\"data\":null}"], [], [], 1000.0, "\t\t\t\t")
     assert wrong_all == "" && here_all.contains("Full Download History") && !asked_all.any({ x => x.contains("\"do\":\"downloads\"") })
     let (asked_go, wrong_go, _) = interface_told([state, "{\"name\":\"files\",\"data\":[{\"id\":1,\"name\":\"a.zip\",\"url\":\"https://a.example/a.zip\",\"state\":\"running\",\"got\":50,\"size\":100,\"speed\":\"2 MB/s\",\"eta\":\"25 s left\",\"text\":\"2 MB/s · 25 s left · 50 B of 100 B\",\"part\":0.5,\"begun\":1700000000,\"again\":false,\"goes_on\":false}]}", "{\"name\":\"downloads\",\"data\":null}"], [], [], 1000.0, "\t\t\n")
     assert wrong_go == "" && asked_go.any({ x => x.contains("\"ui.key\"") && x.contains("\"do\":\"downloads\"") })

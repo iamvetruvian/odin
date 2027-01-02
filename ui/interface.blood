@@ -391,6 +391,7 @@ input::placeholder { color: var(--soft); }
 /* Proxy status button in the toolbar and sidebar footer. */
 #proxy { width: auto; max-width: 112px; min-width: 0; flex: 0 1 auto; height: 32px; padding: 0 7px; display: flex; align-items: center; gap: 5px; overflow: hidden; color: var(--soft); }
 .side #proxy { height: 28px; min-width: 24px; max-width: 92px; padding: 0 6px; }
+html:not(.side) #proxy { flex-shrink: 0; }
 #proxy.on { color: var(--ink); background: var(--pick); }
 #proxy.on:hover { background: var(--hover); }
 #proxy.on:active, #proxy.on[aria-expanded=true] { background: var(--press); }
@@ -418,7 +419,7 @@ input::placeholder { color: var(--soft); }
 /* Above the page it keeps the place of the address, while that is in the middle of the window. */
 #slot { height: 32px; background: var(--field); }
 #row #slot { flex: 1; min-width: 0; margin: 0 6px; display: flex; border-radius: var(--corner); }
-html:not(.side) :is(#sheet, #panes, #bar > #slot, #books, #faves, #space-row, #lists, #agents, #foot, #pull, #verge) { display: none; }
+html:not(.side) :is(#sheet, #bar > #slot, #books, #faves, #space-row, #lists, #agents, #foot, #pull, #verge) { display: none; }
 .side #bar { position: fixed; left: 0; top: 0; bottom: 0; width: var(--wide); display: flex; flex-direction: column; padding: 8px; background: none; border: 0;
     --hover: color-mix(in srgb, var(--raised) 45%, transparent); --press: color-mix(in srgb, var(--raised) 80%, transparent); --field: color-mix(in srgb, var(--raised) 60%, transparent); }
 .side :is(.tab, #slot) { border-radius: var(--corner); }
@@ -5089,7 +5090,8 @@ odin.on('files', files => {
     })
     for (const e of old.values()) e.remove()
     show('no_files', !files.length)
-    if (files.length) $('downloads').ariaLabel = 'Downloads'
+    $('downloads').ariaLabel = files.length ? 'Downloads' : `Downloads. ${$('no_files').textContent}`
+    if (!files.length && open === 'downloads') close_sheet()
     const ring = $('loads-ring'), arc = $('loads-arc')
     ring.classList.toggle('busy', on.length > 0)
     const all_known = on.length > 0 && on.every(f => f.size !== null && f.size > 0)

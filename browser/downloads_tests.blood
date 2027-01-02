@@ -912,6 +912,7 @@ test "a full list forgets finished files before partial ones and never stops a d
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
         with_lab(true) { mut b =>
             let (id, top) = b.pretend_tab("https://a.example/")
+            b.ask_to_save(true)
             b.save_file(id, top, "old.bin", [1, 2], "")
             assert b.downloads.len() == 1 && b.downloads[0].choosing()
             let (old, part) = (b.downloads[0].id, b.downloads[0].part())

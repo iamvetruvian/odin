@@ -4088,7 +4088,7 @@ priv fn Shell.typed_into(s: Shell) -> u32 {
     match s.focus_target {
         .Interface => s.face
         .Tools => s.tools_page
-        .Page => s.shown
+        .Page => if s.is_typing { s.face } else { s.shown }
     }
 }
 
@@ -4272,8 +4272,7 @@ priv fn Shell.end_choosing(mut s: Shell, mut d: Desktop, mut b: odin.Browser) ne
 /// Gives the keyboard to the interface or to the page.
 priv fn Shell.focus(mut s: Shell, mut d: Desktop, mut b: odin.Browser, face: bool) needs { Desk } {
     let target: FocusTarget = if face { .Interface } else { .Page }
-    if s.focus_target == target {
-        if face && std.mem.replace(mut s.is_choosing, false) { s.tell_focus(mut d, mut b) }
+    if s.focus_target == target && s.is_typing == face {
         if s.is_due { s.tell_caret(mut d, mut b) }
         return
     }

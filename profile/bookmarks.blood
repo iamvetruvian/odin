@@ -58,15 +58,16 @@ priv const MOST_WAIT: u64 = 100_000_000
 /// asked for.
 fn Profile.add_stars(mut p: Profile, all: [(str, str, str)]) -> u64 needs { std.sys.Fs } {
     p.read_stars()
-    let (shelf, known, count): (Vec<Shelved>, Set<str>, u64) = (shelve(p.stars), Set.new(), 0)
+    let (shelf, known, on_bar, count): (Vec<Shelved>, Set<str>, Set<str>, u64) = (shelve(p.stars), Set.new(), Set.new(), 0)
     for x in shelf { let _ = known.insert(address_in(x.line)) }
     for (folder, from, title) in all {
         let address = (url.parse(from.trim(), .None) catch { url.BadUrl { .. } => continue }).text()
         if !can_star(address) || address.len() > 4000 { continue }
+        if folder == BAR { let _ = on_bar.insert(address.clone()) }
         let line = "$address ${one_line(cut(title, MAX_TITLE))}".trim()
         if !known.insert(address.clone()) {
-            // It keeps its name.
-            let i = if folder == "" || folder == OTHERS { continue } else { shelf.find_index({ x => x.folder == OTHERS && x.line.starts_with(address) && address_in(x.line) == address }) ?? continue }
+            // It keeps its name. An address seen on the bar in this batch stays at the root.
+            let i = if folder == "" || folder == OTHERS || on_bar.contains(address) { continue } else { shelf.find_index({ x => x.folder == OTHERS && x.line.starts_with(address) && address_in(x.line) == address }) ?? continue }
             line = (shelf.try_remove(i) ?? continue).line
         }
         if folder != "" { make_folders(mut shelf, folder) }
