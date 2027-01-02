@@ -183,6 +183,9 @@ def test_microbench_evaluator() -> None:
     sla_ly = [{"name": "page.bench_devtools_layout_overlay_paint", "stats": {"min_ns_per_iter": 700_000.0, "allocs_per_iter": 1.0, "heap_bytes_per_iter": 16.0, "buffer_copies_per_iter": 0.0}}]
     st_sla4, _, _, _, bugs_sla4, _ = evaluate_microbench_entries(sla_ly, None)
     _assert(st_sla4 == "FAIL" and any("BENCH-SLA-" in b.id for b in bugs_sla4), "layout overlay paint > 0.5ms must FAIL hard SLA")
+    sla_ee = [{"name": "page.bench_devtools_eager_eval", "stats": {"min_ns_per_iter": 6_000_000.0, "allocs_per_iter": 1.0, "heap_bytes_per_iter": 16.0, "buffer_copies_per_iter": 0.0}}]
+    st_sla5, _, _, _, bugs_sla5, _ = evaluate_microbench_entries(sla_ee, None)
+    _assert(st_sla5 == "FAIL" and any(b.id == "BENCH-SLA-BENCH_DEVTOOLS_EAGER_EVAL" for b in bugs_sla5), "eager eval > 5ms must FAIL hard SLA")
 
 
 def test_crawl_parity_and_agent_gates() -> None:
@@ -294,32 +297,43 @@ def test_devtools_static_and_kept_fault_injection() -> None:
         styles_js: str = "const ok = 1;",
         layout_js: str = "const ok = 1;",
         css_editors_js: str = "const ok = 1;",
+        console_js: str = "const ok = 1;",
+        object_view_js: str = "const ok = 1;",
         include_overlay: bool = True,
         include_diagnose: bool = True,
         include_layout: bool = True,
         include_css_editors: bool = True,
+        include_console_domain: bool = True,
+        include_page_console: bool = True,
+        devtools_format: int = 2,
         iface_txt: str = "// clean\n",
         shell_txt: str = "// clean\n",
     ) -> None:
         rels = [
             "devtools/registry.blood", "devtools/router.blood", "devtools/ui/parts.blood",
-            "devtools/ui/settings.blood", "devtools/ui/console.blood", "devtools/ui/network.blood",
+            "devtools/ui/settings.blood", "devtools/ui/network.blood",
             "engine/page/devtools/router.blood", "engine/page/devtools/dom.blood", "engine/page/devtools/styles.blood",
         ]
         if include_overlay:
             rels.append("engine/page/devtools/overlay.blood")
         if include_diagnose:
             rels.append("engine/css/diagnose.blood")
+        if include_console_domain:
+            rels.append("devtools/domains/console.blood")
+        if include_page_console:
+            rels.append("engine/page/devtools/console.blood")
         for rel in rels:
             p = root / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text('const X: str = r##""##\n', encoding="utf-8")
         (root / "engine/package.blood").write_text("caps: []\n", encoding="utf-8")
         (root / "engine/page/protocol.blood").write_text("pub const TOOLS_PROTO_VER: u32 = 1\n", encoding="utf-8")
-        (root / "devtools/prefs.blood").write_text("const DEVTOOLS_FORMAT: u8 = 1\n", encoding="utf-8")
+        (root / "devtools/prefs.blood").write_text(f"const DEVTOOLS_FORMAT: u8 = {devtools_format}\n", encoding="utf-8")
         (root / "devtools/ui/core.blood").write_text(f"<script>{core_js}</script>\n", encoding="utf-8")
         (root / "devtools/ui/elements.blood").write_text(f'const PART_ELEMENTS: str = r##"{elements_js}"##\n', encoding="utf-8")
         (root / "devtools/ui/styles.blood").write_text(f'const PART_STYLES: str = r##"{styles_js}"##\n', encoding="utf-8")
+        (root / "devtools/ui/console.blood").write_text(f'const PART_CONSOLE: str = r##"{console_js}"##\n', encoding="utf-8")
+        (root / "devtools/ui/object_view.blood").write_text(f'const PART_OBJECT_VIEW: str = r##"{object_view_js}"##\n', encoding="utf-8")
         if include_layout:
             (root / "devtools/ui/layout.blood").write_text(f'const PART_LAYOUT: str = r##"{layout_js}"##\n', encoding="utf-8")
         if include_css_editors:
@@ -328,7 +342,7 @@ def test_devtools_static_and_kept_fault_injection() -> None:
         (root / "ui/interface.blood").write_text(iface_txt, encoding="utf-8")
         (root / "ui/shell.blood").write_text(shell_txt, encoding="utf-8")
         (root / "profile").mkdir(parents=True, exist_ok=True)
-        dt_line = "assert DEVTOOLS_FORMAT == 1\n" if kept_has_dt else ""
+        dt_line = f"assert DEVTOOLS_FORMAT == {devtools_format}\n" if kept_has_dt else ""
         (root / "profile/kept_tests.blood").write_text(
             'assert is_read<Vec<(net.Cookie, i64)>>("00")\n'
             'assert is_read<Vec<(net.Cookie, i64, str)>>("00")\n'
@@ -397,12 +411,36 @@ def test_devtools_static_and_kept_fault_injection() -> None:
         ok, details, bugs, _m = evaluate_devtools_static(root)
         _assert(not ok and any(b.id == "DT-FORBIDDEN-SINK" for b in bugs), f"innerHTML in css_editors.blood must fail: {details}")
 
-    for flag in ("include_diagnose", "include_layout", "include_css_editors"):
+    for flag in ("include_diagnose", "include_layout", "include_css_editors", "include_console_domain", "include_page_console"):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             make_tree(root, "const ok = 1;", "const ok = 1;", **{flag: False})
             ok, details, bugs, _m = evaluate_devtools_static(root)
             _assert(not ok and any(b.id == "DT-MISSING-FILE" for b in bugs), f"missing {flag} must fail: {details}")
+
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        make_tree(root, "const ok = 1;", "const ok = 1;", console_js="x" * 25_000)
+        ok, details, bugs, _m = evaluate_devtools_static(root)
+        _assert(not ok and any(b.id == "DT-CONSOLE-BUDGET" for b in bugs), f"25 KB console.blood must fail: {details}")
+
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        make_tree(root, "const ok = 1;", "const ok = 1;", object_view_js="x" * 11_000)
+        ok, details, bugs, _m = evaluate_devtools_static(root)
+        _assert(not ok and any(b.id == "DT-OBJVIEW-BUDGET" for b in bugs), f"11 KB object_view.blood must fail: {details}")
+
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        make_tree(root, "const ok = 1;", "const ok = 1;", console_js="el.style.cssText = 'color:red';")
+        ok, details, bugs, _m = evaluate_devtools_static(root)
+        _assert(not ok and any(b.id == "DT-UNSAFE-STYLE" for b in bugs), f"cssText in console.blood must fail: {details}")
+
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        make_tree(root, "const ok = 1;", "const ok = 1;", object_view_js="el.style.cssText = 'color:red';")
+        ok, details, bugs, _m = evaluate_devtools_static(root)
+        _assert(not ok and any(b.id == "DT-UNSAFE-STYLE" for b in bugs), f"cssText in object_view.blood must fail: {details}")
 
     with tempfile.TemporaryDirectory() as td:
         root = pathlib.Path(td)

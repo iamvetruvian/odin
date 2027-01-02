@@ -70,11 +70,39 @@ pub struct Tools {
     turned: u32 = 0
     /// Somebody wants to hear once (`DIRTY_TREE`) when the document changes.
     waits: bool = false
+    /// Whether DevTools is actively attached to this page (`0 B` rich overhead when `false`).
+    pub active: bool = false
+    /// Whether `window.devtoolsFormatters` evaluation is enabled while DevTools is open.
+    pub custom_formatters: bool = false
+    /// Last non-throwing REPL evaluation result backing `$_`.
+    pub last_result: js.Value = js.UNDEFINED
+    /// Active synchronous REPL evaluation nesting depth (authorizes `copy()`).
+    pub eval_depth: u32 = 0
+    /// Source indices compiled by REPL evaluations with live top-level `await` hopes (capped `64`).
+    pub repl_sources: Set<u32> = Set.new()
+    /// Whether any `monitor(fn)` or `debug(fn)` hook is active on this page.
+    pub has_monitors: bool = false
+    /// Whether any `monitorEvents(el, types)` target is active on this page.
+    pub has_event_monitors: bool = false
+    /// Monitored JS/native function object IDs (`<= 256`).
+    pub monitored_fns: Set<u32> = Set.new()
+    /// Saved original `Quick` tag for monitored native functions, restored on `unmonitor`/`Leave`.
+    pub monitored_natives: Map<u32, js.Quick> = Map.new()
+    /// Monitored event targets `(target, event_types)` (`<= 64`).
+    pub monitored_events: Vec<(js.Object, Vec<str>)> = []
+    /// Tracked `debug(fn)` object IDs (`<= 256`; logs note until SPEC-06 debugger lands).
+    pub debug_fns: Set<u32> = Set.new()
+    /// Pending browser-trusted DevTools action JSON (`copy`, `inspect_node`, `inspect_fn`).
+    pub pending_action: str = ""
 }
 
 fn Tools.trace(t: Tools, mut m: js.Marker) {
     for v in t.kept { m.value(v) }
     for x in t.hopes { m.value(x.1.value()) }
+    m.value(t.last_result)
+    for id in t.monitored_fns.items() { m.object(js.Object { id }) }
+    for x in t.monitored_events { m.object(x.0) }
+    for id in t.debug_fns.items() { m.object(js.Object { id }) }
 }
 
 /// Keeps a value until nobody looks any more, or there are too many, and gives its number.
@@ -86,6 +114,9 @@ pub fn Tools.keep(mut t: Tools, v: js.Value) -> u64 {
     t.kept.push(v)
     t.gone + t.kept.len() - 1
 }
+
+/// Number of currently retained Console object handles (`0` when DevTools is closed).
+pub fn Tools.kept_len(t: Tools) -> u64 { t.kept.len() }
 
 /// What the user picked in the tree of the developer tools, or on the page, if it is still there.
 pub fn Page.picked(p: Page) -> dom.NodeId {
@@ -147,6 +178,10 @@ fn Page.tools_ask(mut p: Page, id: u32, ask: ToolsAsk) {
                 if i < p.dom.nodes.len() && p.dom.nodes[i].kind != .Free { let _ = web.force_popover(mut p, dom.NodeId { i }, false) }
             }
             p.clear_all_overlay()
+            p.tools.monitored_natives.for_each { id, orig =>
+                if id.to_u64() < p.vm.objs.len() && p.vm.objs[id].kind is .Native(_) { p.vm.objs[id].quick = orig }
+            }
+            for i in 0..p.vm.exec.codes.len() { p.vm.exec.codes[i].flags &= ~js.CODE_MONITORED }
             p.tools = Tools { picked: p.tools.picked, turn: p.tools.turn, keep_inspector_rules: keep_insp }
         }
         .Ping => p.out.push(.Tools { id, reply: .Ok })
@@ -527,23 +562,63 @@ fn Page.tools_ask(mut p: Page, id: u32, ask: ToolsAsk) {
             }
             p.out.push(.Tools { id, reply: .Json(p.layout_containers_json()) })
         }
-        .Run(source) => {
-            let (made, awaits) = p.compile_typed(source)
-            match made {
-                .Err(e) => p.tell_typed(id, .Threw(e.value))
-                .Ok(f) => {
-                    p.then = .Typed { id, awaits }
-                    p.ended(js.run(mut p, f, js.UNDEFINED, []))
-                }
-            }
-        }
+        .Run(source) => p.run_repl(id, source, false, false)
+        .RunOpts { source, user_activation } => p.run_repl(id, source, user_activation, true)
         .Inside { object, from } => {
             let at = object.to_u64().saturating_sub(p.tools.gone)
             let v = if object.to_u64() >= p.tools.gone && at < p.tools.kept.len() { p.tools.kept[at] } else { js.UNDEFINED }
             let text = if v.is_obj() { web.insides_told(mut p, v.as_obj(), from.to_u64()) } else { "{}" }
             p.out.push(.Tools { id, reply: .Json(text) })
         }
+        .Enter { custom_formatters } => {
+            p.tools.active = true
+            p.tools.custom_formatters = custom_formatters
+            p.out.push(.Tools { id, reply: .Ok })
+        }
+        .ConsoleConfig { custom_formatters } => {
+            p.tools.custom_formatters = custom_formatters
+            p.out.push(.Tools { id, reply: .Ok })
+        }
+        .EvalSpeculative { source } => p.out.push(.Tools { id, reply: .Json(p.eval_speculative(source)) })
+        .EvalLive { source, allow_side_effects } => p.out.push(.Tools { id, reply: .Json(p.eval_live(source, allow_side_effects)) })
+        .Complete { source, cursor } => p.out.push(.Tools { id, reply: .Json(p.complete_expr(source, cursor)) })
+        .InvokeGetter { object, key, is_symbol, is_private } => p.out.push(.Tools { id, reply: .Json(p.invoke_getter(object, key, is_symbol, is_private)) })
+        .FormatterBody { object, config } => p.out.push(.Tools { id, reply: .Json(p.formatter_body(object, config)) })
+        .ConsoleStoreGlobal { object } => p.out.push(.Tools { id, reply: .Json(p.console_store_global(object)) })
+        .ConsoleCopyValue { object, as_json } => p.out.push(.Tools { id, reply: .Json(p.console_copy_value(object, as_json)) })
     }
+}
+
+priv fn Page.run_repl(mut p: Page, id: u32, source: str, user_activation: bool, has_activation_opt: bool) {
+    if has_activation_opt && user_activation { p.web.input.pressed = p.vm.now }
+    p.tools.pending_action = ""
+    let (made, awaits) = p.compile_typed(source)
+    match made {
+        .Err(e) => p.tell_typed(id, .Threw(e.value))
+        .Ok(f) => {
+            if f.is_obj() && p.vm.objs[f.index()].kind is .Function(g) {
+                let code_i = g.code.to_u64()
+                if code_i < p.vm.exec.codes.len() && p.tools.repl_sources.len() < 64 {
+                    let _ = p.tools.repl_sources.insert(p.vm.exec.codes[code_i].source)
+                }
+            }
+            p.then = .Typed { id, awaits }
+            p.tools.eval_depth += 1
+            p.ended(js.run(mut p, f, js.UNDEFINED, []))
+        }
+    }
+}
+
+/// Returns `true` only when a currently executing frame comes directly from a REPL top-level `await` source
+/// (never from timers or page callbacks scheduled during REPL execution).
+pub fn Page.is_in_direct_repl_await(p: Page) -> bool {
+    if p.tools.repl_sources.is_empty() { return false }
+    let frames = p.vm.exec.running()
+    for i in 0..frames.len() {
+        let code_i = frames[i].code.to_u64()
+        if code_i < p.vm.exec.codes.len() && p.tools.repl_sources.contains(p.vm.exec.codes[code_i].source) { return true }
+    }
+    false
 }
 
 priv fn Page.overlay_bounds_json(mut p: Page, n: dom.NodeId) -> str {
@@ -578,6 +653,7 @@ fn Page.compile_typed(mut p: Page, source: str) -> (Result<js.Value, js.Throw>, 
 
 /// The script behind a question has ended, but for what it awaits.
 fn Page.typed_ran(mut p: Page, id: u32, awaits: bool, r: js.Outcome) {
+    if p.tools.eval_depth > 0 { p.tools.eval_depth = p.tools.eval_depth.saturating_sub(1) }
     if awaits && r is .Done(v) && v.is_obj() && p.vm.objs[v.index()].kind is .Promise(k) {
         // The answer says how it ended, so it is no news for the page.
         p.vm.promises.cells[k].handled = true
@@ -588,8 +664,12 @@ fn Page.typed_ran(mut p: Page, id: u32, awaits: bool, r: js.Outcome) {
 
 priv fn Page.tell_typed(mut p: Page, id: u32, r: js.Outcome) {
     let (v, threw) = match r { .Done(v) => (v, false), .Threw(e) => (e, true), .Paused => (js.UNDEFINED, false) }
+    if !threw && !(r is .Paused) { p.tools.last_result = v }
     let value = web.value_told(mut p, v)
-    p.out.push(.Tools { id, reply: .Json("{\"threw\":$threw,\"value\":$value}") })
+    let act = std.mem.take(mut p.tools.pending_action)
+    if p.tools.hopes.is_empty() && p.tools.eval_depth == 0 { p.tools.repl_sources.clear() }
+    let extra = if act != "" { ",\"action\":$act" } else { "" }
+    p.out.push(.Tools { id, reply: .Json("{\"threw\":$threw,\"value\":$value$extra}") })
 }
 
 /// Emits `Dirty(DIRTY_TREE)` once when the document changes, and answers any settled typed `await`.

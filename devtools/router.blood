@@ -15,7 +15,7 @@ const MOST_ANSWER: u64 = 4 * 1024 * 1024
 const MOST_BODIES: u64 = 64 * 1024 * 1024
 
 /// A pending question forwarded from `about:devtools` to a page or Worker process.
-struct ToolsQuestion { id: u32, page: u32 }
+struct ToolsQuestion { id: u32, page: u32, is_eval: bool = false }
 
 /// Tracks a parallel cross-OOPIF `tools.dom.find_all` fan-out.
 /// Each frame tuple: `(sub_id, page_num, frame_way, done, matched_nodes)`.
@@ -80,7 +80,13 @@ pub fn Browser.open_tools(mut b: Browser, id: u32, on: bool) needs { Machine } {
         if b.tabs.any({ x => x.has_tools }) { b.net.watch(true, 0, MOST_SENT_BODY, MOST_ANSWER, MOST_BODIES) }
         else { b.net.watch(false, 0, 0, 0) }
     }
+    if on {
+        let targets = b.console_pages_for_tab(t)
+        for n in targets { b.send_tools_enter(n) }
+        return
+    }
     if !on {
+        b.tabs[t].shrink_tools_log()
         b.tabs[t].tools_undocked = 0
         b.tabs[t].tools_left = 0.0
         b.tabs[t].tools_right = 0.0
@@ -94,8 +100,22 @@ pub fn Browser.open_tools(mut b: Browser, id: u32, on: bool) needs { Machine } {
         b.tools_save_shots.retain({ x => x.tab != id })
         let had_guise = !b.tabs[t].devtools_guise.is_empty()
         b.tabs[t].devtools_guise = Guise {}
-        for n in b.all_in(b.tabs[t].live) {
+        let live = b.tabs[t].live
+        for n in b.all_in(live) {
             if b.page(n) is .Some(i) { b.pages[i].send(.Tools { id: 0, ask: .Leave }) }
+        }
+        let circle = b.circle(live)
+        if circle != "" && !b.circle_has_tools(circle, id) {
+            for w in b.shared {
+                if w.circle == circle && b.page(w.page) is .Some(i) && b.pages[i].is_open { b.pages[i].send(.Tools { id: 0, ask: .Leave }) }
+            }
+        }
+        let owner = if b.page(live) is .Some(ti) { b.pages[ti].storage.clone() } else { "" }
+        if owner != "" && !b.storage_has_tools(owner, id) {
+            let sws = [p.number for p in b.pages if p.role is .Service(_) && p.storage == owner && p.is_open]
+            for n in sws {
+                if b.page(n) is .Some(i) { b.pages[i].send(.Tools { id: 0, ask: .Leave }) }
+            }
         }
         if had_guise { b.dress_all() }
         b.tell_tools_window(host, "{\"name\":\"tools.tab_closed\",\"data\":{\"tab\":$id}}")
@@ -170,6 +190,7 @@ fn Browser.stir_page(mut b: Browser, t: u64) {
         b.tabs[t].tools_warnings = 0
     }
     if b.tabs[t].has_tools {
+        b.send_tools_enter(b.tabs[t].live)
         let host = b.tools_target_window(t)
         let id = b.tabs[t].id
         b.tell_tools_window(host, "{\"name\":\"tools.page\",\"data\":{\"tab\":$id,\"url\":${in_quotes(start_of(b.tabs[t].url))},\"errors\":${b.tabs[t].tools_errors},\"warnings\":${b.tabs[t].tools_warnings},\"issues\":${b.tabs[t].tools_issues}}}")
@@ -196,7 +217,7 @@ fn Browser.run_tools_binary(mut b: Browser, run: u32, window: u32, name: str, p:
     if r is .Err(e) { b.told_bytes(run, [], e.why) }
 }
 
-priv fn in_quotes(text: str) -> str { std.json.Value.Str(text.clone()).encode() }
+fn in_quotes(text: str) -> str { std.json.Value.Str(text.clone()).encode() }
 
 priv fn Browser.ask_tools_rpc(mut b: Browser, run: u32, window: u32, name: str, p: Params) needs { Machine } fails { Wrong } {
     match name {
@@ -216,6 +237,7 @@ priv fn Browser.ask_tools_rpc(mut b: Browser, run: u32, window: u32, name: str, 
             let patch = p.all.get("patch") ?? p.all.clone()
             let next = b.devtools_prefs().apply_json(patch)
             b.save_devtools_prefs(next.clone())
+            b.sync_console_config()
             return b.told(run, "{\"result\":${next.to_json()}}")
         }
         "tools.core.targets" => {
@@ -244,33 +266,9 @@ priv fn Browser.ask_tools_rpc(mut b: Browser, run: u32, window: u32, name: str, 
             b.apply_emulate_quick(t, key, val)
             return b.told(run, "{\"result\":{\"ok\":true,\"overrides\":${b.overrides_json(t)}}}")
         }
-        "tools.console.list" => {
-            let t = b.check_tools_tab(window, p.count("tab"))?
-            b.tabs[t].tools_awaits |= page.DIRTY_CONSOLE
-            return b.told(run, "{\"result\":${b.tabs[t].console_data(p.long("from"))}}")
-        }
-        "tools.console.clear" => {
-            let t = b.check_tools_tab(window, p.count("tab"))?
-            b.tabs[t].log_since = b.tabs[t].log_gone + b.tabs[t].log.len()
-            b.tabs[t].tools_errors = 0
-            b.tabs[t].tools_warnings = 0
-            return b.told(run, "{\"result\":{\"ok\":true}}")
-        }
-        "tools.console.eval" => {
-            let t = b.check_tools_tab(window, p.count("tab"))?
-            let number = b.resolve_tools_target(t, p.text("target") ?? "", p.text("frame") ?? "")
-            let i = b.page(number) ?? fail Wrong { why: "This page is gone" }
-            let script = p.text("script") ?? ""
-            b.pages[i].touched = std.sys.Clock.now()
-            b.tools_asked.push(ToolsQuestion { id: run, page: number })
-            b.pages[i].send(.Tools { id: run, ask: .Run(script) })
-        }
-        "tools.console.inside" => {
-            let t = b.check_tools_tab(window, p.count("tab"))?
-            let number = b.resolve_tools_target(t, p.text("target") ?? "", p.text("frame") ?? "")
-            let i = b.page(number) ?? fail Wrong { why: "This page is gone" }
-            b.tools_asked.push(ToolsQuestion { id: run, page: number })
-            b.pages[i].send(.Tools { id: run, ask: .Inside { object: p.count("object"), from: p.count("from") } })
+        _ if name.starts_with("tools.console.") => {
+            let _ = b.ask_console_rpc(run, window, name, p)?
+            return
         }
         "tools.network.list" => {
             let t = b.check_tools_tab(window, p.count("tab"))?
@@ -822,7 +820,7 @@ priv fn target_row(id: str, kind: str, label: str, url: str, origin: str, page_n
 
 /// Strictly validates a target belonging to tab `t` (same tab, same `b.circle` SharedWorker,
 /// or same-origin ServiceWorker). Returns 0 on unauthorized/stale targets.
-priv fn Browser.resolve_tools_target(b: Browser, t: u64, target: str, frame: str) -> u32 {
+fn Browser.resolve_tools_target(b: Browser, t: u64, target: str, frame: str) -> u32 {
     let top = b.tabs[t].live
     if target == "" || target == "top" {
         return b.page_in(top, frame)
@@ -848,8 +846,8 @@ priv fn Browser.resolve_tools_target(b: Browser, t: u64, target: str, frame: str
 }
 
 priv fn Params.place(p: Params, name: str) -> f32 { if p.all.get_view(name) is .Some(v) { (v.as_f64() ?? 0.0).to_f32() } else { 0.0 } }
-priv fn Params.count(p: Params, name: str) -> u32 { if p.all.get_view(name) is .Some(v) { std.num.min(v.as_u64() ?? 0, std.u32.MAX.to_u64()).to_u32() } else { 0 } }
-priv fn Params.long(p: Params, name: str) -> u64 { if p.all.get_view(name) is .Some(v) { v.as_u64() ?? 0 } else { 0 } }
+fn Params.count(p: Params, name: str) -> u32 { if p.all.get_view(name) is .Some(v) { std.num.min(v.as_u64() ?? 0, std.u32.MAX.to_u64()).to_u32() } else { 0 } }
+fn Params.long(p: Params, name: str) -> u64 { if p.all.get_view(name) is .Some(v) { v.as_u64() ?? 0 } else { 0 } }
 
 /// A frame in a page, by the numbers that the pages around it have for each on the way there: `3.1`.
 priv fn Browser.page_in(b: Browser, number: u32, way: str) -> u32 {
@@ -868,6 +866,7 @@ fn Browser.hear_tools_reply(mut b: Browser, number: u32, id: u32, move reply: pa
         return
     }
     let k = b.tools_asked.find_index({ q => q.id == id && q.page == number }) ?? return
+    let is_eval = b.tools_asked[k].is_eval
     let _ = b.tools_asked.try_remove(k)
     if b.finish_find_all_sub(id, reply.clone()) { return }
     if b.finish_layout_containers_sub(id, reply.clone()) { return }
@@ -890,7 +889,10 @@ fn Browser.hear_tools_reply(mut b: Browser, number: u32, id: u32, move reply: pa
     }
     match move reply {
         .Ok => b.told(id, "{\"result\":\"{}\"}")
-        .Json(text) => b.told(id, if text.len() > MAX_RPC_BYTES { "{\"error\":\"This is too much to show\"}" } else { "{\"result\":${in_quotes(text)}}" })
+        .Json(text) => {
+            if is_eval { b.maybe_run_console_action(text) }
+            b.told(id, if text.len() > MAX_RPC_BYTES { "{\"error\":\"This is too much to show\"}" } else { "{\"result\":${in_quotes(text)}}" })
+        }
         .Err(msg) => b.told(id, "{\"error\":${in_quotes(cut(msg, 4000))}}")
         .Bytes(data) => {
             if b.tools_asks_binary.contains(id) {
@@ -986,7 +988,7 @@ fn Browser.end_questions(mut b: Browser, number: u32) {
             }
             if b.tools_asks_binary.contains(q.id) { b.told_bytes(q.id, [], "This page is gone") }
             else { b.told(q.id, "{\"error\":\"This page is gone\"}") }
-        } else { b.tools_asked.push(ToolsQuestion { id: q.id, page: q.page }) }
+        } else { b.tools_asked.push(ToolsQuestion { id: q.id, page: q.page, is_eval: q.is_eval }) }
     }
 }
 
@@ -1032,6 +1034,7 @@ fn Browser.trace_request(mut b: Browser, move s: net.Sighting) {
         .Failed(_) => { b.traced[k].ended = s.time }
     }
     b.stir_bits(t, page.DIRTY_NETWORK)
+    b.log_xhr_console(t, s)
 }
 
 priv fn Browser.requests_data(b: Browser, t: u64, from: u64) -> str {

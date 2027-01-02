@@ -1,0 +1,116 @@
+/// Shared `ObjectPropertiesSection` and safe JsonML custom-formatter renderer (`<= 10 KB` JS).
+/// Auto-loaded by Console (`SPEC-04`) and reused by Sources Scope/Watch (`SPEC-06`) and Elements Properties (`SPEC-12`).
+namespace odin.devtools
+
+const PART_OBJECT_VIEW: str = r##"
+const {make:m,rpc,overlay,openMenu,copy,pickNode,logTempGlobal}=ctx
+const TAGS=new Set('div span ol li table tr td object'.split(' '))
+const CPROPS=new Set('color background-color font-weight font-style text-decoration padding border-radius font-size'.split(' '))
+const css=document.createElement('style')
+css.textContent=`.ov-mem{margin-left:5px;padding:0 4px;border:1px solid var(--line);border-radius:3px;font:600 10px/14px var(--face);color:var(--soft);background:var(--field)}.ov-priv{color:var(--key)}.ov-meta{color:var(--soft);font-style:italic}.ov-get{padding:0 3px;border-radius:3px;color:var(--soft);font:inherit}.ov-get:hover{background:var(--hover);color:var(--ink)}.ov-fmt{display:inline-block;vertical-align:top}.ov-fmt-body{padding-left:14px}`
+document.head.append(css)
+const pj=t=>{try{return typeof t==='string'?JSON.parse(t):t}catch{return {}}}
+const badCss=v=>/[\u0000-\u001f\u007f\\{};<>]|url\s*\(|expression\s*\(|@import|var\s*\(|\/\*|\*\//i.test(v)
+const cl=(t,xP,xE,nP,nE,xC,nC)=>{
+if(t==='0')return '0'
+const r=/^(-?\d+(?:\.\d+)?)(px|rem|em|%)$/i.exec(t);if(!r)return null
+const n=+r[1],u=r[2].toLowerCase();if(!Number.isFinite(n))return null
+if(u==='px')return `${Math.round(Math.max(nP,Math.min(xP,n))*100)/100}px`
+if(u==='em'||u==='rem')return `${Math.round(Math.max(nE,Math.min(xE,n))*100)/100}${u}`
+return xC!==null?`${Math.round(Math.max(nC,Math.min(xC,n))*100)/100}%`:null
+}
+function applySafeStyle(el,raw){
+if(typeof raw!=='string'||!raw)return
+const ps=raw.split(';')
+for(let i=0;i<ps.length&&i<32;i++){
+const j=ps[i].indexOf(':');if(j<0)continue
+const k=ps[i].slice(0,j).trim().toLowerCase();let v=ps[i].slice(j+1).trim()
+if(!CPROPS.has(k)||!v||v.length>128||badCss(v))continue
+if(k==='font-size'&&!/^(?:xx-small|x-small|small|medium|large|x-large|xx-large|smaller|larger)$/i.test(v)){v=cl(v,32,2.5,8,0.5,250,50);if(!v)continue}
+else if(k==='padding'||k==='border-radius'){
+const ts=v.split(/\s+/);if(!ts.length||ts.length>4)continue
+const o=[];for(const t of ts){const c=cl(t,k==='padding'?24:32,2,0,0,k==='padding'?null:50,0);if(!c){o.length=0;break}o.push(c)}
+if(!o.length)continue;v=o.join(' ')
+}else if(k==='font-weight'&&!/^(?:normal|bold|bolder|lighter|[1-8]\d\d|900)$/i.test(v))continue
+else if(k==='font-style'&&!/^(?:normal|italic|oblique)$/i.test(v))continue
+else if(k==='text-decoration'){
+const ts=v.split(/\s+/);if(!ts.length||ts.length>5)continue
+if(ts.some(t=>!/^(?:none|underline|overline|line-through|solid|double|dotted|dashed|wavy)$/i.test(t)&&!/^[a-z0-9#(),.%/+-]+$/i.test(t)))continue
+}
+el.style.setProperty(k,v)
+}
+}
+function bindMenu(el,v,at){
+el.oncontextmenu=e=>{
+const items=[],call=(op,ex={})=>rpc(`tools.console.${op}`,{tab:at.tab,target:at.target,object:v.object,...ex}).then(pj,()=>({}))
+if(v.object!==undefined)items.push(
+{label:'Store as global variable',run:async()=>{const r=await call('store_global');if(r.ok&&r.name)logTempGlobal(r.name,r.text||'')}},
+{label:'Copy string contents',run:async()=>{const r=await call('copy_value',{asJson:false});if(r.ok)copy(r.text||'')}},
+{label:'Copy object (JSON)',run:async()=>{const r=await call('copy_value',{asJson:true});if(r.ok)copy(r.text||'')}},
+)
+else if(v.kind==='text')items.push({label:'Copy string contents',run:()=>copy(v.text||'')})
+if(v.node)items.push({label:'Reveal in Elements',run:()=>pickNode(at.frame||'',v.node,true)})
+if(!items.length)return
+e.preventDefault();e.stopPropagation();openMenu(items,e.clientX,e.clientY)
+}
+}
+function opener(box,label,fill){
+const b=m('button',{type:'button',className:'opens','aria-expanded':!box.hidden},label)
+b.onclick=async e=>{e.stopPropagation();if(getSelection().toString())return;if(fill){const fn=fill;fill=null;await fn()}box.hidden=!box.hidden;b.setAttribute('aria-expanded',!box.hidden)}
+return b
+}
+function buildMl(n,at,d,bg){
+if(d>16||bg.n>=256||n==null)return null;bg.n++
+if(typeof n==='string'||typeof n==='number'||typeof n==='boolean')return document.createTextNode(String(n))
+if(!Array.isArray(n)||!n.length||typeof n[0]!=='string')return null
+const tag=n[0].toLowerCase();if(!TAGS.has(tag))return null
+let st=1,as=null;if(n.length>1&&n[1]&&typeof n[1]==='object'&&!Array.isArray(n[1])){as=n[1];st=2}
+if(tag==='object')return as?.object?mountThing(as.object,{...at,fmtCfg:typeof as.config==='string'?as.config:''},{nested:true,d:d+1}):null
+const el=m(tag,{});if(as?.style)applySafeStyle(el,as.style)
+for(let i=st;i<n.length&&i<64;i++){const c=buildMl(n[i],at,d+1,bg);if(c)el.append(c)}
+return el
+}
+function renderJsonMl(jml,at,cfg,hasBody,d=0){
+const h=buildMl(jml,{...at,fmtCfg:cfg||''},d,{n:0})||m('span',{className:'ov-meta',textContent:'[invalid formatter]'})
+if(!hasBody||at.object===undefined)return m('span',{className:'ov-fmt'},h)
+const box=m('div',{className:'ov-fmt-body',hidden:true})
+const fill=async()=>{
+const r=pj(await rpc('tools.console.formatter_body',{tab:at.tab,target:at.target,object:at.object,config:cfg||''}).catch(()=>'{}'))
+box.append(r.ok&&r.body?renderJsonMl(r.body,at,cfg,false,d+1):m('div',{className:'v-getter',textContent:'Formatter body unavailable'}))
+}
+return m('span',{className:'ov-fmt'},opener(box,h,fill),box)
+}
+async function fillObj(box,object,at,from){
+const r=pj(await rpc('tools.console.inside',{tab:at.tab,target:at.target,object,from}).catch(()=>'{}'))
+if(!r.rows)return box.append(m('div',{className:'v-getter',textContent:'Value no longer retained'}))
+for(const [k,v,dim,isGet,isSym,isPriv,rawKey] of r.rows){
+const ks=String(k),line=m('div',{className:`${dim?'dim ':''}${ks.startsWith('#')?'ov-priv ':''}${ks.startsWith('[[')?'ov-meta':''}`.trim()},m('span',{className:'name',textContent:k}),': ')
+if(v)line.append(mountThing(v,at))
+else if(isGet||v===null){
+const b=m('button',{type:'button',className:'ov-get',textContent:'(...)',title:'Invoke property getter'})
+b.onclick=async e=>{
+e.stopPropagation();b.disabled=true;b.textContent='...'
+const g=pj(await rpc('tools.console.getter',{tab:at.tab,target:at.target,object,key:rawKey??ks,isSymbol:!!isSym,isPrivate:!!isPriv}).catch(()=>'{}'))
+b.replaceWith(g.value?(g.threw?m('span',{className:'bad'},'Thrown: ',mountThing(g.value,at)):mountThing(g.value,at)):m('span',{className:'v-getter',textContent:'(error)'}))
+}
+line.append(b)
+}
+box.append(line)
+}
+if(r.more){const mr=m('button',{type:'button',className:'soft',textContent:'More'});mr.onclick=()=>{mr.remove();fillObj(box,object,at,r.more)};box.append(mr)}
+}
+function mountThing(v,at,opts={}){
+if(!v)return m('span',{className:'v-word',textContent:'undefined'})
+if(v.fmt?.header&&!opts.raw&&(opts.d||0)<16&&ctx.prefs.consoleCustomFormatters){const el=renderJsonMl(v.fmt.header,{...at,object:v.object},at.fmtCfg||'',!!v.fmt.hasBody,opts.d||0);bindMenu(el,v,at);return el}
+const lb=m('span',{className:`v-${v.kind||'word'}`,textContent:v.kind==='text'?`"${v.text}"`:(v.text??'')})
+const mem=v.memory?m('span',{className:'ov-mem',textContent:`[Memory · ${v.byteLength??0} B]`}):null
+if(v.object===undefined){const w=mem?m('span',{},lb,mem):lb;bindMenu(w,v,at);return w}
+const box=m('div',{className:'inside',hidden:true}),fill=()=>fillObj(box,v.object,at,0)
+if(!v.node){const w=m('span',{},opener(box,mem?m('span',{},lb,mem):lb,fill),box);bindMenu(w,v,at);return w}
+const btn=m('button',{type:'button',className:'v-node',onclick:()=>pickNode(at.frame||'',v.node,true)},lb)
+btn.onpointerenter=()=>overlay('hover',{frame:at.frame||'',node:v.node})
+btn.onpointerleave=()=>overlay('clear')
+const w=m('span',{},opener(box,'',fill),btn,mem,box);bindMenu(w,v,at);return w
+}
+return {mountThing,renderJsonMl,applySafeStyle,clear:()=>overlay('clear').catch(()=>{})}
+"##

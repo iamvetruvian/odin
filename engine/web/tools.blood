@@ -8,34 +8,72 @@ const MOST_PROPS: u64 = 1000
 /// The bytes of a text, of an exception, and of an object on one line.
 const MOST_TEXT: u64 = 20_000
 const MOST_LINE: u64 = 300
+const MOST_MONITORED_FNS: u64 = 256
+const MOST_MONITORED_EVENTS: u64 = 64
+const MOST_DEBUG_FNS: u64 = 256
+const MOST_QUERY_OBJECTS: u64 = 10_000
+const MOST_COPY_BYTES: u64 = 1024 * 1024
 
-/// What such scripts see and the page doesn't: `$0`–`$4` are the last five picked nodes, `$(selector)` finds the first element, and
-/// `$$(selector)` an array of all. A page that calls something so keeps its own.
+@derive(Copy, js.Builtins)
+pub enum ConsoleUtilFn {
+    XPath, Dir, Dirxml, Table, Copy, Inspect, GetEventListeners,
+    Monitor, Unmonitor, MonitorEvents, UnmonitorEvents,
+    Debug, Undebug, QueryObjects, Clear, Profile, ProfileEnd,
+}
+
+/// What such scripts see and the page doesn't: non-DOM utilities in all realms (incl. Workers),
+/// plus `$0`–`$4`, `$`, `$$`, `$x`, `getEventListeners`, `monitorEvents`, and `unmonitorEvents` in Documents.
+/// A page that calls something so keeps its own.
 pub fn typed_scope(mut p: page.Page) -> js.Object {
-    // Only documents (`Page` and `Frame`) have a DOM for `$0`–`$4`, `$`, and `$$`.
-    if p.opening.kind == .Worker { return js.scope_of(mut p, []) }
     let names: Vec<(str, js.Value)> = []
-    let history_names: [str; 5] = [r"$0", r"$1", r"$2", r"$3", r"$4"]
-    for i in 0..5u64 {
-        let name = history_names[i]
-        let key = p.vm.key(name)
-        if p.vm.exec.lexical.contains(key.bits) || p.vm.own_slot(p.vm.global, key).is_some() { continue }
-        let n = p.history_node(i)
-        let v = if n.is_none() { js.UNDEFINED } else { wrap(mut p, n) }
-        names.push((name.clone(), v))
+    let last_key = p.vm.key(r"$_")
+    if !p.vm.exec.lexical.contains(last_key.bits) && p.vm.own_slot(p.vm.global, last_key).is_none() {
+        names.push((r"$_", p.tools.last_result))
     }
-    for name in [r"$", r"$$"] {
+    let common: [(str, u64, ConsoleUtilFn); 13] = [
+        ("dir", 1, .Dir), ("dirxml", 1, .Dirxml), ("table", 2, .Table), ("copy", 1, .Copy),
+        ("inspect", 1, .Inspect), ("monitor", 1, .Monitor), ("unmonitor", 1, .Unmonitor),
+        ("debug", 1, .Debug), ("undebug", 1, .Undebug), ("queryObjects", 1, .QueryObjects),
+        ("clear", 0, .Clear), ("profile", 1, .Profile), ("profileEnd", 1, .ProfileEnd),
+    ]
+    for i in 0..13u64 {
+        let (name, len, util) = common[i]
         let key = p.vm.key(name)
         if p.vm.exec.lexical.contains(key.bits) || p.vm.own_slot(p.vm.global, key).is_some() { continue }
-        let v = p.vm.new_native(name, 1, .Web(.Api(.Picks(name == r"$$")))).value()
-        names.push((name.clone(), v))
+        names.push((name.clone(), p.vm.new_native(name, len, .Web(.Api(.ConsoleUtil(util)))).value()))
+    }
+    if p.opening.kind != .Worker {
+        let history_names: [str; 5] = [r"$0", r"$1", r"$2", r"$3", r"$4"]
+        for i in 0..5u64 {
+            let name = history_names[i]
+            let key = p.vm.key(name)
+            if p.vm.exec.lexical.contains(key.bits) || p.vm.own_slot(p.vm.global, key).is_some() { continue }
+            let n = p.history_node(i)
+            let v = if n.is_none() { js.UNDEFINED } else { wrap(mut p, n) }
+            names.push((name.clone(), v))
+        }
+        for name in [r"$", r"$$"] {
+            let key = p.vm.key(name)
+            if p.vm.exec.lexical.contains(key.bits) || p.vm.own_slot(p.vm.global, key).is_some() { continue }
+            let v = p.vm.new_native(name, 1, .Web(.Api(.Picks(name == r"$$")))).value()
+            names.push((name.clone(), v))
+        }
+        let dom_utils: [(str, u64, ConsoleUtilFn); 4] = [
+            (r"$x", 2, .XPath), ("getEventListeners", 1, .GetEventListeners),
+            ("monitorEvents", 2, .MonitorEvents), ("unmonitorEvents", 2, .UnmonitorEvents),
+        ]
+        for i in 0..4u64 {
+            let (name, len, util) = dom_utils[i]
+            let key = p.vm.key(name)
+            if p.vm.exec.lexical.contains(key.bits) || p.vm.own_slot(p.vm.global, key).is_some() { continue }
+            names.push((name.clone(), p.vm.new_native(name, len, .Web(.Api(.ConsoleUtil(util)))).value()))
+        }
     }
     js.scope_of(mut p, names)
 }
 
-/// Defines `globalThis.tempN` referencing `n`, returning `(name, one_line_preview)`.
-pub fn store_global(mut p: page.Page, n: dom.NodeId) -> (str, str) {
-    let v = wrap(mut p, n)
+/// Defines `globalThis.tempN` referencing `v`, returning `(name, one_line_preview)`.
+pub fn store_global_value(mut p: page.Page, v: js.Value) -> (str, str) {
     let chosen = ""
     for k in 1..10_000u64 {
         let name = "temp$k"
@@ -51,6 +89,299 @@ pub fn store_global(mut p: page.Page, n: dom.NodeId) -> (str, str) {
     (chosen, on_one_line(mut p, v))
 }
 
+/// Defines `globalThis.tempN` referencing `n`, returning `(name, one_line_preview)`.
+pub fn store_global(mut p: page.Page, n: dom.NodeId) -> (str, str) { store_global_value(mut p, wrap(mut p, n)) }
+
+/// Dispatches the 17 Console Pro REPL utility functions.
+priv fn console_util_call(mut p: page.Page, f: ConsoleUtilFn, a: js.Args) -> js.Value fails { js.Throw } {
+    match f {
+        .XPath => return util_xpath(mut p, a)?
+        .Dir => { obey_console(mut p, .Dir, a)? }
+        .Dirxml => { obey_console(mut p, .Dirxml, a)? }
+        .Table => { obey_console(mut p, .Table, a)? }
+        .Copy => { util_copy(mut p, p.vm.arg(a, 0)) }
+        .Inspect => return util_inspect(mut p, p.vm.arg(a, 0))
+        .GetEventListeners => return get_event_listeners(mut p, p.vm.arg(a, 0))
+        .Monitor => { util_monitor(mut p, p.vm.arg(a, 0), true) }
+        .Unmonitor => { util_monitor(mut p, p.vm.arg(a, 0), false) }
+        .MonitorEvents => { util_monitor_events(mut p, p.vm.arg(a, 0), p.vm.arg(a, 1), true)? }
+        .UnmonitorEvents => { util_monitor_events(mut p, p.vm.arg(a, 0), p.vm.arg(a, 1), false)? }
+        .Debug => { util_debug(mut p, p.vm.arg(a, 0), true) }
+        .Undebug => { util_debug(mut p, p.vm.arg(a, 0), false) }
+        .QueryObjects => return util_query_objects(mut p, p.vm.arg(a, 0))?
+        .Clear => { obey_console(mut p, .Clear, a)? }
+        .Profile | .ProfileEnd => {
+            let label = if p.vm.arg(a, 0).is_undefined() { "default" } else { text_arg(mut p, a, 0)? }
+            let verb = if f is .Profile { "profile" } else { "profileEnd" }
+            say(mut p, .Info, "$verb('$label'): CPU profiling arrives in SPEC-10.")
+        }
+    }
+    js.UNDEFINED
+}
+
+priv fn util_xpath(mut p: page.Page, a: js.Args) -> js.Value fails { js.Throw } {
+    let expr = text_arg(mut p, a, 0)?
+    let x = dom.read_xpath(expr) catch {
+        dom.BadXPath { .. } => fail dom_error(mut p, "SyntaxError", "Failed to execute '$x': The string '$expr' is not a valid XPath expression.")
+    }
+    let ctx_node = node_of(p, p.vm.arg(a, 1))
+    let from = dom.XNode { node: if ctx_node.is_some() { ctx_node } else { dom.DOCUMENT }, attr: 0 }
+    match p.dom.find_xpath(x, from) {
+        .Number(v) => js.Value.num(v)
+        .Text(v) => text_value(mut p, v.clone())
+        .Bool(v) => js.Value.bool(v)
+        .Nodes(nodes) => {
+            let all: Vec<js.Value> = []
+            for i in 0..nodes.len() {
+                let y = nodes[i]
+                let m = if y.attr == 0 { y.node } else { p.dom.attr_node(y.node, y.attr.to_u64() - 1) }
+                all.push(wrap(mut p, m))
+            }
+            p.vm.new_array(move all).value()
+        }
+    }
+}
+
+/// Formats a value as untruncated text (or pretty JSON when `as_json`), capped at `1 MiB`.
+pub fn format_copy_value(mut p: page.Page, v: js.Value, as_json: bool) -> str {
+    let raw = if v.is_str() && !as_json {
+        p.vm.text(v.as_str())
+    } else {
+        let space = js.Value.int(2)
+        let r = try js.json_stringify(mut p, v, js.UNDEFINED, space)
+        if r is .Ok(sv) && sv.is_str() { p.vm.text(sv.as_str()) } else { inspect(mut p, v) }
+    }
+    if raw.len() > MOST_COPY_BYTES { raw[..raw.floor_char_boundary(MOST_COPY_BYTES)].clone() } else { raw }
+}
+
+priv fn util_copy(mut p: page.Page, v: js.Value) {
+    if p.vm.exec.side_effect_free { return }
+    if p.tools.eval_depth == 0 && !p.is_in_direct_repl_await() {
+        say(mut p, .Warning, "copy() is only authorized during direct Console evaluation.")
+        return
+    }
+    let text = format_copy_value(mut p, v, !v.is_str())
+    p.tools.pending_action = "{\"kind\":\"copy\",\"text\":${json(text)}}"
+}
+
+priv fn util_inspect(mut p: page.Page, v: js.Value) -> js.Value {
+    let n = node_of(p, v)
+    if n.is_some() && p.dom.is_connected(n) {
+        p.tools.picked = n
+        p.tools.turn = p.dom.nodes[n.i].turn
+        p.push_history(n)
+        p.tools.pending_action = "{\"kind\":\"inspect_node\",\"node\":${json(node_called(p, n))}}"
+        return v
+    }
+    if v.is_obj() && p.vm.is_callable(v) {
+        if js.function_location(mut p, v) is .Some((name, url, line, col)) {
+            let mapped = p.map_stack_frames([(name.clone(), url.clone(), line, col)])
+            let (out_url, out_line, out_col) = if !mapped.is_empty() && mapped[0].4 != "" {
+                (mapped[0].4.clone(), mapped[0].5, mapped[0].6)
+            } else { (url, line, col) }
+            p.tools.pending_action = "{\"kind\":\"inspect_fn\",\"name\":${json(name)},\"url\":${json(out_url)},\"line\":$out_line,\"column\":$out_col}"
+        }
+    }
+    v
+}
+
+priv fn util_monitor(mut p: page.Page, fn_val: js.Value, on: bool) {
+    if !fn_val.is_obj() || !p.vm.is_callable(fn_val) { return }
+    let o = fn_val.as_obj()
+    if on {
+        if !p.tools.monitored_fns.contains(o.id) && p.tools.monitored_fns.len() >= MOST_MONITORED_FNS {
+            say(mut p, .Warning, "monitor() limit reached ($MOST_MONITORED_FNS functions).")
+            return
+        }
+        let _ = p.tools.monitored_fns.insert(o.id)
+        match p.vm.objs[o.id].kind {
+            .Function(g) => {
+                if g.code.to_u64() < p.vm.exec.codes.len() { p.vm.exec.codes[g.code].flags |= js.CODE_MONITORED }
+            }
+            .Native(_) => {
+                if !p.tools.monitored_natives.contains(o.id) {
+                    p.tools.monitored_natives.insert(o.id, p.vm.objs[o.id].quick)
+                    p.vm.objs[o.id].quick = .Special
+                }
+            }
+            _ => {}
+        }
+    } else {
+        let _ = p.tools.monitored_fns.remove(o.id)
+        if p.vm.objs[o.id].kind is .Function(g) {
+            let shared = false
+            let ids = p.tools.monitored_fns.items()
+            for i in 0..ids.len() {
+                if ids[i].to_u64() < p.vm.objs.len() && p.vm.objs[ids[i]].kind is .Function(other) && other.code == g.code {
+                    shared = true
+                    break
+                }
+            }
+            if !shared && g.code.to_u64() < p.vm.exec.codes.len() { p.vm.exec.codes[g.code].flags &= ~js.CODE_MONITORED }
+        } else if p.tools.monitored_natives.remove(o.id) is .Some(orig) {
+            if p.vm.objs[o.id].kind is .Native(_) { p.vm.objs[o.id].quick = orig }
+        }
+    }
+    p.tools.has_monitors = !p.tools.monitored_fns.is_empty()
+}
+
+/// Logs a call to any function registered via `monitor(fn)` (re-entrancy guarded).
+pub fn maybe_log_monitored_call(mut p: page.Page, f: js.Value, at: u32, count: u32) {
+    if !f.is_obj() || !p.tools.monitored_fns.contains(f.index()) { return }
+    let prev = p.tools.has_monitors
+    p.tools.has_monitors = false
+    let name = if p.vm.objs[f.index()].kind is .Function(g) && g.code.to_u64() < p.vm.exec.codes.len() {
+        let k = p.vm.exec.codes[g.code].name
+        if k == js.NO_KEY { "anonymous" } else { p.vm.key_text(k) }
+    } else {
+        let n = p.vm.peek(f.as_obj(), js.Name.Name.key())
+        if n.is_str() { p.vm.text(n.as_str()) } else { "function" }
+    }
+    let shown_count = std.num.min(count, 16)
+    let arg_texts: Vec<str> = []
+    let arg_vals: Vec<js.Value> = []
+    for i in 0..shown_count {
+        let idx = (at + js.FIRST_PARAMETER + i).to_u64()
+        if idx < p.vm.exec.stack.len() {
+            let v = p.vm.exec.stack[idx]
+            arg_vals.push(v)
+            arg_texts.push(show_briefly(mut p, v))
+        }
+    }
+    let plain = "function $name called with arguments: ${std.text.join(arg_texts, ", ")}"
+    if p.tools.active {
+        let parts: Vec<str> = ["{\"t\":${json("function $name called with arguments: ")}}"]
+        for i in 0..arg_vals.len() {
+            if i > 0 { parts.push("{\"t\":\", \"}") }
+            parts.push("{\"v\":${value_told(mut p, arg_vals[i])}}")
+        }
+        say_rich(mut p, .Log, plain, rich_envelope(p, "plain", "[${std.text.join(parts, ",")}]", ""))
+    } else {
+        say(mut p, .Log, plain)
+    }
+    p.tools.has_monitors = prev
+}
+
+priv fn expand_event_types(mut p: page.Page, spec: js.Value) -> Vec<str> fails { js.Throw } {
+    let raw: Vec<str> = []
+    if spec.is_undefined() {
+        for cat in ["mouse", "key", "touch", "pointer", "control"] { raw.push(cat) }
+    } else if spec.is_str() {
+        raw.push(p.vm.text(spec.as_str()))
+    } else if spec.is_obj() {
+        let len = std.num.min(shown_length(mut p, spec.as_obj()) ?? 0, 64)
+        for i in 0..len {
+            if (try js.get_own(mut p, spec.as_obj(), js.Key.from_index(i.to_u32()))) is .Ok(.Some(d)) {
+                raw.push(js.to_text(mut p, d.value)?)
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for i in 0..raw.len() {
+        match raw[i] {
+            "mouse" => for t in ["mousedown", "mouseup", "click", "dblclick", "mousemove", "mouseover", "mouseout", "mousewheel", "wheel"] { push_unique_str(mut out, t) }
+            "key" => for t in ["keydown", "keyup", "keypress", "textInput"] { push_unique_str(mut out, t) }
+            "touch" => for t in ["touchstart", "touchmove", "touchend", "touchcancel"] { push_unique_str(mut out, t) }
+            "pointer" => for t in ["pointerover", "pointerout", "pointerenter", "pointerleave", "pointerdown", "pointerup", "pointermove", "pointercancel", "gotpointercapture", "lostpointercapture"] { push_unique_str(mut out, t) }
+            "control" => for t in ["resize", "scroll", "zoom", "focus", "blur", "select", "change", "submit", "reset", "input"] { push_unique_str(mut out, t) }
+            other => push_unique_str(mut out, other)
+        }
+    }
+    out
+}
+
+priv fn push_unique_str(mut out: Vec<str>, s: str) {
+    for i in 0..out.len() { if out[i] == s { return } }
+    out.push(s)
+}
+
+priv fn util_monitor_events(mut p: page.Page, target_val: js.Value, types_val: js.Value, on: bool) fails { js.Throw } {
+    if !target_val.is_obj() { return }
+    let target = target_val.as_obj()
+    let types = expand_event_types(mut p, types_val)?
+    if on {
+        let found: Option<u64> = .None
+        for i in 0..p.tools.monitored_events.len() {
+            if p.tools.monitored_events[i].0 == target { found = .Some(i); break }
+        }
+        if found is .Some(i) {
+            for k in 0..types.len() { push_unique_str(mut p.tools.monitored_events[i].1, types[k].clone()) }
+        } else {
+            if p.tools.monitored_events.len() >= MOST_MONITORED_EVENTS {
+                say(mut p, .Warning, "monitorEvents() limit reached ($MOST_MONITORED_EVENTS targets).")
+                return
+            }
+            p.tools.monitored_events.push((target, types))
+        }
+    } else {
+        let i = 0u64
+        while i < p.tools.monitored_events.len() {
+            if p.tools.monitored_events[i].0 != target { i += 1; continue }
+            if types_val.is_undefined() {
+                let _ = p.tools.monitored_events.try_remove(i)
+            } else {
+                let kept: Vec<str> = []
+                for k in 0..p.tools.monitored_events[i].1.len() {
+                    let existing = p.tools.monitored_events[i].1[k].clone()
+                    let drop_it = false
+                    for m in 0..types.len() { if types[m] == existing { drop_it = true; break } }
+                    if !drop_it { kept.push(existing) }
+                }
+                if kept.is_empty() {
+                    let _ = p.tools.monitored_events.try_remove(i)
+                } else {
+                    p.tools.monitored_events[i].1 = kept
+                    i += 1
+                }
+            }
+        }
+    }
+    p.tools.has_event_monitors = !p.tools.monitored_events.is_empty()
+}
+
+priv fn util_debug(mut p: page.Page, fn_val: js.Value, on: bool) {
+    if !fn_val.is_obj() || !p.vm.is_callable(fn_val) { return }
+    let id = fn_val.index()
+    if on {
+        if !p.tools.debug_fns.contains(id) && p.tools.debug_fns.len() >= MOST_DEBUG_FNS {
+            say(mut p, .Warning, "debug() limit reached ($MOST_DEBUG_FNS functions).")
+            return
+        }
+        let _ = p.tools.debug_fns.insert(id)
+        say(mut p, .Info, "debug(): breakpoint tracked; debugger pause arrives in SPEC-06.")
+    } else {
+        let _ = p.tools.debug_fns.remove(id)
+    }
+}
+
+priv fn util_query_objects(mut p: page.Page, ctor: js.Value) -> js.Value fails { js.Throw } {
+    if !ctor.is_obj() { fail js.type_error(mut p, "queryObjects requires a constructor object.") }
+    let proto_val = js.get_name(mut p, ctor.as_obj(), .Prototype)?
+    if !proto_val.is_obj() { fail js.type_error(mut p, "queryObjects constructor has no object prototype.") }
+    let target_proto = proto_val.as_obj()
+    let found: Vec<js.Value> = []
+    let limit = p.vm.objs.len()
+    for i in 0..limit {
+        if found.len() >= MOST_QUERY_OBJECTS { break }
+        let id = i.to_u32()
+        if !p.vm.used_objs.has(id) { continue }
+        let kind = p.vm.objs[id].kind
+        if kind is .Free | .Scope { .. } | .Accessor { .. } | .Values | .BigInt(_) { continue }
+        if p.vm.objs[id].realm != p.vm.realm { continue }
+        let at = p.vm.proto_of(js.Object { id })
+        let depth = 0u32
+        while at.is_some() && depth < 64 {
+            if at == target_proto {
+                found.push(js.Object { id }.value())
+                break
+            }
+            at = p.vm.proto_of(at)
+            depth += 1
+        }
+    }
+    p.vm.new_array(move found).value()
+}
+
 priv fn typed_select(mut p: page.Page, all: bool, a: js.Args) -> js.Value fails { js.Throw } {
     let root = node_of(p, p.vm.arg(a, 1))
     let found = select(mut p, if root.is_some() { root } else { dom.DOCUMENT }, a, !all)?
@@ -64,7 +395,22 @@ priv fn json(text: str) -> str { std.json.Value.Str(text.clone()).encode() }
 
 /// A value as JSON: what `kind` it is, for its colour; its `text`, for an object on one line; the number of the `object` if one can look into it; and
 /// what the page calls it if it is a `node`.
-pub fn value_told(mut p: page.Page, v: js.Value) -> str {
+pub fn value_told(mut p: page.Page, v: js.Value) -> str { value_told_opts(mut p, v, true) }
+
+/// Formats a value as JSON without retaining it in `p.tools.kept` (used by speculative/live preview).
+pub fn value_told_ephemeral(mut p: page.Page, v: js.Value) -> str { value_told_opts(mut p, v, false) }
+
+priv fn wasm_memory_byte_len(p: page.Page, o: js.Object) -> Option<u64> {
+    let total = p.web.api.wasm.store.memories.len()
+    for i in 0..total {
+        if p.web.api.wasm.object(OF_MEMORIES, i.to_u32()) == o {
+            return .Some(p.web.api.wasm.store.memories[i].len())
+        }
+    }
+    .None
+}
+
+priv fn value_told_opts(mut p: page.Page, v: js.Value, keep_ref: bool) -> str {
     if v.is_str() {
         let text = p.vm.text(v.as_str())
         let more = if text.len() > MOST_TEXT { ",\"size\":${text.len()}" } else { "" }
@@ -77,7 +423,19 @@ pub fn value_told(mut p: page.Page, v: js.Value) -> str {
         _ => if n.is_some() { "node" } else if error_in(p, v) { "error" } else if !v.is_obj() { "symbol" } else if p.vm.is_callable(v) { "function" } else { "object" }
     }
     let text = if kind == "error" { shortened(inspect(mut p, v), MOST_TEXT) } else { on_one_line(mut p, v) }
-    let more = if v.is_obj() { ",\"object\":${p.tools.keep(v)}" } else { "" }
+    let more = if v.is_obj() && keep_ref { ",\"object\":${p.tools.keep(v)}" } else { "" }
+    if v.is_obj() {
+        let mem_len: Option<u64> = match p.vm.objs[v.index()].kind {
+            .Buffer(id) => .Some(p.vm.buffer_len(id))
+            .View(vw) => if p.vm.view_room(vw) is .Some(cnt) { .Some(cnt << vw.kind.shift()) } else { .None }
+            _ => wasm_memory_byte_len(p, v.as_obj())
+        }
+        if mem_len is .Some(bl) { more.push(",\"memory\":true,\"byteLength\":$bl") }
+        if keep_ref && p.tools.active && p.tools.custom_formatters && !p.vm.exec.side_effect_free {
+            let fmt = p.formatter_header(v)
+            if fmt != "" { more.push(",\"fmt\":$fmt") }
+        }
+    }
     if n.is_some() && p.dom.is_connected(n) { more.push(",\"node\":${json(node_called(p, n))}") }
     "{\"kind\":\"$kind\",\"text\":${json(text)}$more}"
 }
@@ -100,7 +458,14 @@ pub fn insides_told(mut p: page.Page, o: js.Object, from: u64) -> str {
     // Lists may have millions of holes.
     while i < count + pairs.len() && rows.len() < MOST_ROWS && i < from + MOST_ROWS * 100 {
         if i < count {
-            if (try js.get_own(mut p, o, js.Key.from_index(i.to_u32()))) is .Ok(.Some(d)) { rows.push(row_told(mut p, "$i", if d.flags & js.ACCESSOR != 0 { .None } else { .Some(d.value) }, false)) }
+            if (try js.get_own(mut p, o, js.Key.from_index(i.to_u32()))) is .Ok(.Some(d)) {
+                let is_acc = d.flags & js.ACCESSOR != 0
+                if is_acc {
+                    rows.push(getter_row_told(mut p, "$i", "$i", false, false, false))
+                } else {
+                    rows.push(row_told(mut p, "$i", .Some(d.value), false))
+                }
+            }
         } else {
             let (k, v) = pairs[i - count]
             let name = if is_map { on_one_line(mut p, k) } else { "${i - count}" }
@@ -123,15 +488,25 @@ pub fn insides_told(mut p: page.Page, o: js.Object, from: u64) -> str {
     for (k, v) in listed_props(mut p, o) {
         // Those of a list came already.
         if !known.insert(k.bits) || rows.len() > MOST_PROPS || k.is_index() && count > 0 { continue }
-        rows.push(row_told(mut p, prop_name(mut p, k), v, false))
+        if v is .Some(val) {
+            rows.push(row_told(mut p, prop_name(mut p, k), .Some(val), false))
+        } else {
+            rows.push(getter_row_told(mut p, prop_name(mut p, k), p.vm.key_text(k), false, p.vm.is_symbol_key(k), p.vm.is_private_key(k)))
+        }
     }
     let shape = p.vm.objs[o.id].shape
     for k in 0..p.vm.props_of(shape).len() {
         let x = p.vm.props_of(shape)[k]
         if x.key == js.NO_KEY || rows.len() > MOST_PROPS || !known.insert(x.key.bits) { continue }
         let d = p.vm.own_slot(o, x.key) ?? continue
-        let name = if p.vm.is_private_key(x.key) { p.vm.key_text(x.key) } else { prop_name(mut p, x.key) }
-        rows.push(row_told(mut p, name, if d.flags & js.ACCESSOR != 0 { .None } else { .Some(d.value) }, true))
+        let is_priv = p.vm.is_private_key(x.key)
+        let is_sym = p.vm.is_symbol_key(x.key)
+        let name = if is_priv { p.vm.key_text(x.key) } else { prop_name(mut p, x.key) }
+        if d.flags & js.ACCESSOR != 0 {
+            rows.push(getter_row_told(mut p, name, p.vm.key_text(x.key), true, is_sym, is_priv))
+        } else {
+            rows.push(row_told(mut p, name, .Some(d.value), true))
+        }
     }
     let proto = p.vm.proto_of(o)
     if proto.is_some() { rows.push(row_told(mut p, "[[Prototype]]", .Some(proto.value()), true)) }
@@ -139,6 +514,10 @@ pub fn insides_told(mut p: page.Page, o: js.Object, from: u64) -> str {
 }
 
 priv fn row_told(mut p: page.Page, name: str, v: Option<js.Value>, is_dim: bool) -> str { "[${json(shortened(name, MOST_LINE))},${if v is .Some(x) { value_told(mut p, x) } else { "null" }},$is_dim]" }
+
+priv fn getter_row_told(name: str, raw_key: str, is_dim: bool, is_symbol: bool, is_private: bool) -> str {
+    "[${json(shortened(name, MOST_LINE))},null,$is_dim,true,$is_symbol,$is_private,${json(raw_key)}]"
+}
 
 // --- The page ----------------------------------------------------------------------------------
 

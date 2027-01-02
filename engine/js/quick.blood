@@ -136,6 +136,7 @@ fn Vm.call_quick(mut vm: Vm, f: Quick, at: u64, count: u64, to: u64) -> bool {
 /// case isn't plain, and then nothing has happened yet.
 @inline(never)
 priv fn quick_call(mut vm: Vm, f: Quick, at: u64, count: u64) -> Value {
+    if vm.exec.side_effect_free && f is .Random | .Pop | .Push | .MapSet | .WeakMapSet | .SetAdd { return EMPTY }
     let this = vm.exec.stack[at + 1]
     let x = if count > 0 { vm.exec.stack[at + 2] } else { UNDEFINED }
     if f == .ToText && count > 0 && x.is_num() { return vm.number_str(x.as_num()).value() }

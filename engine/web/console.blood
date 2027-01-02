@@ -19,6 +19,9 @@ pub fn Console.new() -> Console { Console { depth: 0, counts: Map.new(), timers:
 
 /// A message is cut after this many bytes.
 const MAX_MESSAGE: u64 = 100_000
+const MAX_RICH_BYTES: u64 = 65_536
+const MAX_RICH_TABLE_ROWS: u64 = 100
+const MAX_RICH_TABLE_COLS: u64 = 25
 
 priv fn init_console(mut p: page.Page) {
     // Its prototype is an object of its own, without anything.
@@ -44,41 +47,112 @@ priv fn console_call(mut p: page.Page, f: ConsoleDo, a: js.Args) -> js.Value fai
 
 priv fn obey_console(mut p: page.Page, f: ConsoleDo, a: js.Args) fails { js.Throw } {
     let args = p.vm.args(a)
+    let active = p.tools.active
     match f {
-        .Log | .Dirxml => say(mut p, .Log, say_text(mut p, args)?)
-        .Info => say(mut p, .Info, say_text(mut p, args)?)
-        .Warn => say(mut p, .Warning, say_text(mut p, args)?)
+        .Log | .Dirxml | .Info | .Warn | .Debug => {
+            let level: page.Level = match f { .Info => .Info, .Warn => .Warning, .Debug => .Debug, _ => .Log }
+            if !active {
+                say(mut p, level, say_text(mut p, args)?)
+            } else {
+                let (plain, parts) = format_console_args(mut p, args)?
+                let kind = if f is .Dirxml { "dirxml" } else { "plain" }
+                say_rich(mut p, level, plain, rich_envelope(p, kind, parts, ""))
+            }
+        }
         .Error => {
-            say(mut p, .Error, say_text(mut p, args)?)
-            for x in args { let calls = js.error_calls(mut p, x); p.trace_back([c.clone() for c in calls if !page.is_library(c.1)]) }
+            let all_calls: Vec<(str, str, u32, u32)> = []
+            if !active {
+                say(mut p, .Error, say_text(mut p, args)?)
+                for x in args { let calls = js.error_calls(mut p, x); p.trace_back([c.clone() for c in calls if !page.is_library(c.1)]) }
+            } else {
+                let (plain, parts) = format_console_args(mut p, args)?
+                for x in args {
+                    let calls = js.error_calls(mut p, x)
+                    if !calls.is_empty() {
+                        for c in calls { all_calls.push(c) }
+                    }
+                }
+                if all_calls.is_empty() { all_calls = js.error_calls(mut p, js.type_error(mut p, "").value) }
+                let frames = console_frames_json(mut p, all_calls)
+                say_rich(mut p, .Error, plain, rich_envelope(p, "error", parts, ",\"frames\":$frames"))
+                p.trace_back(all_calls)
+            }
         }
-        .Debug => say(mut p, .Debug, say_text(mut p, args)?)
-        .Dir => say(mut p, .Log, inspect(mut p, p.vm.arg(a, 0)))
+        .Dir => {
+            let v = p.vm.arg(a, 0)
+            let text = inspect(mut p, v)
+            if !active {
+                say(mut p, .Log, text)
+            } else {
+                let val_json = value_told(mut p, v)
+                say_rich(mut p, .Log, text, rich_envelope(p, "dir", "[{\"v\":$val_json}]", ",\"dir\":true"))
+            }
+        }
         .Trace => {
-            let text = say_text(mut p, args)?
+            let (text, parts) = if !active { (say_text(mut p, args)?, "") } else { format_console_args(mut p, args)? }
             let title = if text == "" { "Trace" } else { "Trace: $text" }
-            say(mut p, .Log, js.stack_trace(mut p, title))
+            let stack = js.stack_trace(mut p, title)
+            if !active {
+                say(mut p, .Log, stack)
+            } else {
+                let calls = js.error_calls(mut p, js.type_error(mut p, "").value)
+                let frames = console_frames_json(mut p, calls)
+                let head = if text == "" { "[{\"t\":\"Trace\"}]" } else { parts }
+                say_rich(mut p, .Log, stack, rich_envelope(p, "trace", head, ",\"frames\":$frames"))
+                p.trace_back(calls)
+            }
         }
-        .Table => say(mut p, .Log, table_text(mut p, args) ?? say_text(mut p, args)?)
+        .Table => {
+            if !active {
+                say(mut p, .Log, table_text(mut p, args) ?? say_text(mut p, args)?)
+            } else if table_rich(mut p, args) is .Some((plain, table_json)) {
+                say_rich(mut p, .Log, plain, rich_envelope(p, "table", "[]", ",\"table\":$table_json"))
+            } else {
+                let (plain, parts) = format_console_args(mut p, args)?
+                say_rich(mut p, .Log, plain, rich_envelope(p, "plain", parts, ""))
+            }
+        }
         .Group | .GroupCollapsed => {
-            if args.len() > 0 { say(mut p, .Log, say_text(mut p, args)?) }
+            let kind = if f is .GroupCollapsed { "groupCollapsed" } else { "group" }
+            if !active {
+                if args.len() > 0 { say(mut p, .Log, say_text(mut p, args)?) }
+            } else if args.len() > 0 {
+                let (plain, parts) = format_console_args(mut p, args)?
+                say_rich(mut p, .Log, plain, rich_envelope(p, kind, parts, ""))
+            } else {
+                p.out.push(.Console(page.Message { level: .Log, text: "", url: "", line: 0, column: 0, rich: rich_envelope(p, kind, "[]", "") }))
+            }
             p.web.api.console.depth += 1
         }
-        .GroupEnd => { p.web.api.console.depth = p.web.api.console.depth.saturating_sub(1) }
+        .GroupEnd => {
+            p.web.api.console.depth = p.web.api.console.depth.saturating_sub(1)
+            if active {
+                p.out.push(.Console(page.Message { level: .Log, text: "", url: "", line: 0, column: 0, rich: "{\"kind\":\"groupEnd\",\"depth\":${console_depth(p)}}" }))
+            }
+        }
         .Count => {
             let label = label_arg(mut p, a)?
             let n = (p.web.api.console.counts.get_cloned(label) ?? 0) + 1
             p.web.api.console.counts.insert(label.clone(), n)
-            say(mut p, .Log, "$label: $n")
+            let msg = "$label: $n"
+            if !active {
+                say(mut p, .Log, msg)
+            } else {
+                say_rich(mut p, .Log, msg, rich_envelope(p, "count", "[{\"t\":${json(msg)}}]", ""))
+            }
         }
         .CountReset => {
             let label = label_arg(mut p, a)?
-            if p.web.api.console.counts.remove(label).is_none() { say(mut p, .Warning, "Count for '$label' does not exist") }
+            if p.web.api.console.counts.remove(label).is_none() {
+                let msg = "Count for '$label' does not exist"
+                if !active { say(mut p, .Warning, msg) } else { say_rich(mut p, .Warning, msg, rich_envelope(p, "count", "[{\"t\":${json(msg)}}]", "")) }
+            }
         }
         .Time => {
             let label = label_arg(mut p, a)?
             if p.web.api.console.timers.contains(label) {
-                say(mut p, .Warning, "Timer '$label' already exists")
+                let msg = "Timer '$label' already exists"
+                if !active { say(mut p, .Warning, msg) } else { say_rich(mut p, .Warning, msg, rich_envelope(p, "time", "[{\"t\":${json(msg)}}]", "")) }
             } else {
                 p.web.api.console.timers.insert(label, since_start(p))
             }
@@ -86,23 +160,211 @@ priv fn obey_console(mut p: page.Page, f: ConsoleDo, a: js.Args) fails { js.Thro
         .TimeLog | .TimeEnd => {
             let label = label_arg(mut p, a)?
             let .Some(from) = p.web.api.console.timers.get_cloned(label) else {
-                return say(mut p, .Warning, "Timer '$label' does not exist")
+                let msg = "Timer '$label' does not exist"
+                if !active { return say(mut p, .Warning, msg) }
+                return say_rich(mut p, .Warning, msg, rich_envelope(p, "time", "[{\"t\":${json(msg)}}]", ""))
             }
             let ms = ((since_start(p) - from) * 10.0).round() / 10.0
-            let rest = if f is .TimeLog && args.len() > 1 { " ${say_text(mut p, args[1..])?}" } else { "" }
-            say(mut p, .Log, "$label: ${js.number_text(ms)} ms$rest")
+            let head = "$label: ${js.number_text(ms)} ms"
+            if !active {
+                let rest = if f is .TimeLog && args.len() > 1 { " ${say_text(mut p, args[1..])?}" } else { "" }
+                say(mut p, .Log, "$head$rest")
+            } else if f is .TimeLog && args.len() > 1 {
+                let (rest, parts) = format_console_args(mut p, args[1..])?
+                let joined_parts = if parts.len() > 2 { "[{\"t\":${json("$head ")}},${parts[1..]}" } else { "[{\"t\":${json("$head ")}}]" }
+                say_rich(mut p, .Log, "$head $rest", rich_envelope(p, "time", joined_parts, ""))
+            } else {
+                say_rich(mut p, .Log, head, rich_envelope(p, "time", "[{\"t\":${json(head)}}]", ""))
+            }
             if f is .TimeEnd { let _ = p.web.api.console.timers.remove(label) }
         }
         .Assert => {
             if !p.vm.to_bool(p.vm.arg(a, 0)) {
-                let text = if args.len() > 1 { ": ${say_text(mut p, args[1..])?}" } else { "" }
-                say(mut p, .Error, "Assertion failed$text")
+                if !active {
+                    let text = if args.len() > 1 { ": ${say_text(mut p, args[1..])?}" } else { "" }
+                    say(mut p, .Error, "Assertion failed$text")
+                } else {
+                    let calls = js.error_calls(mut p, js.type_error(mut p, "").value)
+                    let frames = console_frames_json(mut p, calls)
+                    if args.len() > 1 {
+                        let (rest, parts) = format_console_args(mut p, args[1..])?
+                        let joined_parts = if parts.len() > 2 { "[{\"t\":\"Assertion failed: \"},${parts[1..]}" } else { "[{\"t\":\"Assertion failed\"}]" }
+                        say_rich(mut p, .Error, "Assertion failed: $rest", rich_envelope(p, "assert", joined_parts, ",\"frames\":$frames"))
+                    } else {
+                        say_rich(mut p, .Error, "Assertion failed", rich_envelope(p, "assert", "[{\"t\":\"Assertion failed\"}]", ",\"frames\":$frames"))
+                    }
+                    p.trace_back(calls)
+                }
             }
         }
-        .Clear => { p.web.api.console.depth = 0 }
+        .Clear => {
+            p.web.api.console.depth = 0
+            if active {
+                p.out.push(.Console(page.Message { level: .Log, text: "", url: "", line: 0, column: 0, rich: "{\"kind\":\"clear\",\"depth\":0}" }))
+            }
+        }
         // Marks for whoever records a page. Scripts don't ask whether there are such.
         .Profile | .ProfileEnd | .TimeStamp => {}
     }
+}
+
+priv fn console_depth(p: page.Page) -> u64 { std.num.min(p.web.api.console.depth, 20) }
+
+priv fn rich_envelope(p: page.Page, kind: str, parts: str, extra: str) -> str {
+    "{\"kind\":\"$kind\",\"depth\":${console_depth(p)},\"parts\":$parts$extra}"
+}
+
+priv fn say_rich(mut p: page.Page, level: page.Level, text: str, rich: str) {
+    let (url, line, column) = js.error_position(mut p, js.type_error(mut p, "").value)
+    let indent = "  ".repeat(console_depth(p))
+    let shown = shortened(text, MAX_MESSAGE)
+    let bounded = if rich.len() <= MAX_RICH_BYTES { rich } else { "" }
+    p.out.push(.Console(page.Message { level, text: "$indent${shown.replace("\n", "\n$indent")}", url, line, column, rich: bounded }))
+}
+
+priv fn console_frames_json(mut p: page.Page, calls: [(str, str, u32, u32)]) -> str {
+    let mapped = p.map_stack_frames(calls)
+    let items: Vec<str> = []
+    for i in 0..mapped.len() {
+        let (fn_name, orig_url, orig_line, orig_col, murl, mline, mcol) = mapped[i]
+        let extra = if murl != "" { ",\"murl\":${json(murl)},\"mline\":$mline,\"mcol\":$mcol" } else { "" }
+        items.push("{\"fn\":${json(fn_name)},\"url\":${json(orig_url)},\"line\":$orig_line,\"col\":$orig_col$extra}")
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+priv fn flush_text_part(mut parts: Vec<str>, mut pending: str, style: str) {
+    if pending.is_empty() { return }
+    let t = shortened(std.mem.take(mut pending), 20_000)
+    if style == "" { parts.push("{\"t\":${json(t)}}") } else { parts.push("{\"t\":${json(t)},\"s\":${json(style)}}") }
+}
+
+/// Formats console arguments once for both exact plain-text parity with `say_text` and structured `rich.parts` JSON.
+priv fn format_console_args(mut p: page.Page, args: [js.Value]) -> (str, str) fails { js.Throw } {
+    let out = ""
+    let parts: Vec<str> = []
+    let pending = ""
+    let style = ""
+    let next: u64 = 0
+    if args.len() > 1 && args[0].is_str() {
+        let form = p.vm.text(args[0].as_str())
+        let b: [u8] = form
+        let from: u64 = 0
+        let i: u64 = 0
+        next = 1
+        while i + 1 < b.len() {
+            let c = b[i + 1]
+            let takes = c is 's' | 'd' | 'i' | 'f' | 'o' | 'O' | 'c'
+            if b[i] != '%' || c != '%' && !(takes && next < args.len()) {
+                i += 1
+                continue
+            }
+            let lit = form[from..i]
+            out.push(lit)
+            pending.push(lit)
+            if c == '%' {
+                out.push("%")
+                pending.push("%")
+            } else {
+                next += 1
+            }
+            match c {
+                's' | 'd' | 'i' | 'f' => {
+                    let s = said_as(mut p, args[next - 1], c)?
+                    out.push(s)
+                    pending.push(s)
+                }
+                'o' | 'O' => {
+                    let v = args[next - 1]
+                    out.push(inspect(mut p, v))
+                    flush_text_part(mut parts, mut pending, style)
+                    let dir = if c == 'O' { ",\"dir\":true" } else { "" }
+                    parts.push("{\"v\":${value_told(mut p, v)}$dir}")
+                }
+                'c' => {
+                    flush_text_part(mut parts, mut pending, style)
+                    let raw_style = if args[next - 1].is_str() { p.vm.text(args[next - 1].as_str()) } else { "" }
+                    style = page.sanitize_console_style(raw_style)
+                }
+                _ => {}
+            }
+            i += 2
+            from = i
+        }
+        let tail = form[from..]
+        out.push(tail)
+        pending.push(tail)
+        flush_text_part(mut parts, mut pending, style)
+        style = ""
+    }
+    for i in next..args.len() {
+        if i > 0 {
+            out.push(" ")
+            pending.push(" ")
+        }
+        if args[i].is_str() {
+            let s = p.vm.text(args[i].as_str())
+            out.push(s)
+            pending.push(s)
+        } else {
+            out.push(inspect(mut p, args[i]))
+            flush_text_part(mut parts, mut pending, style)
+            parts.push("{\"v\":${value_told(mut p, args[i])}}")
+        }
+    }
+    flush_text_part(mut parts, mut pending, style)
+    (out, "[${std.text.join(parts, ",")}]")
+}
+
+/// Builds both exact plain-text `draw_table` output and bounded structured JSON (`<= 100` rows x `<= 25` cols).
+priv fn table_rich(mut p: page.Page, args: [js.Value]) -> Option<(str, str)> {
+    let data = arg_at(args, 0)
+    if !data.is_obj() { return .None }
+    let columns: Vec<str> = []
+    let rows: Vec<(str, Map<str, (str, js.Value)>)> = []
+    for (name, v) in table_members(mut p, data.as_obj()) {
+        let cells: Map<str, (str, js.Value)> = Map.new()
+        if v.is_obj() && !p.vm.is_callable(v) {
+            for (column, x) in table_members(mut p, v.as_obj()) { cells.insert(column.clone(), (show_briefly(mut p, x), x)) }
+        } else {
+            cells.insert("Value", (show_briefly(mut p, v), v))
+        }
+        cells.for_each { column, _ => if !columns.contains(column) { columns.push(column.clone()) } }
+        rows.push((name.clone(), move cells))
+    }
+    if rows.is_empty() { return .None }
+    let only = arg_at(args, 1)
+    if only.is_obj() { columns = [said(mut p, x) for (_, x) in table_members(mut p, only.as_obj())] }
+    let head: Vec<str> = ["(index)"]
+    for column in columns { head.push(column.clone()) }
+    let lines: Vec<Vec<str>> = [move head]
+    for r_idx in 0..rows.len() {
+        let name = rows[r_idx].0.clone()
+        let line: Vec<str> = [name]
+        for column in columns {
+            let text = if rows[r_idx].1.get_cloned(column) is .Some(pair) { pair.0 } else { "" }
+            line.push(text)
+        }
+        lines.push(move line)
+    }
+    let col_cap = std.num.min(columns.len(), MAX_RICH_TABLE_COLS.saturating_sub(1))
+    let rich_cols: Vec<str> = [json("(index)")]
+    for c_idx in 0..col_cap { rich_cols.push(json(shortened(columns[c_idx], 200))) }
+    let row_cap = std.num.min(rows.len(), MAX_RICH_TABLE_ROWS)
+    let rich_rows: Vec<str> = []
+    for r_idx in 0..row_cap {
+        let r_name = json(shortened(rows[r_idx].0, 200))
+        let rich_cells: Vec<str> = ["{\"v\":{\"kind\":\"text\",\"text\":$r_name}}"]
+        for c_idx in 0..col_cap {
+            if rows[r_idx].1.get_cloned(columns[c_idx]) is .Some(pair) {
+                rich_cells.push("{\"v\":${value_told(mut p, pair.1)}}")
+            } else {
+                rich_cells.push("null")
+            }
+        }
+        rich_rows.push("[${std.text.join(rich_cells, ",")}]")
+    }
+    .Some((draw_table(lines), "{\"cols\":[${std.text.join(rich_cols, ",")}],\"rows\":[${std.text.join(rich_rows, ",")}]}"))
 }
 
 /// What a counter or a timer is called.

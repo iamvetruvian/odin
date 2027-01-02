@@ -44,11 +44,12 @@ test "the developer tools hear once that there is something new, and only the pa
             // Before somebody opens them nobody gets anything, and a plugin only gets agent output.
             assert b.told_to(tools) == "" && b.tools_rpc(tools, "tools.console.list", "\"tab\":$id,\"from\":0") == "{\"error\":\"The tools are closed\"}"
             b.open_tools(id, true)
+            let _ = b.sent(frame)
             let plugin = b.pretend(.Plugin, 0, "plugin:x")
             b.say(plugin, .Ask { id: 5, text: "{\"name\":\"console\",\"params\":{\"tab\":$id,\"from\":0}}" })
             assert b.told_to(plugin).starts_with("{\"result\":\"log: ")
             let listed = b.tools_rpc(tools, "tools.console.list", "\"tab\":$id,\"from\":0")
-            assert listed == "{\"result\":{\"first\":0,\"since\":0,\"errors\":0,\"warnings\":0,\"issues\":0,\"all\":[{\"level\":\"log\",\"text\":\"\\\"hello\\\"\",\"url\":\"https://a.example/x.js\",\"line\":1,\"column\":2}]}}"
+            assert listed == "{\"result\":{\"first\":0,\"since\":0,\"errors\":0,\"warnings\":0,\"issues\":0,\"all\":[{\"level\":\"log\",\"text\":\"\\\"hello\\\"\",\"url\":\"https://a.example/x.js\",\"line\":1,\"column\":2,\"source\":\"console\",\"isCors\":false,\"contextPage\":$top}],\"traces\":{}}}"
             for _ in 0..3u64 { b.say(top, hello) }
             assert b.told_to(tools) == "{\"name\":\"tools.dirty\",\"data\":{\"tab\":$id,\"bits\":${page.DIRTY_CONSOLE},\"url\":\"https://a.example/\",\"errors\":0,\"warnings\":0,\"issues\":0}}"
             assert b.tools_rpc(tools, "tools.console.list", "\"tab\":$id,\"from\":3").starts_with("{\"result\":{\"first\":3,\"since\":0,")
@@ -56,7 +57,7 @@ test "the developer tools hear once that there is something new, and only the pa
             // A script goes to the frame that it is for, and counts as what the user did there.
             assert b.tools_rpc(tools, "tools.console.eval", "\"tab\":$id,\"frame\":\"3\",\"script\":\"1\"") == "" && b.is_real(frame) && !b.is_real(top)
             let asked = b.sent(frame)
-            assert asked.len() == 1 && asked[0] is .Tools { ask: .Run(script), .. } && script == "1"
+            assert asked.len() == 1 && asked[0] is .Tools { ask: .RunOpts { source, user_activation: true }, .. } && source == "1"
             let .Tools { id: question, .. } = asked[0] else { return }
             // Spoofed reply from the wrong frame is ignored; only the asked frame answers.
             b.say(top, .Tools { id: question, reply: .Json("\"no\"") })
@@ -291,7 +292,7 @@ test "worker target enumeration includes SharedWorker across tabs via b.circle a
             assert list.contains("\"shared_worker\"") && list.contains("\"page:$worker\"")
             let _ = b.sent(worker)
             assert b.tools_rpc(tools, "tools.console.eval", "\"tab\":$tab2,\"target\":\"page:$worker\",\"script\":\"1+1\"") == ""
-            assert b.sent(worker).any({ m => m is .Tools { ask: .Run("1+1"), .. } })
+            assert b.sent(worker).any({ m => m is .Tools { ask: .RunOpts { source: "1+1", user_activation: true }, .. } })
         }
     } }
 }
@@ -354,7 +355,7 @@ test "capability manifest hides unimplemented specs and prefs resist malformed o
     } }
     assert devtools_prefs_in([]).is_none()
     assert devtools_prefs_in([0, 1, 2]).is_none()
-    assert devtools_prefs_in([2, 1, 2]).is_none()
+    assert devtools_prefs_in([3, 1, 2]).is_none()
     assert devtools_prefs_in([DEVTOOLS_FORMAT, 0]).is_none()
     let legacy = legacy_tools_place_in("below 500 200") ?? { assert false; return }
     assert legacy.dock == .Bottom && legacy.last_docked == .Bottom && legacy.right_width == 500 && legacy.bottom_height == 200
@@ -553,5 +554,247 @@ test "SPEC-03 capabilities, key-by-key devtools_guise merge, OOPIF layout contai
             b.open_tools(id, false)
             assert b.tabs[0].devtools_guise.is_empty()
         }
+    } }
+}
+
+test "SPEC-04 multi-context Console RPC routing, userActivation, and copy() gesture authorization" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (id, top) = b.pretend_tab("https://a.example/")
+            let frame = b.pretend(.Child(top), 3, "https://b.example/")
+            let dworker = b.pretend(.Child(top), 4, "https://a.example/dw.js")
+            if b.page(dworker) is .Some(di) { b.pages[di].kind = .Worker }
+            let start = page.Child { id: 5, kind: .Worker, url: "https://a.example/sw.js", source: .None, module: false, sandbox: .None, name: "sh", view: DEFAULT_VIEW, shared: true }
+            b.say(top, .Child(start))
+            let shworker = b.shared[0].page
+            if b.page(shworker) is .Some(si) { b.pages[si].is_open = true; b.pages[si].origin = "https://a.example"; b.pages[si].storage = "https://a.example" }
+            let svc = b.pretend(.Service(1), 0, "https://a.example/service.js")
+            if b.page(top) is .Some(ti) { b.pages[ti].storage = "https://a.example" }
+            if b.page(svc) is .Some(vi) { b.pages[vi].storage = "https://a.example" }
+            let tools = b.pretend_tools(b.tabs[0].window)
+            b.open_tools(id, true)
+            // Verify Enter sent to all eligible targets, and never to plugin/interface/tools.
+            let plugin = b.pretend(.Plugin, 0, "plugin:p")
+            let iface = b.pretend(.Interface(b.tabs[0].window), 0, "about:interface")
+            assert b.sent(top).any({ m => m is .Tools { ask: .Enter { .. }, .. } })
+            assert b.sent(frame).any({ m => m is .Tools { ask: .Enter { .. }, .. } })
+            assert b.sent(dworker).any({ m => m is .Tools { ask: .Enter { .. }, .. } })
+            assert b.sent(shworker).any({ m => m is .Tools { ask: .Enter { .. }, .. } })
+            assert b.sent(svc).any({ m => m is .Tools { ask: .Enter { .. }, .. } })
+            b.send_tools_enter(plugin)
+            b.send_tools_enter(iface)
+            b.send_tools_enter(tools)
+            assert b.sent(plugin).is_empty() && b.sent(iface).is_empty() && b.sent(tools).is_empty()
+            // Route every new Console Pro RPC across top, frame, DedicatedWorker, SharedWorker, ServiceWorker.
+            for (rpc, params, target, dest) in [
+                ("tools.console.eager", "\"source\":\"1+2\"", "", top),
+                ("tools.console.live", "\"source\":\"x\",\"allowSideEffects\":true", "frame:3", frame),
+                ("tools.console.complete", "\"source\":\"docu\",\"cursor\":4", "page:$dworker", dworker),
+                ("tools.console.getter", "\"object\":2,\"key\":\"p\",\"isSymbol\":false,\"isPrivate\":true", "page:$shworker", shworker),
+                ("tools.console.formatter_body", "\"object\":3,\"config\":\"{}\"", "page:$svc", svc),
+                ("tools.console.store_global", "\"object\":4", "frame:3", frame),
+                ("tools.console.copy_value", "\"object\":5,\"asJson\":true", "", top),
+            ] {
+                let _ = b.sent(dest)
+                let targ = if target == "" { "" } else { ",\"target\":\"$target\"" }
+                assert b.tools_rpc(tools, rpc, "\"tab\":$id$targ,$params") == ""
+                let got = b.sent(dest)
+                assert got.len() == 1
+                let matched = match (rpc, got[0]) {
+                    ("tools.console.eager", .Tools { ask: .EvalSpeculative { source: "1+2" }, .. }) => true
+                    ("tools.console.live", .Tools { ask: .EvalLive { source: "x", allow_side_effects: true }, .. }) => true
+                    ("tools.console.complete", .Tools { ask: .Complete { source: "docu", cursor: 4 }, .. }) => true
+                    ("tools.console.getter", .Tools { ask: .InvokeGetter { object: 2, key: "p", is_symbol: false, is_private: true }, .. }) => true
+                    ("tools.console.formatter_body", .Tools { ask: .FormatterBody { object: 3, config: "{}" }, .. }) => true
+                    ("tools.console.store_global", .Tools { ask: .ConsoleStoreGlobal { object: 4 }, .. }) => true
+                    ("tools.console.copy_value", .Tools { ask: .ConsoleCopyValue { object: 5, as_json: true }, .. }) => true
+                    _ => false
+                }
+                assert matched
+            }
+            // Oversize script/config/key rejected before reaching page.
+            let _ = b.sent(top)
+            assert b.tools_rpc(tools, "tools.console.eval", "\"tab\":$id,\"script\":\"${"a".repeat(MAX_DOM_EDIT_BYTES + 1)}\"").contains("1 MiB")
+            assert b.tools_rpc(tools, "tools.console.formatter_body", "\"tab\":$id,\"object\":1,\"config\":\"${"b".repeat(MAX_FORMATTER_CFG_BYTES + 1)}\"").contains("64 KiB")
+            assert b.tools_rpc(tools, "tools.console.getter", "\"tab\":$id,\"object\":1,\"key\":\"${"c".repeat(MAX_CONSOLE_HISTORY_BYTES + 1)}\"").contains("4 KiB")
+            assert b.sent(top).is_empty()
+            // userActivation false leaves target inactive; true/omitted activate it.
+            assert b.tools_rpc(tools, "tools.console.eval", "\"tab\":$id,\"frame\":\"3\",\"script\":\"2\",\"userActivation\":false") == ""
+            assert !b.is_real(frame)
+            let s_false = b.sent(frame)
+            assert s_false.len() == 1 && s_false[0] is .Tools { ask: .RunOpts { source: "2", user_activation: false }, .. }
+            let .Tools { id: q_eval, .. } = s_false[0] else { assert false; return }
+            // Direct REPL eval reply authorizes copy() clipboard news emission (and rejects > 1 MiB).
+            b.news = []
+            b.say(frame, .Tools { id: q_eval, reply: .Json("{\"value\":\"ok\",\"action\":{\"kind\":\"copy\",\"text\":\"copied-from-repl\"}}") })
+            assert b.news.any({ n => n is .Copy(c) && c.text == "copied-from-repl" })
+            assert b.tools_rpc(tools, "tools.console.eval", "\"tab\":$id,\"frame\":\"3\",\"script\":\"3\",\"userActivation\":true") == ""
+            assert b.is_real(frame)
+            let .Tools { id: q_big, .. } = b.sent(frame)[0] else { assert false; return }
+            b.news = []
+            b.say(frame, .Tools { id: q_big, reply: .Json("{\"value\":\"ok\",\"action\":{\"kind\":\"copy\",\"text\":\"${"z".repeat(MAX_DOM_EDIT_BYTES + 1)}\"}}") })
+            assert !b.news.any({ n => n is .Copy(_) })
+            // Non-eval RPC reply must never trigger copy() clipboard news.
+            let _ = b.tools_rpc(tools, "tools.console.eager", "\"tab\":$id,\"source\":\"1\"")
+            let .Tools { id: q_eager, .. } = b.sent(top)[0] else { assert false; return }
+            b.news = []
+            b.say(top, .Tools { id: q_eager, reply: .Json("{\"action\":{\"kind\":\"copy\",\"text\":\"blocked\"}}") })
+            assert !b.news.any({ n => n is .Copy(_) })
+            // Child spawn and document commit send ToolsAsk.Enter while DevTools is open.
+            let child2 = b.pretend(.Child(top), 6, "https://a.example/sub2")
+            let _ = b.sent(child2)
+            b.commit_child(child2, "https://a.example/sub2")
+            assert b.sent(child2).any({ m => m is .Tools { ask: .Enter { .. }, .. } })
+            let _ = b.sent(top)
+            b.stir_page(0)
+            assert b.sent(top).any({ m => m is .Tools { ask: .Enter { .. }, .. } })
+        }
+    } }
+}
+
+test "SPEC-04 worker console fan-out, empty-storage isolation, and closed-mode fallback" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (t1, p1) = b.pretend_tab("https://a.example/one")
+            let (t2, p2) = b.pretend_tab("https://a.example/two")
+            let (t3, p3) = b.pretend_tab("https://other.example/")
+            if b.page(p1) is .Some(i1) { b.pages[i1].storage = "https://a.example" }
+            if b.page(p2) is .Some(i2) { b.pages[i2].storage = "https://a.example" }
+            if b.page(p3) is .Some(i3) { b.pages[i3].storage = "" }
+            let svc = b.pretend(.Service(1), 0, "https://a.example/sw.js")
+            if b.page(svc) is .Some(si) { b.pages[si].storage = "https://a.example" }
+            let svc_empty = b.pretend(.Service(2), 0, "about:blank")
+            if b.page(svc_empty) is .Some(ei) { b.pages[ei].storage = "" }
+            let tools = b.pretend_tools(b.tabs[0].window)
+            // Closed-mode ServiceWorker fallback delivers to exactly one tab.
+            let sw_msg = page.Message { level: .Info, text: "sw-closed", url: "https://a.example/sw.js", line: 1, column: 1 }
+            b.say(svc, .Console(sw_msg))
+            assert b.tabs[0].log.len() + b.tabs[1].log.len() == 1
+            assert b.tabs[0].log.any({ m => m.context_page == svc }) || b.tabs[1].log.any({ m => m.context_page == svc })
+            // Open DevTools on both same-origin tabs and empty-storage tab.
+            b.open_tools(t1, true)
+            b.open_tools(t2, true)
+            b.open_tools(t3, true)
+            let before1 = b.tabs[0].log.len()
+            let before2 = b.tabs[1].log.len()
+            b.say(svc, .Console(page.Message { level: .Log, text: "sw-open", url: "https://a.example/sw.js", line: 2, column: 1 }))
+            assert b.tabs[0].log.len() == before1 + 1 && b.tabs[1].log.len() == before2 + 1
+            assert b.tabs[0].log[b.tabs[0].log.len() - 1].context_page == svc
+            assert b.tabs[1].log[b.tabs[1].log.len() - 1].context_page == svc
+            assert b.tabs[2].log.is_empty()
+            // Empty-storage ServiceWorker must never fan out to opaque/empty-storage tabs.
+            b.say(svc_empty, .Console(page.Message { level: .Log, text: "sw-empty", url: "", line: 0, column: 0 }))
+            assert b.tabs[2].log.is_empty()
+            // SharedWorker fans out to all other open-DevTools tabs in the same circle without duplicating primary tab.
+            let start = page.Child { id: 9, kind: .Worker, url: "https://a.example/sh.js", source: .None, module: false, sandbox: .None, name: "sh", view: DEFAULT_VIEW, shared: true }
+            b.say(p1, .Child(start))
+            let sh = b.shared[0].page
+            if b.page(sh) is .Some(wi) { b.pages[wi].is_open = true; b.pages[wi].storage = "https://a.example"; b.pages[wi].origin = "https://a.example" }
+            let sh_b1 = b.tabs[0].log.len()
+            let sh_b2 = b.tabs[1].log.len()
+            b.say(sh, .Console(page.Message { level: .Warning, text: "sh-msg", url: "https://a.example/sh.js", line: 3, column: 4 }))
+            assert b.tabs[0].log.len() == sh_b1 + 1 && b.tabs[1].log.len() == sh_b2 + 1
+            assert b.tabs[0].log[b.tabs[0].log.len() - 1].context_page == sh
+            assert b.tabs[1].log[b.tabs[1].log.len() - 1].context_page == sh
+            // Closing Tab 1 leaves SharedWorker/ServiceWorker active because Tab 2 still has DevTools open.
+            let _ = b.sent(sh)
+            let _ = b.sent(svc)
+            b.open_tools(t1, false)
+            assert !b.sent(sh).any({ m => m is .Tools { ask: .Leave, .. } })
+            assert !b.sent(svc).any({ m => m is .Tools { ask: .Leave, .. } })
+            // Closing Tab 2 sends Leave to SharedWorker and ServiceWorker.
+            b.open_tools(t2, false)
+            assert b.sent(sh).any({ m => m is .Tools { ask: .Leave, .. } })
+            assert b.sent(svc).any({ m => m is .Tools { ask: .Leave, .. } })
+            let _ = tools
+        }
+    } }
+}
+
+test "SPEC-04 dynamic 3000-row ring, close shrink, hostile rich validation, Traced stir, and console_log_xhr" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let (id, top) = b.pretend_tab("https://a.example/")
+            let tools = b.pretend_tools(b.tabs[0].window)
+            b.open_tools(id, true)
+            // Dynamic 3,000-message ring while DevTools is open, keeping rich payloads.
+            for i in 0..3200u32 {
+                b.say(top, .Console(page.Message { level: .Log, text: "m$i", url: "", line: i, column: 0, rich: "{\"kind\":\"plain\",\"parts\":[{\"t\":\"m$i\"}]}" }))
+            }
+            assert b.tabs[0].log.len() == MOST_TOOLS_LOG && b.tabs[0].log[0].line == 200
+            assert b.tabs[0].log[b.tabs[0].log.len() - 1].rich != ""
+            // Hostile > 64 KB and invalid JSON rich payloads are stripped while plain text is preserved.
+            b.say(top, .Console(page.Message { level: .Warning, text: "bad-json", url: "", line: 1, column: 0, rich: "{not-json" }))
+            assert b.tabs[0].log[b.tabs[0].log.len() - 1].text == "bad-json" && b.tabs[0].log[b.tabs[0].log.len() - 1].rich == ""
+            b.say(top, .Console(page.Message { level: .Warning, text: "huge-rich", url: "", line: 2, column: 0, rich: "\"${"x".repeat(MAX_RICH_BYTES + 8)}\"" }))
+            assert b.tabs[0].log[b.tabs[0].log.len() - 1].text == "huge-rich" && b.tabs[0].log[b.tabs[0].log.len() - 1].rich == ""
+            // Out.Traced inserts mapping and stirs DIRTY_CONSOLE when open.
+            let _ = b.tools_rpc(tools, "tools.console.list", "\"tab\":$id,\"from\":3198")
+            let _ = b.told_to(tools)
+            b.say(top, .Traced { from: "https://a.example/app.min.js:1:10", to: "https://a.example/app.ts:42:7" })
+            assert b.told_to(tools).contains("\"bits\":${page.DIRTY_CONSOLE}")
+            let listed = b.tools_rpc(tools, "tools.console.list", "\"tab\":$id,\"from\":3198")
+            assert listed.contains("\"traces\":{\"https://a.example/app.min.js:1:10\":\"https://a.example/app.ts:42:7\"}")
+            // console_log_xhr logs XHR vs Fetch and CORS failures.
+            let _ = b.tools_rpc(tools, "tools.core.prefs_set", "\"patch\":{\"consoleLogXhr\":true}")
+            let _ = b.told_to(tools)
+            let xhr_wish = net.Wish { hop: 0, url: "https://a.example/x", method: "GET", headers: [], size: .None, purpose: .Fetch, is_xhr: true, is_document: false, is_frame: false }
+            let ok_told = net.Told { url: xhr_wish.url.clone(), status: 200, reason: "OK", headers: [], kind: "text/plain", protocol: "h2", size: 1, decoded: 1 }
+            b.trace_request(net.Sighting { page: top, id: 1, time: 1.0, begun: 0.0, linked: 0.5, wish: xhr_wish, what: .Ended(ok_told) })
+            let fetch_wish = net.Wish { hop: 0, url: "https://b.example/y", method: "POST", headers: [], size: .None, purpose: .Fetch, is_xhr: false, is_document: false, is_frame: false }
+            b.trace_request(net.Sighting { page: top, id: 2, time: 2.0, begun: 1.0, linked: 1.5, wish: fetch_wish, what: .Failed("CORS: denied") })
+            let xhr_out = b.tools_rpc(tools, "tools.console.list", "\"tab\":$id,\"from\":3199")
+            assert xhr_out.contains("XHR finished loading: GET") && xhr_out.contains("\"source\":\"network\"")
+            assert xhr_out.contains("Fetch failed loading: POST") && xhr_out.contains("\"isCors\":true")
+            // Closing DevTools shrinks log back to MAX_LOG and clears all rich payloads.
+            b.open_tools(id, false)
+            assert b.tabs[0].log.len() == MAX_LOG && b.tabs[0].log.all({ m => m.rich == "" })
+        }
+    } }
+}
+
+test "SPEC-04 DevToolsPrefs v1->v2 upgrade, 200-entry history clamp, Private strip, and history_push skip" {
+    let v1_bytes = pack(DevToolsPrefsV1 { right_width: 440, allow_pasting: true })
+    let upgraded = devtools_prefs_in(v1_bytes) ?? { assert false; return }
+    assert upgraded.format == DEVTOOLS_FORMAT && upgraded.right_width == 440 && upgraded.allow_pasting
+    assert upgraded.console_history.is_empty() && !upgraded.console_custom_formatters && upgraded.console_eager_eval
+    assert !upgraded.console_user_activation && !upgraded.console_log_xhr && !upgraded.console_hide_network
+    assert upgraded.console_group_similar && upgraded.console_show_cors
+    // Clamping retains last 200 non-empty entries trimmed to <= 4096 B each.
+    let many: Vec<str> = [""]
+    for i in 0..220u64 { many.push("cmd-$i") }
+    many.push("x".repeat(5000))
+    let clamped = (DevToolsPrefs { console_history: move many }).clamped()
+    assert clamped.console_history.len() == MAX_CONSOLE_HISTORY
+    assert clamped.console_history[0] == "cmd-21" && clamped.console_history[clamped.console_history.len() - 1].len() == MAX_CONSOLE_HISTORY_BYTES
+    // Private copy strips console history and custom formatters.
+    let priv_c = (DevToolsPrefs { console_history: ["secret"], console_custom_formatters: true, allow_pasting: true }).private_copy()
+    assert priv_c.console_history.is_empty() && !priv_c.console_custom_formatters && !priv_c.allow_pasting
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        let dir = "${net.slashed(std.sys.temp_dir())}/odin-dt-hist-${hex(std.sys.Random.bytes(6) ?? [])}"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let seed = DevToolsPrefs { console_history: ["seed"], console_custom_formatters: true }
+        let disk = pack(seed)
+        assert (try std.sys.Fs.write("$dir/$DEVTOOLS_FILE", disk)).is_ok()
+        with_lab(true) { mut b =>
+            b.options.private_of = "default"
+            b.profile.own = dir.clone()
+            b.profile.folder = ""
+            b.devtools_prefs_cache = .None
+            let (id, _) = b.pretend_tab("https://priv.example/")
+            let tools = b.pretend_tools(b.tabs[0].window)
+            b.open_tools(id, true)
+            let r = b.tools_rpc(tools, "tools.console.history_push", "\"tab\":$id,\"entry\":\"secret-eval\"")
+            assert r.contains("\"count\":0")
+            assert b.devtools_prefs().console_history.is_empty() && !b.devtools_prefs().console_custom_formatters
+            // Oversize history entry rejected cleanly.
+            assert b.tools_rpc(tools, "tools.console.history_push", "\"tab\":$id,\"entry\":\"${"h".repeat(MAX_CONSOLE_HISTORY_BYTES + 1)}\"").contains("4096")
+        }
+        let after: Vec<u8> = match (try std.sys.Fs.read_regular_bounded("$dir/$DEVTOOLS_FILE", MAX_MESSAGE)) {
+            .Ok(bs) => std.bytes.Bytes.into_vec(bs)
+            .Err(_) => []
+        }
+        assert after == disk
+        let _ = try std.sys.Fs.remove_tree(dir)
     } }
 }

@@ -24,11 +24,18 @@ test "a profile is read by every later version" {
     assert is_read<Vec<(net.Cookie, i64)>>("01016e017609612e6578616d706c6501012f0101010180ccfd930ec0e788b30d")
     assert is_read<Vec<(net.Cookie, i64, str)>>("01016e017609612e6578616d706c6501012f0101010180ccfd930ec0e788b30d09622e6578616d706c65")
     assert is_read<Vec<net.Strict>>("0109612e6578616d706c65010206")
-    assert is_read<DevToolsPrefs>("010000a403a4039802c007a805000e6472617765722d636f6e736f6c65dc010000000000803f02000000000000000000")
+    let dt_v1 = "010000a403a4039802c007a805000e6472617765722d636f6e736f6c65dc010000000000803f02000000000000000000"
+    assert is_read<DevToolsPrefsV1>(dt_v1)
+    let dt_up = devtools_prefs_in(std.enc.hex_decode_vec(dt_v1) ?? []) ?? { assert false; return }
+    assert dt_up.format == DEVTOOLS_FORMAT && dt_up.right_width == 420 && dt_up.left_width == 420
+    assert dt_up.console_history.is_empty() && !dt_up.console_custom_formatters && dt_up.console_eager_eval
+    assert !dt_up.console_user_activation && !dt_up.console_log_xhr && !dt_up.console_hide_network
+    assert dt_up.console_group_similar && dt_up.console_show_cors
+    assert is_read<DevToolsPrefs>("0200009c049c049802c007a805000e6472617765722d636f6e736f6c65dc010000000000803f020000000000000000000103312b3100010000000101")
     assert DOWNLOAD_FORMAT == 1 && is_read<Unfinished>("01011268747470733a2f2f612e6578616d706c652f022f610301060322782202001268747470733a2f2f612e6578616d706c652f0000000000000001010200")
     assert is_read<Unfinished>("01011268747470733a2f2f612e6578616d706c652f022f610301060322782202001268747470733a2f2f612e6578616d706c652f0000011168747470733a2f2f612e6578616d706c65021168747470733a2f2f612e6578616d706c650000000000011168747470733a2f2f612e6578616d706c6501062773656c662700000001010200")
     assert (CACHE_FORMAT, DB_FORMAT, FILE_FORMAT, SERVICE_FORMAT) == (1, 1, 1, 3)
-    assert DEVTOOLS_FORMAT == 1
+    assert DEVTOOLS_FORMAT == 2
 }
 
 test "the tabs that 0.7.2 wrote are read" {

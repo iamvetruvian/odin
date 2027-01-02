@@ -11,11 +11,15 @@ struct Trace {
 }
 
 const MAX_TRACES: u64 = 50
+const MAX_TOOLS_TRACES: u64 = 200
+const MAX_STACK_MAP_FRAMES: u64 = 32
 const MAX_MAP: u64 = 32 * 1024 * 1024
 
 /// Looks for the last of the calls to an error that is in a file of the page's author, and not in one of a library.
+/// When DevTools is open (`p.tools.active`), resolves all frames including library frames in windowed mode.
 pub fn Page.trace_back(mut p: Page, calls: Vec<(str, str, u32, u32)>) {
-    if p.screen.picture != .None || p.opening.driven.is_some() || calls.is_empty() || p.loader.traced >= MAX_TRACES { return }
+    let cap = if p.tools.active { MAX_TOOLS_TRACES } else { MAX_TRACES }
+    if (p.screen.picture != .None && !p.tools.active) || p.opening.driven.is_some() || calls.is_empty() || p.loader.traced >= cap { return }
     p.loader.traced += 1
     p.loader.traces.push(Trace { from: "${calls[0].1}:${calls[0].2}:${calls[0].3}", calls: [(c.1.clone(), c.2, c.3) for c in calls] })
     p.follow_traces()
@@ -25,19 +29,63 @@ pub fn Page.trace_back(mut p: Page, calls: Vec<(str, str, u32, u32)>) {
 priv fn Page.follow_traces(mut p: Page) {
     let left: Vec<Trace> = []
     for t in std.mem.take(mut p.loader.traces) {
-        let calls = t.calls.clone()
-        let waits = false
-        while !calls.is_empty() {
-            let (address, line, column) = calls[0].clone()
-            if !is_library(address) && !p.has_map(address) { waits = true; break }
-            let place = if is_library(address) { "" } else { p.written_at(address, line, column) }
-            if place != "" && !is_library(place) {
-                if place != t.from { p.out.push(.Traced { from: t.from.clone(), to: place }) }
-                break
+        if !p.tools.active {
+            let calls = t.calls.clone()
+            let waits = false
+            while !calls.is_empty() {
+                let (address, line, column) = calls[0].clone()
+                if !is_library(address) && !p.has_map(address) { waits = true; break }
+                let place = if is_library(address) { "" } else { p.written_at(address, line, column) }
+                if place != "" && !is_library(place) {
+                    if place != t.from { p.out.push(.Traced { from: t.from.clone(), to: place }) }
+                    break
+                }
+                let _ = calls.try_remove(0)
             }
-            let _ = calls.try_remove(0)
+            if waits { left.push(Trace { from: t.from.clone(), calls }) }
+            continue
         }
-        if waits { left.push(Trace { from: t.from.clone(), calls }) }
+        let grouped_urls: Vec<str> = []
+        let grouped_places: Vec<Vec<(u32, u32)>> = []
+        let pending: Vec<(str, u32, u32)> = []
+        for i in 0..t.calls.len() {
+            let (address, line, column) = t.calls[i].clone()
+            if address == "" { continue }
+            if !p.has_map(address) {
+                pending.push((address, line, column))
+                continue
+            }
+            let g_found: Option<u64> = .None
+            for g in 0..grouped_urls.len() {
+                if grouped_urls[g] == address { g_found = .Some(g); break }
+            }
+            if g_found is .Some(g) {
+                let dup = false
+                for k in 0..grouped_places[g].len() {
+                    if grouped_places[g][k].0 == line && grouped_places[g][k].1 == column { dup = true; break }
+                }
+                if !dup { grouped_places[g].push((line, column)) }
+            } else {
+                grouped_urls.push(address)
+                grouped_places.push([(line, column)])
+            }
+        }
+        for g in 0..grouped_urls.len() {
+            let address = grouped_urls[g].clone()
+            let map = p.loader.maps.get_cloned_str(address) ?? ""
+            if map == "" { continue }
+            let resolved = place_many(map, grouped_places[g])
+            for k in 0..resolved.len() {
+                let (line, column) = grouped_places[g][k]
+                let from = "$address:$line:$column"
+                if resolved[k] is .Some((name, row, at)) {
+                    let (path, mrow, mat) = resolve_mapped_place_parts(address, name, row, at)
+                    let place = "$path:$mrow:$mat"
+                    if place != from { p.out.push(.Traced { from, to: place }) }
+                }
+            }
+        }
+        if !pending.is_empty() { left.push(Trace { from: t.from.clone(), calls: pending }) }
     }
     p.loader.traces.append_move(move left)
 }
@@ -78,6 +126,18 @@ fn Page.map_came(mut p: Page, address: str, l: Load) {
     let good = l.problem.is_none() && l.head is .Some(h) && h.status < 400 && l.data.len() < MAX_MAP
     p.loader.maps.insert(address.clone(), if good { std.text.from_utf8_lossy(l.data) } else { "" })
     p.follow_traces()
+    if p.tools.active { p.out.push(.Tools { id: 0, reply: .Dirty(DIRTY_CONSOLE) }) }
+}
+
+priv fn resolve_mapped_place_parts(address: str, name: str, row: u32, at: u32) -> (str, u32, u32) {
+    let path = if name.starts_with("file://") { name[7..].clone() }
+        else if name.find("/./") is .Some(dot) { name[dot + 3..].clone() }
+        else if name.contains("/") { name }
+        else {
+            let bare = address.split("?")[0].clone()
+            if bare.rfind("/") is .Some(slash) { "${bare[..slash + 1]}$name" } else { name }
+        }
+    (path, row, at)
 }
 
 /// `/home/ada/shop/cart.jsx:7:51`, or the place in the script itself if it has no map.
@@ -85,10 +145,159 @@ priv fn Page.written_at(p: Page, address: str, line: u32, column: u32) -> str {
     let map = p.loader.maps.get_cloned_str(address) ?? ""
     let found: Option<(str, u32, u32)> = if map == "" { .None } else { place_in(map, line, column) }
     let .Some((name, row, at)) = found else { return "$address:$line:$column" }
-    // Names are often relative to the script.
-    let path = if name.starts_with("file://") { name[7..].clone() } else if name.contains("/./") { name[name.find("/./") ?? 0 + 3..].clone() } else if name.contains("/") { name }
-        else { let bare = address.split("?")[0].clone(); "${bare[..(bare.rfind("/") ?? 0) + 1]}$name" }
-    "$path:$row:$at"
+    let (path, mrow, mat) = resolve_mapped_place_parts(address, name, row, at)
+    "$path:$mrow:$mat"
+}
+
+/// Maps up to 32 stack frames using loaded source maps (triggering fetches when `p.tools.active`).
+/// Returns `(name, orig_url, orig_line, orig_col, mapped_url, mapped_line, mapped_col)`.
+pub fn Page.map_stack_frames(mut p: Page, calls: [(str, str, u32, u32)]) -> Vec<(str, str, u32, u32, str, u32, u32)> {
+    let count = std.num.min(calls.len(), MAX_STACK_MAP_FRAMES)
+    let out: Vec<(str, str, u32, u32, str, u32, u32)> = [(calls[i].0.clone(), calls[i].1.clone(), calls[i].2, calls[i].3, "", 0u32, 0u32) for i in 0..count]
+    let urls: Vec<str> = []
+    let groups: Vec<Vec<(u64, u32, u32)>> = []
+    for i in 0..count {
+        let addr = calls[i].1.clone()
+        if addr == "" { continue }
+        let g_found: Option<u64> = .None
+        for g in 0..urls.len() {
+            if urls[g] == addr { g_found = .Some(g); break }
+        }
+        if g_found is .Some(g) {
+            groups[g].push((i, calls[i].2, calls[i].3))
+        } else {
+            urls.push(addr)
+            groups.push([(i, calls[i].2, calls[i].3)])
+        }
+    }
+    for g in 0..urls.len() {
+        let addr = urls[g].clone()
+        if p.tools.active && !p.has_map(addr) { continue }
+        let map = p.loader.maps.get_cloned_str(addr) ?? ""
+        if map == "" { continue }
+        let coords: Vec<(u32, u32)> = [(groups[g][k].1, groups[g][k].2) for k in 0..groups[g].len()]
+        let resolved = place_many(map, coords)
+        for k in 0..resolved.len() {
+            if resolved[k] is .Some((name, row, at)) {
+                let (murl, mline, mcol) = resolve_mapped_place_parts(addr, name, row, at)
+                let idx = groups[g][k].0
+                out[idx] = (out[idx].0.clone(), out[idx].1.clone(), out[idx].2, out[idx].3, murl, mline, mcol)
+            }
+        }
+    }
+    out
+}
+
+/// Resolves multiple 1-indexed `(line, column)` positions in one JSON parse of `map`.
+pub fn place_many(map: str, places: [(u32, u32)]) -> Vec<Option<(str, u32, u32)>> {
+    let out: Vec<Option<(str, u32, u32)>> = [.None for _ in 0..places.len()]
+    if places.is_empty() || map == "" { return out }
+    let m = std.json.Value.parse(map) catch { std.json.Bad { .. } => return out }
+    let .Some(all) = m.get_view("sections") else {
+        let reqs: Vec<(u32, u32, u64)> = []
+        for i in 0..places.len() {
+            if places[i].0 > 0 && places[i].1 > 0 { reqs.push((places[i].0 - 1, places[i].1 - 1, i)) }
+        }
+        place_of_many(m, move reqs, mut out)
+        return out
+    }
+    let sec_idxs: Vec<u64> = []
+    let sec_reqs: Vec<Vec<(u32, u32, u64)>> = []
+    for i in 0..places.len() {
+        let (line, column) = places[i]
+        if line == 0 || column == 0 { continue }
+        let (row, at) = (line - 1, column - 1)
+        let best: Option<(u64, u32, u32)> = .None
+        for s in 0..all.len() {
+            let .Some(sec) = all.at_view(s) else { continue }
+            let .Some(start) = sec.get_view("offset") else { continue }
+            let (y, x) = (number_in(start, "line"), number_in(start, "column"))
+            if y < row || y == row && x <= at { best = .Some((s, y, x)) }
+        }
+        let .Some((sec_i, y, x)) = best else { continue }
+        let adj_row = row - y
+        let adj_col = if row == y { at - x } else { at }
+        let found_g: Option<u64> = .None
+        for g in 0..sec_idxs.len() {
+            if sec_idxs[g] == sec_i { found_g = .Some(g); break }
+        }
+        if found_g is .Some(g) {
+            sec_reqs[g].push((adj_row, adj_col, i))
+        } else {
+            sec_idxs.push(sec_i)
+            sec_reqs.push([(adj_row, adj_col, i)])
+        }
+    }
+    for g in 0..sec_idxs.len() {
+        if all.at_view(sec_idxs[g]) is .Some(sec) && sec.get_view("map") is .Some(sub) {
+            place_of_many(sub, std.mem.take(mut sec_reqs[g]), mut out)
+        }
+    }
+    out
+}
+
+priv fn resolved_entry(sources: std.json.Value, root: str, found: Option<(i64, i64, i64)>) -> Option<(str, u32, u32)> {
+    let (file, line, column) = found?
+    if file < 0 || line < 0 || column < 0 { return .None }
+    let name = sources.at_view(file.to_u64())?.as_str()?
+    .Some(("$root$name", std.num.min(line, 1_000_000_000).to_u32() + 1, std.num.min(column, 1_000_000_000).to_u32() + 1))
+}
+
+priv fn place_of_many(m: std.json.Value, move reqs: Vec<(u32, u32, u64)>, mut out: Vec<Option<(str, u32, u32)>>) {
+    if reqs.is_empty() { return }
+    let .Some(text_v) = m.get_view("mappings") else { return }
+    let .Some(text) = text_v.as_str() else { return }
+    let .Some(sources) = m.get_view("sources") else { return }
+    let root = if m.get_view("sourceRoot") is .Some(r) { r.as_str() ?? "" } else { "" }
+    js.sort_by(mut reqs, { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } })
+    let b: [u8] = text
+    let now: [i64; 5] = [0, 0, 0, 0, 0]
+    let found: Option<(i64, i64, i64)> = .None
+    let y: u32 = 0
+    let i: u64 = 0
+    let r: u64 = 0
+    let last_row = reqs[reqs.len() - 1].0
+    while i < b.len() && y <= last_row && r < reqs.len() {
+        if b[i] == ';' {
+            while r < reqs.len() && reqs[r].0 == y {
+                out[reqs[r].2] = resolved_entry(sources, root, found)
+                r += 1
+            }
+            y += 1
+            now[0] = 0
+            found = .None
+            i += 1
+            continue
+        }
+        if b[i] == ',' { i += 1; continue }
+        let next = now
+        let k: u64 = 0
+        while i < b.len() && b[i] != ',' && b[i] != ';' {
+            let value: i64 = 0
+            let shift: i64 = 0
+            loop {
+                let .Some(digit) = digit_of(b[i]) else { return }
+                i += 1
+                if shift < 40 { value |= (digit & 31) << shift }
+                shift += 5
+                if digit & 32 == 0 || i >= b.len() { break }
+            }
+            if k < 5 { next[k] = next[k].wrapping_add(if value & 1 == 1 { -(value >> 1) } else { value >> 1 }) }
+            k += 1
+        }
+        if y == reqs[r].0 {
+            while r < reqs.len() && reqs[r].0 == y && reqs[r].1.to_i64() < next[0] {
+                out[reqs[r].2] = resolved_entry(sources, root, found)
+                r += 1
+            }
+        }
+        now = next
+        if k >= 4 { found = .Some((now[1], now[2], now[3])) }
+    }
+    while r < reqs.len() && reqs[r].0 == y {
+        out[reqs[r].2] = resolved_entry(sources, root, found)
+        r += 1
+    }
 }
 
 /// Where a line and a column of a script come from: the file, the line and the column. All count from 1.

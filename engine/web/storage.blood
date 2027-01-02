@@ -123,6 +123,7 @@ pub fn keeps_nothing(p: page.Page) -> bool { page_origin(p) == "null" && p.openi
 priv fn storage_object(mut p: page.Page, i: u32) -> js.Value fails { js.Throw } {
     let known = p.web.api.storages.objects[i]
     if known.is_some() { return known.value() }
+    if p.vm.exec.side_effect_free { fail js.abort_side_effect(mut p) }
     if keeps_nothing(p) {
         let name = if i == 0 { "localStorage" } else { "sessionStorage" }
         fail dom_error(mut p, "SecurityError", "Failed to read the '$name' property from 'Window': Access is denied for this document.")

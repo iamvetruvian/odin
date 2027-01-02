@@ -218,7 +218,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   const announce = msg => { $('live').textContent = ''; setTimeout(() => $('live').textContent = msg, 10) }
 
   let manifest = { protoVer: 1, isPrivate: false, panels: [] }
-  let prefs = { dock: 'right', lastDocked: 'right', rightWidth: 540, leftWidth: 540, bottomHeight: 280, drawerOpen: false, drawerPanel: 'drawer-console', drawerSize: 220, drawerOrient: 'horizontal', panelOrder: [], theme: 'system', zoom: 1, tabSize: 2, wordWrap: false, preserveConsole: false, preserveNetwork: false, shortcutPreset: 'default', customShortcuts: {}, ignorePatterns: [], ignoreThirdParty: false, ignoreAnonymous: false, allowPasting: false }
+  let prefs = { dock: 'right', lastDocked: 'right', rightWidth: 540, leftWidth: 540, bottomHeight: 280, drawerOpen: false, drawerPanel: 'drawer-console', drawerSize: 220, drawerOrient: 'horizontal', panelOrder: [], theme: 'system', zoom: 1, tabSize: 2, wordWrap: false, preserveConsole: false, preserveNetwork: false, shortcutPreset: 'default', customShortcuts: {}, ignorePatterns: [], ignoreThirdParty: false, ignoreAnonymous: false, allowPasting: false, consoleHistory: [], consoleCustomFormatters: false, consoleEagerEval: true, consoleUserActivation: false, consoleLogXhr: false, consoleHideNetwork: false, consoleGroupSimilar: true, consoleShowCors: true }
   let activeTab = 0, activePanel = 'elements', dock = 'right', picking = false
   let activeTarget = 'top', targets = [], lastFocusBeforeModal = null
   const sessions = new Map(), parts = new Map(), partPromises = new Map(), panelHosts = new Map()
@@ -396,6 +396,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
       if (activePanel !== 'console') await openDrawer('drawer-console')
     },
     copy: text => rpc('ui.tools.copy', { text }),
+    inspectFn: f => { const l = `${f.name || 'anonymous'} @ ${f.url || ''}${f.line ? `:${f.line}${f.column ? `:${f.column}` : ''}` : ''}`; announce(`Function ${l}`); rpc('ui.tools.copy', { text: l }) },
     selectPanel: id => selectPanel(id),
     openDrawer: id => openDrawer(id),
     pickNode: (frame, node, reveal) => selectPanel('elements').then(() => parts.get('elements')?.pickNode?.(frame, node, reveal)),
@@ -564,6 +565,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
       { title: 'Styles: Toggle :hov pane', sub: '', run: () => selectPanel('elements').then(() => parts.get('styles')?.toggleHov?.()) },
       { title: 'Styles: Toggle .cls pane', sub: '', run: () => selectPanel('elements').then(() => parts.get('styles')?.toggleCls?.()) },
       { title: 'Layout: Open Layout pane', sub: '', run: () => selectPanel('elements').then(() => parts.get('styles')?.openTab?.('layout')) },
+      { title: 'Console: Clear console', sub: '', run: () => selectPanel('console').then(() => parts.get('console')?.clearConsole?.()) },
+      { title: 'Console: Toggle sidebar', sub: '', run: () => selectPanel('console').then(() => parts.get('console')?.toggleSidebar?.()) },
+      { title: 'Console: Create live expression', sub: '', run: () => selectPanel('console').then(() => parts.get('console')?.addLiveExpr?.()) },
       { title: 'DevTools: Close', sub: 'F12', run: () => rpc('ui.tools.close', { tab: activeTab }) },
     ]
     return out

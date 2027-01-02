@@ -84,6 +84,10 @@ pub fn Vm.new_intl(mut vm: Vm, proto: Object, class: IntlClass, move data: IntlD
 /// The function a getter such as `format` of formatter `id` gives: the same one every time.
 pub fn Vm.bound_method(mut vm: Vm, id: u32, this: Value, length: u64, call: Native) -> Value {
     if vm.intls.cells[id].bound.is_undefined() {
+        if vm.exec.side_effect_free && (!this.is_obj() || !vm.exec.side_effect_fresh.contains(this.index())) {
+            vm.exec.side_effect_aborted = true
+            return UNDEFINED
+        }
         vm.intls.cells[id].bound = vm.new_native_with("", length, call, this).value()
     }
     vm.intls.cells[id].bound

@@ -22,7 +22,7 @@ fn Bits.new(count: u64, on: bool) -> Bits {
 
 @inline(always)
 @overflow(wrap)
-fn Bits.has(b: Bits, i: u32) -> bool { b.words[(i >> 6).to_u64()] & (1u64 << (i & 63)) != 0 }
+pub fn Bits.has(b: Bits, i: u32) -> bool { b.words[(i >> 6).to_u64()] & (1u64 << (i & 63)) != 0 }
 
 /// Answers whether it is new.
 @inline(always)

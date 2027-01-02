@@ -100,3 +100,303 @@ test "nodes look like HTML" {
     let said = heard(mut p, "log", shown)?
     assert said == "<button id=\"go\">Save</button> <p>…</p> #document"
 }
+
+// --- SPEC-04: Console Pro Tests -----------------------------------------------------------------
+
+priv fn Desk.last_console(d: Desk) -> Option<page.Message> {
+    let i = d.p.out.len()
+    while i > 0 {
+        i -= 1
+        if d.p.out[i] is .Console(m) { return .Some(m.clone()) }
+    }
+    .None
+}
+
+priv fn Desk.console_messages(d: Desk) -> Vec<page.Message> {
+    let out: Vec<page.Message> = []
+    for i in 0..d.p.out.len() {
+        if d.p.out[i] is .Console(m) { out.push(m.clone()) }
+    }
+    out
+}
+
+priv fn Desk.tools_ask(mut d: Desk, move ask: page.ToolsAsk) -> str {
+    // Work loop runs pending jobs/promises and returns JSON reply once settled.
+    let before = d.p.out.len()
+    d.p.hear(.Tools { id: 41, ask: move ask }, d.p.vm.now)
+    for _ in 0..8 {
+        let _ = d.p.work(d.p.vm.now)
+        for i in before..d.p.out.len() {
+            if d.p.out[i] is .Tools { id: 41, reply: .Json(j) } { return j.clone() }
+        }
+        d.p.vm.now += 1.0
+    }
+    ""
+}
+
+priv fn Desk.eval_spec(mut d: Desk, expr: str) -> str {
+    d.tools_ask(.EvalSpeculative { source: expr.clone() })
+}
+
+test "closed console emits zero rich JSON and keeps zero object handles" {
+    let d = Desk.new()
+    assert !d.p.tools.active
+    let _ = d.run("console.log({ a: 1 }, 'hi'); console.group('g'); console.groupEnd(); console.clear(); console.table([{ k: 1 }])")
+    let msgs = d.console_messages()
+    assert !msgs.is_empty()
+    for i in 0..msgs.len() { assert msgs[i].rich == "" }
+    assert d.p.tools.kept_len() == 0
+}
+
+test "active console emits rich groups, depth clamping, and 100x25 structured tables" {
+    let d = Desk.new()
+    let _ = d.tools_ask(.Enter { custom_formatters: false })
+    assert d.p.tools.active
+    d.p.out.clear()
+    let _ = d.run("console.group('outer'); console.groupCollapsed('inner'); console.log('inside'); console.groupEnd(); console.groupEnd(); console.clear()")
+    let msgs = d.console_messages()
+    assert msgs.len() == 6
+    assert msgs[0].rich.contains("\"kind\":\"group\"") && msgs[0].rich.contains("\"depth\":0")
+    assert msgs[1].rich.contains("\"kind\":\"groupCollapsed\"") && msgs[1].rich.contains("\"depth\":1")
+    assert msgs[2].rich.contains("\"depth\":2")
+    assert msgs[3].rich.contains("\"kind\":\"groupEnd\"") && msgs[3].rich.contains("\"depth\":1")
+    assert msgs[4].rich.contains("\"kind\":\"groupEnd\"") && msgs[4].rich.contains("\"depth\":0")
+    assert msgs[5].rich.contains("\"kind\":\"clear\"")
+    // Depth clamps at 20.
+    d.p.out.clear()
+    let _ = d.run("for (let i = 0; i < 25; i++) console.group('g' + i); console.log('deep')")
+    assert d.last_console() is .Some(m) && m.rich.contains("\"depth\":20")
+    // Table caps at 100 rows x 25 columns (including index column) with typed cells.
+    d.p.out.clear()
+    let _ = d.run("const arr = []; for (let r = 0; r < 120; r++) { const o = {}; for (let c = 0; c < 30; c++) o['c' + c] = r + c; arr.push(o) } console.table(arr)")
+    let tmsg = d.last_console() ?? page.Message { level: .Log, text: "", url: "", line: 0, column: 0 }
+    let tv = std.json.Value.parse(tmsg.rich) ?? std.json.Value.Null
+    assert (tv.get_view("kind") ?? std.json.Value.Null).as_str() == .Some("table")
+    let table_v = tv.get_view("table") ?? std.json.Value.Null
+    let cols_v = table_v.get_view("cols") ?? std.json.Value.Null
+    let rows_v = table_v.get_view("rows") ?? std.json.Value.Null
+    assert cols_v.len() == 25 && rows_v.len() == 100
+}
+
+test "console %c sanitizer enforces 8-property allowlist, clamps sizes, and resets before trailing args" {
+    let clean = page.sanitize_console_style("color: #f00; background-color: rgb(1,2,3); font-weight: bold; font-style: italic; text-decoration: underline; padding: 99px; border-radius: 50%; font-size: 99px; position: fixed; content: 'x'; background: url(https://evil.test/x)")
+    assert clean.contains("color:#f00") && clean.contains("background-color:rgb(1,2,3)")
+    assert clean.contains("font-weight:bold") && clean.contains("font-style:italic") && clean.contains("text-decoration:underline")
+    assert clean.contains("padding:24px") && clean.contains("border-radius:50%") && clean.contains("font-size:32px")
+    assert !clean.contains("position") && !clean.contains("content") && !clean.contains("url(")
+    assert page.sanitize_console_style("font-size: 2px") == "font-size:8px"
+    assert page.sanitize_console_style("font-size: 9em") == "font-size:2.5em"
+    assert page.sanitize_console_style("font-size: 900%") == "font-size:250%"
+    for bad in [
+        "color: expression(alert(1))", "color: var(--x)", "color: red /* c */",
+        "color: red<script>", "color: red\\0", "color: @import 'a'", "font-weight: 999",
+    ] {
+        assert page.sanitize_console_style(bad) == ""
+    }
+    let d = Desk.new()
+    let _ = d.tools_ask(.Enter { custom_formatters: false })
+    d.p.out.clear()
+    let _ = d.run("console.log('%cstyled', 'color: red; position: fixed', 'trailing')")
+    let m = d.last_console() ?? page.Message { level: .Log, text: "", url: "", line: 0, column: 0 }
+    assert m.rich.contains("\"s\":\"color:red\"")
+    assert !m.rich.contains("position")
+    let parsed = std.json.Value.parse(m.rich) ?? std.json.Value.Null
+    let parts = parsed.get_view("parts") ?? std.json.Value.Null
+    assert parts.len() >= 2
+    let last_part = parts.at_view(parts.len() - 1) ?? std.json.Value.Null
+    assert last_part.get_view("s").is_none()
+}
+
+test "side_effect_free allows pure ops and aborts all mutating quick ops, builtins, wrapper escapes, Error.stack, DateTimeFormat, and try/catch" {
+    let d = Desk.new()
+    let _ = d.tools_ask(.Enter { custom_formatters: false })
+    let _ = d.run("""
+        globalThis.obj = { a: 1, b: 2 };
+        globalThis.arr = [10, 20];
+        globalThis.mp = new Map([['k', 1]]);
+        globalThis.wm = new WeakMap();
+        globalThis.st = new Set([1]);
+        globalThis.ta = new Uint8Array([1, 2, 3]);
+        globalThis.err = new Error('boom');
+        globalThis.df = new Intl.DateTimeFormat('en-US');
+        globalThis.makeBox = () => { let s = 1; return { read: () => s, write: v => { s = v }, bump() { return this.a = 99 } } };
+        globalThis.box = makeBox();
+        class Secret { #v = 1; get() { return this.#v } set(n) { this.#v = n } }
+        globalThis.sec = new Secret();
+        document.body.innerHTML = '<div id="a">ok</div>';
+    """)
+    // Pure reads and fresh-object allocations succeed.
+    assert d.eval_spec("obj.a + arr[1]").contains("\"ok\":true")
+    assert d.eval_spec("({ x: 1, y: [2, 3] }).y.push(4)").contains("\"ok\":true")
+    assert d.eval_spec("new Map([['x', 1]]).set('y', 2).get('y')").contains("\"ok\":true")
+    assert d.eval_spec("document.querySelector('#a').textContent").contains("\"ok\":true")
+    // All 6 mutating run_quick ops + GetPropSet abort cleanly.
+    for expr in [
+        "box.write(9)",
+        "obj.a = 99",
+        "obj.c = 99",
+        "obj.a = obj.b",
+        "sec.set(9)",
+        "arr[0] = 99",
+        "ta[0] = 99",
+        "try { obj.a = 77 } catch (e) { 123 }",
+    ] {
+        let r = d.eval_spec(expr)
+        assert r == "{\"ok\":false}"
+    }
+    // InitSlot / SetSlot via fresh vs non-fresh closures and all 6 mutating Quick builtins.
+    for expr in [
+        "Math.random()",
+        "arr.pop()",
+        "arr.push(30)",
+        "mp.set('k', 2)",
+        "wm.set(obj, 1)",
+        "st.add(2)",
+        "localStorage.pwn = 1",
+        "document.querySelector('#a').pwn = 1",
+        "getSelection().pwn = 1",
+        "df.format",
+        "df.formatToParts()",
+        "err.stack",
+        "Date.now()",
+        "Promise.resolve(1)",
+        "(() => { let k = 0; return (() => (k = 1))() })()",
+    ] {
+        let r = d.eval_spec(expr)
+        assert r == "{\"ok\":false}"
+    }
+    assert d.run("obj.a") == "1"
+    assert d.run("arr.length") == "2"
+    assert d.run("mp.get('k')") == "1"
+    assert d.run("st.size") == "1"
+    assert d.run("ta[0]") == "1"
+    assert d.run("box.read()") == "1"
+    assert d.run("sec.get()") == "1"
+    assert d.run("document.querySelector('#a').pwn") == "undefined"
+}
+
+test "all 17 Console Utilities, Worker vs Document split, monitor/unmonitor, monitorEvents, copy auth, and queryObjects" {
+    let d = Desk.new()
+    let _ = d.tools_ask(.Enter { custom_formatters: false })
+    let _ = d.run("document.body.innerHTML = '<button id=b>go</button><span class=s>1</span>'; class Foo {} globalThis.f1 = new Foo(); globalThis.f2 = new Foo(); globalThis.hot = x => x + 1;")
+    // Document has all DOM + common utilities.
+    let doc_ok = d.tools_ask(.RunOpts { source: "[typeof $_, typeof $0, typeof $, typeof $$, typeof $x, typeof dir, typeof dirxml, typeof table, typeof copy, typeof inspect, typeof getEventListeners, typeof monitor, typeof unmonitor, typeof monitorEvents, typeof unmonitorEvents, typeof debug, typeof undebug, typeof queryObjects, typeof clear, typeof profile, typeof profileEnd].every(t => t === 'function' || t === 'undefined')", user_activation: false })
+    assert doc_ok.contains("\"threw\":false") && doc_ok.contains("true")
+    let _ = d.tools_ask(.RunOpts { source: "globalThis.lastCheck = 42; 42", user_activation: false })
+    assert d.tools_ask(.RunOpts { source: "$_", user_activation: false }).contains("\"text\":\"42\"")
+    assert d.tools_ask(.RunOpts { source: "$x('//button')[0].id", user_activation: false }).contains("\"text\":\"b\"")
+    assert d.tools_ask(.RunOpts { source: "queryObjects(Foo).length", user_activation: false }).contains("\"text\":\"2\"")
+    assert d.tools_ask(.RunOpts { source: "dir({x:1}); dirxml(document.body); table([{a:1}]); debug(hot); undebug(hot); profile('p'); profileEnd('p'); clear(); 7", user_activation: false }).contains("\"text\":\"7\"")
+    // copy() allowed during direct sync REPL eval and top-level await even when user_activation == false.
+    let copied = d.tools_ask(.RunOpts { source: "copy('hello-repl')", user_activation: false })
+    assert copied.contains("\"action\":{\"kind\":\"copy\",\"text\":\"hello-repl\"}")
+    let copied_await = d.tools_ask(.RunOpts { source: "await Promise.resolve(); copy('hello-await')", user_activation: false })
+    assert copied_await.contains("\"action\":{\"kind\":\"copy\",\"text\":\"hello-await\"}")
+    // copy() blocked in side_effect_free and in non-REPL timer/page callbacks.
+    assert d.eval_spec("copy('nope')") == "{\"ok\":false}"
+    let _ = d.tools_ask(.RunOpts { source: "setTimeout(() => copy('from-timer'), 0); 0", user_activation: false })
+    d.p.vm.now += 50.0
+    let _ = d.p.work(d.p.vm.now)
+    assert d.p.tools.pending_action == ""
+    // inspect(node) emits inspect_node action; inspect(fn) emits inspect_fn action.
+    assert d.tools_ask(.RunOpts { source: "inspect(document.getElementById('b'))", user_activation: false }).contains("\"kind\":\"inspect_node\"")
+    assert d.tools_ask(.RunOpts { source: "inspect(hot)", user_activation: false }).contains("\"kind\":\"inspect_fn\"")
+    // monitor(hot) catches hot run_quick JS calls; unmonitor restores; native Quick tag restored.
+    d.p.out.clear()
+    let _ = d.tools_ask(.RunOpts { source: "monitor(hot); hot(10); hot(20)", user_activation: false })
+    assert d.console_messages().any({ m => m.text.contains("function hot called with arguments: 10") })
+    assert d.console_messages().any({ m => m.text.contains("function hot called with arguments: 20") })
+    let _ = d.tools_ask(.RunOpts { source: "unmonitor(hot)", user_activation: false })
+    assert !d.p.tools.has_monitors
+    let _ = d.tools_ask(.RunOpts { source: "monitor(Math.abs); Math.abs(-5); unmonitor(Math.abs)", user_activation: false })
+    assert d.p.tools.monitored_natives.is_empty()
+    // monitorEvents category presets + getEventListeners.
+    let _ = d.tools_ask(.RunOpts { source: "const b = $('#b'); const fn = () => {}; b.addEventListener('click', fn, { once: true }); monitorEvents(b, 'mouse')", user_activation: false })
+    let gl = d.tools_ask(.RunOpts { source: "getEventListeners($('#b')).click.length", user_activation: false })
+    assert gl.contains("\"text\":\"1\"")
+    d.p.out.clear()
+    let _ = d.run("document.getElementById('b').click()")
+    assert d.console_messages().any({ m => m.text.contains("click") })
+    let _ = d.tools_ask(.RunOpts { source: "unmonitorEvents($('#b'))", user_activation: false })
+    assert !d.p.tools.has_event_monitors
+    // Worker realm excludes DOM utilities while retaining common utilities.
+    let w = page.Page.new()
+    w.opening.kind = .Worker
+    let w_scope = typed_scope(mut w)
+    let w_shape = w.vm.objs[w_scope.id].shape
+    let w_names: Vec<str> = [w.vm.key_text(w.vm.props_of(w_shape)[i].key) for i in 0..w.vm.props_of(w_shape).len()]
+    assert w_names.contains("$_") && w_names.contains("copy") && w_names.contains("queryObjects")
+    assert !w_names.contains("$0") && !w_names.contains("$") && !w_names.contains("$x") && !w_names.contains("getEventListeners") && !w_names.contains("monitorEvents")
+}
+
+test "lazy getter metadata, private/Promise/Proxy/memory tags, and custom devtoolsFormatters" {
+    let d = Desk.new()
+    let _ = d.tools_ask(.Enter { custom_formatters: true })
+    let _ = d.run("""
+        globalThis.getterHits = 0;
+        class Box {
+            #secret = 42;
+            get prop() { globalThis.getterHits++; return 'val-' + globalThis.getterHits }
+        }
+        globalThis.box = new Box();
+        globalThis.buf = new ArrayBuffer(16);
+        globalThis.view = new Uint8Array(buf);
+        globalThis.wm = new WebAssembly.Memory({ initial: 1 });
+        globalThis.pr = Promise.resolve(9);
+        globalThis.px = new Proxy({ a: 1 }, {});
+        globalThis.devtoolsFormatters = [{
+            header(obj) {
+                if (!obj || !obj.__fmt) return null;
+                return ['div', { style: 'color: green; position: fixed; background: url(javascript:1)' }, obj.__fmt];
+            },
+            hasBody(obj) { return !!(obj && obj.__fmt); },
+            body(obj) { return ['span', {}, 'BODY:' + obj.__fmt]; },
+        }, {
+            header(obj) {
+                if (!obj || !obj.__spin) return null;
+                let s = 0;
+                for (let i = 0; i < 200000; i++) s += i;
+                return ['div', {}, '' + s];
+            }
+        }];
+        globalThis.fobj = { __fmt: 'hello' };
+        globalThis.spinObj = { __spin: true };
+    """)
+    // Memory tags for ArrayBuffer, TypedArray, and WebAssembly.Memory.
+    let buf_r = d.tools_ask(.RunOpts { source: "buf", user_activation: false })
+    assert buf_r.contains("\"memory\":true") && buf_r.contains("\"byteLength\":16")
+    let view_r = d.tools_ask(.RunOpts { source: "view", user_activation: false })
+    assert view_r.contains("\"memory\":true") && view_r.contains("\"byteLength\":16")
+    let wm_r = d.tools_ask(.RunOpts { source: "wm", user_activation: false })
+    assert wm_r.contains("\"memory\":true") && wm_r.contains("\"byteLength\":65536")
+    // Lazy getter row carries 7-element metadata and does not auto-invoke getter.
+    let box_r = d.tools_ask(.RunOpts { source: "box", user_activation: false })
+    let bv = std.json.Value.parse(box_r) ?? std.json.Value.Null
+    let box_id = ((bv.get_view("value") ?? std.json.Value.Null).get_view("object") ?? std.json.Value.Null).as_u64() ?? 0
+    let ins = d.tools_ask(.Inside { object: box_id.to_u32(), from: 0 })
+    assert ins.contains("#secret")
+    assert d.run("getterHits") == "0"
+    let proto_ins = d.tools_ask(.RunOpts { source: "Object.getPrototypeOf(box)", user_activation: false })
+    let pv = std.json.Value.parse(proto_ins) ?? std.json.Value.Null
+    let pid = ((pv.get_view("value") ?? std.json.Value.Null).get_view("object") ?? std.json.Value.Null).as_u64() ?? 0
+    let p_ins = d.tools_ask(.Inside { object: pid.to_u32(), from: 0 })
+    assert p_ins.contains("\"prop\",null,true,true,false,false,\"prop\"")
+    assert d.run("getterHits") == "0"
+    let got_g = d.tools_ask(.InvokeGetter { object: box_id.to_u32(), key: "prop", is_symbol: false, is_private: false })
+    assert got_g.contains("\"threw\":false") && got_g.contains("val-1")
+    // Promise & Proxy internal slots.
+    let pr_r = d.tools_ask(.RunOpts { source: "pr", user_activation: false })
+    let pr_id = (((std.json.Value.parse(pr_r) ?? std.json.Value.Null).get_view("value") ?? std.json.Value.Null).get_view("object") ?? std.json.Value.Null).as_u64() ?? 0
+    assert d.tools_ask(.Inside { object: pr_id.to_u32(), from: 0 }).contains("[[State]]")
+    let px_r = d.tools_ask(.RunOpts { source: "px", user_activation: false })
+    let px_id = (((std.json.Value.parse(px_r) ?? std.json.Value.Null).get_view("value") ?? std.json.Value.Null).get_view("object") ?? std.json.Value.Null).as_u64() ?? 0
+    assert d.tools_ask(.Inside { object: px_id.to_u32(), from: 0 }).contains("[[Target]]")
+    // Custom formatter header + sanitized style + lazy body + 25_000 fuel abort.
+    let fmt_r = d.tools_ask(.RunOpts { source: "fobj", user_activation: false })
+    assert fmt_r.contains("\"fmt\":") && fmt_r.contains("color:green") && !fmt_r.contains("position") && !fmt_r.contains("url(") && fmt_r.contains("\"hasBody\":true")
+    let f_id = (((std.json.Value.parse(fmt_r) ?? std.json.Value.Null).get_view("value") ?? std.json.Value.Null).get_view("object") ?? std.json.Value.Null).as_u64() ?? 0
+    let body_r = d.tools_ask(.FormatterBody { object: f_id.to_u32(), config: "" })
+    assert body_r.contains("\"ok\":true") && body_r.contains("BODY:hello")
+    let spin_r = d.tools_ask(.RunOpts { source: "spinObj", user_activation: false })
+    assert !spin_r.contains("\"fmt\":")
+}

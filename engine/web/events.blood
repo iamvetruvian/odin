@@ -479,12 +479,19 @@ priv const MUTED: str = "Script error."
 /// Tells the console about something that nobody caught. Answers what others may know of it.
 pub fn log_error(mut p: page.Page, e: js.Value, in_promise: bool) -> page.Message {
     let (url, line, column) = js.error_position(mut p, e)
-    let m = page.Message { level: .Error, text: "Uncaught ${if in_promise { "(in promise) " } else { "" }}${thrown_text(mut p, e)}", url: move url, line, column }
+    let m = page.Message { level: .Error, text: "Uncaught ${if in_promise { "(in promise) " } else { "" }}${thrown_text(mut p, e)}", url: move url, line, column, source: .Javascript }
     let calls = js.error_calls(mut p, e)
-    p.out.push(.Console(page.Message { calls: std.text.join(["    at ${if x.0 == "" { "" } else { "${x.0} " }}(${x.1}:${x.2}:${x.3})" for x in calls], "\n"), ..m.clone() }))
+    let rich = if p.tools.active {
+        let frames = console_frames_json(mut p, calls)
+        let prefix = if in_promise { "Uncaught (in promise) " } else { "Uncaught " }
+        let part = "{\"v\":${value_told(mut p, e)}}"
+        let raw = "{\"kind\":\"error\",\"depth\":0,\"parts\":[{\"t\":${json(prefix)}},$part],\"frames\":$frames}"
+        if raw.len() <= MAX_RICH_BYTES { raw } else { "" }
+    } else { "" }
+    p.out.push(.Console(page.Message { calls: std.text.join(["    at ${if x.0 == "" { "" } else { "${x.0} " }}(${x.1}:${x.2}:${x.3})" for x in calls], "\n"), rich, ..m.clone() }))
     p.trace_back(calls)
     follow_error(mut p, e)
-    if p.web.api.muted.contains(m.url) { page.Message { text: MUTED, url: "", line: 0, column: 0, ..m } } else { m }
+    if p.web.api.muted.contains(m.url) { page.Message { text: MUTED, url: "", line: 0, column: 0, rich: "", ..m } } else { m }
 }
 
 priv fn event_class(name: str) -> u64 {
@@ -1716,12 +1723,110 @@ priv fn send_start(mut p: page.Page, target: js.Object, e: js.Object) -> js.Valu
     }
     set_event_flags(mut p, e, ON_ITS_WAY, 0)
     p.vm.objs[e.id].items[EVENT_TARGET] = if path.is_empty() { js.NULL } else { target.value() }
+    if p.tools.has_event_monitors && !p.vm.exec.side_effect_free { log_monitored_event(mut p, target, e, type) }
     let hides = ends_in_shadow(p, path)
     p.web.events.sending.push(Sending {
         event: e, type: move type, renamed: false, path: move path, hides, step: 0, listeners: [], turn: 0, running: js.NO_OBJECT,
         outer: js.UNDEFINED,
     })
     if acts.is_none() { js.UNDEFINED } else { wrap(mut p, acts) }
+}
+
+/// Returns `{ type: [{ listener, useCapture, passive, once, type }] }` reading private listeners and inline `on*` attrs.
+pub fn get_event_listeners(mut p: page.Page, target: js.Value) -> js.Value {
+    let out = p.vm.new_object()
+    if !target.is_obj() { return out.value() }
+    let o = target.as_obj()
+    let buckets: Vec<(str, Vec<js.Value>)> = []
+    let list = listener_list(p, o)
+    if list.is_some() {
+        let len = p.vm.objs[list.id].items.len()
+        for i in 0..len {
+            let l = p.vm.objs[list.id].items[i].obj_or_none()
+            if l.is_none() { continue }
+            let bits = listener_bits(p, l)
+            if bits & REMOVED != 0 { continue }
+            let t_val = p.vm.objs[l.id].items.get_cloned(LISTENER_TYPE) ?? continue
+            if !t_val.is_str() { continue }
+            let ev_type = p.vm.text(t_val.as_str())
+            let call = p.vm.objs[l.id].items.get_cloned(LISTENER_CALL) ?? js.UNDEFINED
+            if call.is_str() { call = handler_function(mut p, o, t_val.as_str()) }
+            if call == js.NULL || call.is_undefined() { continue }
+            let entry = p.vm.new_object()
+            p.vm.put(entry, "listener", call)
+            p.vm.put(entry, "useCapture", js.Value.bool(bits & CAPTURE != 0))
+            p.vm.put(entry, "passive", js.Value.bool(bits & PASSIVE != 0))
+            p.vm.put(entry, "once", js.Value.bool(bits & ONCE != 0))
+            let ts = p.vm.new_str(ev_type.clone())
+            p.vm.put(entry, "type", ts.value())
+            push_listener_bucket(mut buckets, ev_type, entry.value())
+        }
+    }
+    let n = node_of(p, target)
+    if n.is_some() {
+        let attr_len = p.dom.nodes[n.i].attrs.len()
+        for i in 0..attr_len {
+            let attr_name = p.dom.nodes[n.i].attrs[i].name.clone().lower()
+            if !attr_name.starts_with("on") || attr_name.len() <= 2 { continue }
+            let ev_type = attr_name[2..].clone()
+            let already = false
+            for b in 0..buckets.len() {
+                if buckets[b].0 == ev_type && !buckets[b].1.is_empty() { already = true; break }
+            }
+            if already { continue }
+            let ts = p.vm.new_str(ev_type.clone())
+            let fn_val = handler_function(mut p, o, ts.as_str())
+            if fn_val.is_nullish() { continue }
+            let entry = p.vm.new_object()
+            p.vm.put(entry, "listener", fn_val)
+            p.vm.put(entry, "useCapture", js.FALSE)
+            p.vm.put(entry, "passive", js.FALSE)
+            p.vm.put(entry, "once", js.FALSE)
+            p.vm.put(entry, "type", ts.value())
+            push_listener_bucket(mut buckets, ev_type, entry.value())
+        }
+    }
+    for b in 0..buckets.len() {
+        let arr = p.vm.new_array(std.mem.take(mut buckets[b].1))
+        let k = p.vm.key(buckets[b].0)
+        p.vm.define(out, k, arr.value(), js.OPEN)
+    }
+    out.value()
+}
+
+priv fn push_listener_bucket(mut buckets: Vec<(str, Vec<js.Value>)>, ev_type: str, entry: js.Value) {
+    for i in 0..buckets.len() {
+        if buckets[i].0 == ev_type {
+            buckets[i].1.push(entry)
+            return
+        }
+    }
+    buckets.push((ev_type, [entry]))
+}
+
+priv fn log_monitored_event(mut p: page.Page, target: js.Object, e: js.Object, ev_type: str) {
+    let matched = false
+    for i in 0..p.tools.monitored_events.len() {
+        if p.tools.monitored_events[i].0 != target { continue }
+        for k in 0..p.tools.monitored_events[i].1.len() {
+            if p.tools.monitored_events[i].1[k] == ev_type {
+                matched = true
+                break
+            }
+        }
+        if matched { break }
+    }
+    if !matched { return }
+    let prev = p.tools.has_event_monitors
+    p.tools.has_event_monitors = false
+    let type_val = p.vm.new_str(ev_type.clone())
+    if p.tools.active {
+        let (plain, parts) = (try format_console_args(mut p, [type_val.value(), e.value()])) ?? (ev_type.clone(), "[{\"t\":${json(ev_type)}}]")
+        say_rich(mut p, .Log, plain, rich_envelope(p, "plain", parts, ""))
+    } else {
+        say(mut p, .Log, "$ev_type ${inspect(mut p, e.value())}")
+    }
+    p.tools.has_event_monitors = prev
 }
 
 /// Whether a click on `n` does something by itself.

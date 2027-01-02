@@ -484,6 +484,8 @@ pub const CODE_THIS: u32 = 16384
 pub const CODE_READER: u32 = 32768
 /// `x => list[x - 7]`. Programs that shall be hard to read have all their names in one list, and call such a function for each.
 pub const CODE_TABLE: u32 = 65536
+/// A function monitored via Console `monitor(fn)` or `debug(fn)`.
+pub const CODE_MONITORED: u32 = 131072
 
 /// Instructions of functions that nobody has called yet, packed. Their place in `Exec.code` holds nothing meanwhile.
 pub struct Nap {

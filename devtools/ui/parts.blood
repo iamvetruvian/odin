@@ -9,6 +9,7 @@ pub fn part_source(name: str) -> Option<str> {
         "layout" => .Some(PART_LAYOUT)
         "css_editors" => .Some(PART_CSS_EDITORS)
         "console" => .Some(PART_CONSOLE)
+        "object_view" => .Some(PART_OBJECT_VIEW)
         "network" => .Some(PART_NETWORK)
         "settings" => .Some(PART_SETTINGS)
         _ => .None
@@ -26,6 +27,12 @@ pub fn layout_js_len() -> u64 { PART_LAYOUT.len() }
 
 /// Byte length of the lazy CSS visual editors payload (hard cap: 28 KB).
 pub fn css_editors_js_len() -> u64 { PART_CSS_EDITORS.len() }
+
+/// Byte length of the Console Pro module payload (hard cap: 24 KB).
+pub fn console_js_len() -> u64 { PART_CONSOLE.len() }
+
+/// Byte length of the shared ObjectPropertiesSection module payload (hard cap: 10 KB).
+pub fn object_view_js_len() -> u64 { PART_OBJECT_VIEW.len() }
 
 /// Byte length of the inline `<script>` body inside `CORE_HTML` (hard cap: 35 KB).
 pub fn core_js_len() -> u64 {

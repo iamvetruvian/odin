@@ -57,6 +57,7 @@ pub fn Vm.args(vm: Vm, a: Args) -> Vec<Value> { [vm.arg(a, i) for i in 0..a.len]
 
 /// Runs a builtin.
 pub fn call_native(mut p: page.Page, f: Native, this: Value, a: Args) -> Value fails { Throw } {
+    if p.vm.exec.side_effect_free && !is_pure_native(p, f, this, a) { fail abort_side_effect(mut p) }
     match f {
         .Nothing => UNDEFINED
         .This => this
@@ -68,6 +69,217 @@ pub fn call_native(mut p: page.Page, f: Native, this: Value, a: Args) -> Value f
         .Intl(f) => intl_call(mut p, f, this, a)?
         .Run(f) => run_call(mut p, f, this, a)?
         .Web(f) => web.call(mut p, f, this, a)?
+    }
+}
+
+priv fn is_fresh_val(p: page.Page, v: Value) -> bool { v.is_obj() && p.vm.exec.is_fresh_obj(v.index()) }
+
+priv fn is_fresh_non_view_or_fresh_buf(p: page.Page, v: Value) -> bool {
+    if !v.is_obj() || !p.vm.exec.is_fresh_obj(v.index()) { return false }
+    if p.vm.objs[v.index()].kind is .View(view_data) { return p.vm.exec.is_fresh_obj(view_data.buffer.id) }
+    true
+}
+
+/// Conservative allowlist of builtins permitted under `Exec.side_effect_free`.
+priv fn is_pure_native(p: page.Page, f: Native, this: Value, a: Args) -> bool {
+    match f {
+        .Nothing | .This => true
+        .Core(c) => is_pure_core(c)
+        .Array(ar) => is_pure_array(p, ar, this, a)
+        .Iterator(it) => is_pure_iterator(p, it, this)
+        .Text(t) => is_pure_text(p, t, a)
+        .Data(d) => is_pure_data(p, d, this, a)
+        .Intl(i) => is_pure_intl(p, i, this, a)
+        .Run(r) => match r {
+            .Method(.Call | .Apply | .Bind | .ToString | .HasInstance) | .Poison => true
+            _ => false
+        }
+        .Web(w) => is_pure_web(w)
+    }
+}
+
+priv fn is_pure_core(c: CoreFn) -> bool {
+    match c {
+        .NewObject | .NewSymbol | .NewError(_) | .NewProxy | .NewNumber | .NewBoolean | .BooleanText
+        | .BooleanValue | .NewBigInt | .BigInt(_) | .BigIntText | .BigIntValue | .Global(_) | .Number(_)
+        | .NumberMethod(_) | .MathObject | .MathSum | .JsonObject | .IsArray => true
+        .Math(m) => !(m is .Random)
+        .Json(j) => match j {
+            .IsRawJson | .RawJson | .Stringify | .Parse | .Noted | .Data => true
+            .Create => false
+        }
+        .Symbol(s) => !(s is .For)
+        .Object(o) => match o {
+            .Create | .Entries | .GetOwnPropertyDescriptor | .GetOwnPropertyDescriptors
+            | .GetOwnPropertyNames | .GetOwnPropertySymbols | .GetPrototypeOf | .HasOwn | .Is
+            | .IsExtensible | .IsFrozen | .IsSealed | .Keys | .Values => true
+            .Assign | .DefineProperties | .DefineProperty | .Freeze | .PreventExtensions | .Seal
+            | .SetPrototypeOf => false
+        }
+        .ObjectMethod(o) => !(o is .DefineGetter | .DefineSetter | .SetProto)
+        .Reflect(r) => match r {
+            .Get | .GetOwnPropertyDescriptor | .GetPrototypeOf | .Has | .IsExtensible | .OwnKeys => true
+            _ => false
+        }
+        .Error(e) => match e {
+            .IsError | .ToString | .SiteField | .NewSite => true
+            _ => false
+        }
+        .Helper(h) => !(h is .Methods | .Define)
+        .RevocableProxy | .RevokeProxy => false
+    }
+}
+
+priv fn is_pure_array(p: page.Page, ar: ArrayFn, this: Value, a: Args) -> bool {
+    match ar {
+        .New | .Static(_) => true
+        .Method(m) => match m {
+            .CopyWithin | .Fill | .Pop | .Push | .Reverse | .Shift | .Splice | .Unshift => {
+                is_fresh_non_view_or_fresh_buf(p, this)
+            }
+            _ => true
+        }
+        .Helper(h) => match h {
+            .Length | .Create | .Elements | .TakeAll => true
+            .SortText | .PutBack => is_fresh_val(p, p.vm.arg(a, 0))
+            .Collect => is_fresh_val(p, p.vm.arg(a, 0)) && is_fresh_val(p, p.vm.arg(a, 1))
+        }
+    }
+}
+
+priv fn is_pure_iterator(p: page.Page, it: IteratorFn, this: Value) -> bool {
+    match it {
+        .New | .GetConstructor | .GetTag => true
+        .Next(kind) => (kind is .Array | .Map | .Set | .Text) && is_fresh_val(p, this)
+        .SetConstructor | .SetTag => false
+    }
+}
+
+priv fn is_pure_text(p: page.Page, t: TextFn, a: Args) -> bool {
+    match t {
+        .String | .Static(_) | .Iterate | .Html(_) => true
+        .Method(m) => match m {
+            .Match | .MatchAll | .Search => false
+            .Split => a.len == 0 || p.vm.arg(a, 0).is_str() || p.vm.arg(a, 0).is_undefined()
+            .Replace | .ReplaceAll => a.len >= 1 && p.vm.arg(a, 0).is_str() && (a.len < 2 || !p.vm.arg(a, 1).is_obj())
+            _ => true
+        }
+        .Regexp(r) => match r {
+            .Construct | .Escape | .Get(_) | .Method(.ToString) => true
+            _ => false
+        }
+    }
+}
+
+priv fn is_pure_data(p: page.Page, d: DataFn, this: Value, a: Args) -> bool {
+    match d {
+        .Promise(_) | .Weak(_) | .WaitOver => false
+        .Map(m) | .Set(m) | .WeakMap(m) | .WeakSet(m) => match m {
+            .Entries | .Get | .Has | .Keys | .Size | .Values => true
+            .Add | .Clear | .Delete | .GetOrInsert | .Set => is_fresh_val(p, this)
+        }
+        .Table(t) => match t {
+            .TableNew | .TableKeys | .TableSize | .TableCopy | .CanBeWeak => true
+            .TableFill | .TableNext => is_fresh_val(p, p.vm.arg(a, 0))
+        }
+        .Buffer(b) => match b {
+            .New | .IsView | .Getter(_) | .NewShared | .SharedGetter(_)
+            | .Method(.Slice) | .SharedMethod(.Slice) => true
+            _ => false
+        }
+        .DataView(dv) => match dv {
+            .New | .Getter(_) | .Get(_) => true
+            .Set(_) => is_fresh_non_view_or_fresh_buf(p, this)
+        }
+        .Typed(tp) => match tp {
+            .New(_) | .Getter(_) | .Tag => true
+            .Method(m) => match m {
+                .CopyWithin | .Fill | .Reverse | .Set => is_fresh_non_view_or_fresh_buf(p, this)
+                _ => true
+            }
+            .Helper(h) => match h {
+                .TypedSort | .TypedPut => is_fresh_non_view_or_fresh_buf(p, p.vm.arg(a, 0))
+                _ => true
+            }
+        }
+        .Encode(e) => match e {
+            .FromBase64 | .FromHex | .ToBase64 | .ToHex => true
+            .SetFromBase64 | .SetFromHex => is_fresh_non_view_or_fresh_buf(p, this)
+        }
+        .Atomics(at) => match at {
+            .IsLockFree | .Load => true
+            _ => false
+        }
+    }
+}
+
+priv fn is_bound_ready(p: page.Page, this: Value) -> bool {
+    if !this.is_obj() { return false }
+    if p.vm.exec.is_fresh_obj(this.index()) { return true }
+    if p.vm.objs[this.index()].kind is .Intl { id, .. } {
+        return id.to_u64() < p.vm.intls.cells.len() && !p.vm.intls.cells[id].bound.is_undefined()
+    }
+    false
+}
+
+priv fn is_pure_intl(p: page.Page, i: IntlFn, this: Value, a: Args) -> bool {
+    match i {
+        .NewDate => !a.new_target.is_undefined() && a.len >= 1
+        .Date(s) => !(s is .Now)
+        .DateMethod(m) => match m {
+            .GetFullYear | .GetMonth | .GetDate | .GetHours | .GetMinutes | .GetSeconds
+            | .GetMilliseconds | .GetDay | .GetUTCFullYear | .GetUTCMonth | .GetUTCDate
+            | .GetUTCHours | .GetUTCMinutes | .GetUTCSeconds | .GetUTCMilliseconds | .GetUTCDay
+            | .GetTime | .ValueOf | .GetTimezoneOffset | .GetYear | .ToString | .ToDateString
+            | .ToTimeString | .ToISOString | .ToUTCString | .ToJSON => true
+            _ => false
+        }
+        .Number(.Format) | .Collator(.Compare) => is_bound_ready(p, this)
+        .DateFormat(df) => match df {
+            .Format => is_bound_ready(p, this)
+            .FormatBound | .FormatToParts => a.len >= 1 && !p.vm.arg(a, 0).is_undefined()
+            _ => true
+        }
+        .Segmenter(.Next) => is_fresh_val(p, this)
+        .DateToPrimitive | .Static(_) | .New(_) | .SupportedLocales(_) | .LocaleGet(_)
+        | .LocaleMethod(_) | .Number(_) | .Plural(_) | .List(_) | .Relative(_)
+        | .Names(_) | .Segmenter(_) | .Collator(_) | .LowerText | .UpperText => true
+    }
+}
+
+priv fn is_pure_web(w: web.Fn) -> bool {
+    match w {
+        .Get(_) | .Nodes(_) => true
+        .Do(m) => match m {
+            .Node(.Contains | .HasChildNodes | .GetRootNode | .IsEqualNode | .IsSameNode
+                | .CompareDocumentPosition | .LookupPrefix | .LookupNamespace | .IsDefaultNamespace) => true
+            .Parent(.QuerySelector | .QuerySelectorAll) => true
+            .Data(.SubstringData) => true
+            .Instruction(.HasAttributes | .GetAttributeNames | .GetAttribute | .HasAttribute) => true
+            .Shadow(.GetHtml) => true
+            .Fragment(.GetElementById) => true
+            .Document(.GetElementById | .GetElementsByName | .HasFocus | .CaretRangeFromPoint | .CaretPositionFromPoint) => true
+            .Root(.ElementFromPoint | .ElementsFromPoint | .GetSelection) => true
+            .Element(.HasAttributes | .GetAttributeNames | .GetAttribute | .GetAttributeIn
+                | .HasAttribute | .HasAttributeIn | .GetAttributeNode | .GetAttributeNodeIn
+                | .Matches | .WebkitMatchesSelector | .Closest) => true
+            .Find(_) | .List(_) | .Collection(_) | .Rect(_) | .Rects(_) | .Serializer(_) | .Window(_) | .ScriptSupports => true
+            .Box(.GetBoundingClientRect | .GetClientRects | .CheckVisibility) => true
+            .Attrs(.Item | .GetNamedItem | .GetNamedItemIn) => true
+            .Tokens(.Item | .Contains | .Supports | .ToString) => true
+            .Style(.Item | .GetPropertyValue | .GetPropertyPriority) => true
+            .Range(.CompareBoundaryPoints | .IsPointInRange | .ComparePoint | .IntersectsNode
+                | .ToString | .GetClientRects | .GetBoundingClientRect) => true
+            .Selection(.GetRangeAt | .ContainsNode | .ToString | .GetComposedRanges) => true
+            .Implementation(.HasFeature) => true
+            _ => false
+        }
+        .Api(api) => match api {
+            .Atob | .Btoa | .StorageLength | .WindowGet(_) | .ConsoleUtil(.XPath) => true
+            .Storage(.Key | .GetItem) => true
+            _ => false
+        }
+        _ => false
     }
 }
 

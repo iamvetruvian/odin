@@ -347,6 +347,8 @@ const MAX_VISITS: u64 = 50
 const AT_START: (f32, f32) = (0.0, 0.0)
 const MAX_LOG: u64 = 1000
 const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024
+const MOST_TOOLS_LOG: u64 = 3000
+const MOST_TOOLS_LOG_BYTES: u64 = 8 * 1024 * 1024
 /// What the entries of a history may keep together, one form that can be sent again, and one document that a page made.
 const MAX_KEPT_VISITS: u64 = 64 * 1024 * 1024
 const MAX_FORM: u64 = 8 * 1024 * 1024
@@ -625,15 +627,31 @@ fn Tab.renumber_frame(mut t: Tab, old: u32, new: u32) {
 fn Tab.visit(t: Tab) -> Option<Visit> { t.visits.get_cloned(t.at) }
 
 fn Tab.say(mut t: Tab, move m: page.Message) {
+    let max_count = if t.has_tools { MOST_TOOLS_LOG } else { MAX_LOG }
+    let max_bytes = if t.has_tools { MOST_TOOLS_LOG_BYTES } else { MAX_LOG_BYTES }
     t.log_bytes += said_size(m)
     t.log.push(move m)
+    while t.log.len() > max_count || t.log_bytes > max_bytes && t.log.len() > 1 {
+        if t.log.try_remove(0) is .Some(old) { t.log_bytes -= said_size(old) }
+        t.log_gone += 1
+    }
+}
+
+/// Drops rich DevTools JSON payloads and trims the log back to closed bounds.
+fn Tab.shrink_tools_log(mut t: Tab) {
+    let total: u64 = 0
+    for i in 0..t.log.len() {
+        t.log[i].rich = ""
+        total += said_size(t.log[i])
+    }
+    t.log_bytes = total
     while t.log.len() > MAX_LOG || t.log_bytes > MAX_LOG_BYTES && t.log.len() > 1 {
         if t.log.try_remove(0) is .Some(old) { t.log_bytes -= said_size(old) }
         t.log_gone += 1
     }
 }
 
-priv fn said_size(m: page.Message) -> u64 { m.text.len() + m.url.len() + m.calls.len() }
+priv fn said_size(m: page.Message) -> u64 { m.text.len() + m.url.len() + m.calls.len() + m.rich.len() }
 
 @derive(Copy, Eq, Hash)
 enum RequestNotice { Open, Failed, File, Sent }

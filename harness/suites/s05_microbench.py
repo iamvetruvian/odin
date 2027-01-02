@@ -37,6 +37,9 @@ HEAVY_BENCHES: tuple[tuple[str, str], ...] = (
     ("bench_devtools_selector_gen", "engine/page/devtools/dom_bench.blood"),
     ("bench_devtools_styles_500_rules", "engine/page/devtools/styles_bench.blood"),
     ("bench_devtools_layout_overlay_paint", "engine/page/devtools/styles_bench.blood"),
+    ("bench_devtools_eager_eval", "engine/page/devtools/console_bench.blood"),
+    ("bench_devtools_autocomplete", "engine/page/devtools/console_bench.blood"),
+    ("bench_devtools_console_spam_100k", "engine/page/devtools/console_bench.blood"),
 )
 
 # Hard wall-clock SLAs enforced even when no baseline file exists yet.
@@ -45,6 +48,7 @@ HARD_NS_SLAS: dict[str, float] = {
     "bench_devtools_overlay_paint": 500_000.0,
     "bench_devtools_styles_500_rules": 4_000_000.0,
     "bench_devtools_layout_overlay_paint": 500_000.0,
+    "bench_devtools_eager_eval": 5_000_000.0,
 }
 
 

@@ -190,11 +190,13 @@ fn Vm.add_cell(mut vm: Vm, shape: u32, flags: u8) -> Object {
         vm.kept.changed.reach(vm.objs.len())
         let _ = vm.used_objs.put(id)
         if vm.fresh.on { vm.fresh.made[0].push(id) }
+        if vm.exec.side_effect_free { let _ = vm.exec.side_effect_fresh.insert(id) }
         return Object { id }
     }
     let id = vm.free_objs[n - 1]
     vm.free_objs.truncate(n - 1)
     if vm.fresh.on { vm.fresh.made[0].push(id) }
+    if vm.exec.side_effect_free { let _ = vm.exec.side_effect_fresh.insert(id) }
     if !vm.ahead.is_empty() { vm.ahead[0].seen_objs.drop(id) }
     let _ = vm.used_objs.put(id)
     vm.objs[id].shape = shape
@@ -552,6 +554,10 @@ pub fn set_value(mut p: page.Page, v: Value, k: Key, x: Value) fails { Throw } {
 /// Writes `k` as an assignment does: a setter or a read-only property up the prototype chain wins,
 /// and a new property lands on `this`. Answers whether the write happened.
 pub fn set_with(mut p: page.Page, o: Object, k: Key, v: Value, this: Value) -> bool fails { Throw } {
+    if p.vm.exec.side_effect_free {
+        if !p.vm.exec.is_fresh_obj(o.id) || this.is_obj() && !p.vm.exec.is_fresh_obj(this.index()) { fail abort_side_effect(mut p) }
+        if p.vm.objs[o.id].kind is .View(view_data) && !p.vm.exec.is_fresh_obj(view_data.buffer.id) { fail abort_side_effect(mut p) }
+    }
     if k.is_index() && this == o.value() && p.vm.put_element(o, k.index().to_u64(), v) { return true }
     let at = o
     while at.is_some() {
@@ -626,6 +632,10 @@ priv fn set_virtual(mut p: page.Page, o: Object, k: Key, v: Value) -> Option<boo
 /// The specification's [[DefineOwnProperty]]: applies the parts of `d` that `d.has` names, and
 /// answers `false` when an existing property or a sealed object forbids it.
 pub fn define_own(mut p: page.Page, o: Object, k: Key, d: Desc) -> bool fails { Throw } {
+    if p.vm.exec.side_effect_free {
+        if !p.vm.exec.is_fresh_obj(o.id) { fail abort_side_effect(mut p) }
+        if p.vm.objs[o.id].kind is .View(view_data) && !p.vm.exec.is_fresh_obj(view_data.buffer.id) { fail abort_side_effect(mut p) }
+    }
     if p.vm.objs[o.id].kind is .Proxy { .. } { return proxy_define(mut p, o, k, d)? }
     if p.vm.objs[o.id].kind is .Namespace(_) { return namespace_define(mut p, o, k, d)? }
     if p.vm.is_element_key(o, k) { return define_view_element(mut p, o, k, d)? }
@@ -708,6 +718,7 @@ pub fn create_data(mut p: page.Page, o: Object, k: Key, v: Value) fails { Throw 
 
 /// `delete o[k]`. Answers `false` when the property has to stay.
 pub fn delete(mut p: page.Page, o: Object, k: Key) -> bool fails { Throw } {
+    if p.vm.exec.side_effect_free && !p.vm.exec.is_fresh_obj(o.id) { fail abort_side_effect(mut p) }
     if p.vm.objs[o.id].kind is .Proxy { .. } { return proxy_delete(mut p, o, k)? }
     if p.vm.objs[o.id].kind is .Namespace(m) && namespace_prop(mut p, m, k).is_some() { return false }
     let .Some(d) = get_own(mut p, o, k)? else { return true }

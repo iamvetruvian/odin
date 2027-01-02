@@ -519,7 +519,10 @@ fn Browser.commit_child(mut b: Browser, number: u32, address: str) needs { Machi
     b.pages[i].send(.Shown(b.is_shown(tab)))
     if (b.pages[i].out_of_view || b.pages[i].seen.is_some()) && b.pages[i].host == 0 { b.pages[i].send(.InView(b.pages[i].seen)) }
     for (data, from, ports) in move std.mem.take(mut b.pages[i].mail) { b.pages[i].send(.Posted { from: 0, data: move data, origin: move from, ports: b.land_ports(number, move ports) }) }
-    if b.tab(tab) is .Some(t) && b.tabs[t].has_tools { b.stir_bits(t, page.DIRTY_TREE | page.DIRTY_WORKERS) }
+    if b.tab(tab) is .Some(t) && b.tabs[t].has_tools {
+        b.send_tools_enter(number)
+        b.stir_bits(t, page.DIRTY_TREE | page.DIRTY_WORKERS)
+    }
 }
 
 /// A frame goes elsewhere because page `by` wants it, often itself. Its scripts may object.

@@ -3,9 +3,12 @@
 /// and never write to disk or inherit ignore lists / history / paste overrides.
 namespace odin
 
-const DEVTOOLS_FORMAT: u8 = 1
+const DEVTOOLS_FORMAT_V1: u8 = 1
+const DEVTOOLS_FORMAT: u8 = 2
 const DEVTOOLS_FILE: str = "devtools.bin"
 const LEGACY_TOOLS_FILE: str = "tools"
+const MAX_CONSOLE_HISTORY: u64 = 200
+const MAX_CONSOLE_HISTORY_BYTES: u64 = 4096
 
 @derive(Copy, Eq, bind.Pack)
 pub enum DockSide {
@@ -35,6 +38,35 @@ pub enum ShortcutPreset {
 }
 
 @derive(bind.Pack)
+pub struct DevToolsPrefsV1 {
+    pub format: u8 = DEVTOOLS_FORMAT_V1
+    pub dock: DockSide = .Right
+    pub last_docked: DockSide = .Right
+    pub right_width: u32 = 540
+    pub left_width: u32 = 540
+    pub bottom_height: u32 = 280
+    pub undocked_width: u32 = 960
+    pub undocked_height: u32 = 680
+    pub drawer_open: bool = false
+    pub drawer_panel: str = "drawer-console"
+    pub drawer_size: u32 = 220
+    pub drawer_orient: DrawerOrientation = .Horizontal
+    pub panel_order: Vec<str> = []
+    pub theme: ToolsTheme = .System
+    pub zoom: f32 = 1.0
+    pub tab_size: u8 = 2
+    pub word_wrap: bool = false
+    pub preserve_console: bool = false
+    pub preserve_network: bool = false
+    pub shortcut_preset: ShortcutPreset = .Default
+    pub custom_shortcuts: Vec<(str, str)> = []
+    pub ignore_patterns: Vec<str> = []
+    pub ignore_third_party: bool = false
+    pub ignore_anonymous: bool = false
+    pub allow_pasting: bool = false
+}
+
+@derive(bind.Pack)
 pub struct DevToolsPrefs {
     pub format: u8 = DEVTOOLS_FORMAT
     pub dock: DockSide = .Right
@@ -61,6 +93,14 @@ pub struct DevToolsPrefs {
     pub ignore_third_party: bool = false
     pub ignore_anonymous: bool = false
     pub allow_pasting: bool = false
+    pub console_history: Vec<str> = []
+    pub console_custom_formatters: bool = false
+    pub console_eager_eval: bool = true
+    pub console_user_activation: bool = false
+    pub console_log_xhr: bool = false
+    pub console_hide_network: bool = false
+    pub console_group_similar: bool = true
+    pub console_show_cors: bool = true
 }
 
 priv fn clamp_u32(v: u32, lo: u32, hi: u32) -> u32 { if v < lo { lo } else if v > hi { hi } else { v } }
@@ -93,6 +133,15 @@ pub fn DevToolsPrefs.clamped(move p: DevToolsPrefs) -> DevToolsPrefs {
         if ignores.len() >= 256 { break }
         if pat != "" && pat.len() <= 256 { ignores.push(pat) }
     }
+    let raw_hist: Vec<str> = []
+    for entry in move p.console_history {
+        if entry != "" { raw_hist.push(trim_str(move entry, MAX_CONSOLE_HISTORY_BYTES)) }
+    }
+    let history: Vec<str> = if raw_hist.len() > MAX_CONSOLE_HISTORY {
+        raw_hist[raw_hist.len() - MAX_CONSOLE_HISTORY..].to_vec()
+    } else {
+        raw_hist
+    }
     DevToolsPrefs {
         format: DEVTOOLS_FORMAT,
         dock: p.dock,
@@ -119,6 +168,14 @@ pub fn DevToolsPrefs.clamped(move p: DevToolsPrefs) -> DevToolsPrefs {
         ignore_third_party: p.ignore_third_party,
         ignore_anonymous: p.ignore_anonymous,
         allow_pasting: p.allow_pasting,
+        console_history: history,
+        console_custom_formatters: p.console_custom_formatters,
+        console_eager_eval: p.console_eager_eval,
+        console_user_activation: p.console_user_activation,
+        console_log_xhr: p.console_log_xhr,
+        console_hide_network: p.console_hide_network,
+        console_group_similar: p.console_group_similar,
+        console_show_cors: p.console_show_cors,
     }
 }
 
@@ -151,14 +208,59 @@ pub fn DevToolsPrefs.private_copy(move p: DevToolsPrefs) -> DevToolsPrefs {
         ignore_third_party: false,
         ignore_anonymous: false,
         allow_pasting: false,
+        console_history: [],
+        console_custom_formatters: false,
+        console_eager_eval: c.console_eager_eval,
+        console_user_activation: c.console_user_activation,
+        console_log_xhr: c.console_log_xhr,
+        console_hide_network: c.console_hide_network,
+        console_group_similar: c.console_group_similar,
+        console_show_cors: c.console_show_cors,
     }
 }
 
-/// Parses versioned `${profile}/devtools.bin` bytes.
+priv fn upgrade_devtools_prefs_v1(move v1: DevToolsPrefsV1) -> DevToolsPrefs {
+    DevToolsPrefs {
+        format: DEVTOOLS_FORMAT,
+        dock: v1.dock,
+        last_docked: v1.last_docked,
+        right_width: v1.right_width,
+        left_width: v1.left_width,
+        bottom_height: v1.bottom_height,
+        undocked_width: v1.undocked_width,
+        undocked_height: v1.undocked_height,
+        drawer_open: v1.drawer_open,
+        drawer_panel: v1.drawer_panel,
+        drawer_size: v1.drawer_size,
+        drawer_orient: v1.drawer_orient,
+        panel_order: v1.panel_order,
+        theme: v1.theme,
+        zoom: v1.zoom,
+        tab_size: v1.tab_size,
+        word_wrap: v1.word_wrap,
+        preserve_console: v1.preserve_console,
+        preserve_network: v1.preserve_network,
+        shortcut_preset: v1.shortcut_preset,
+        custom_shortcuts: v1.custom_shortcuts,
+        ignore_patterns: v1.ignore_patterns,
+        ignore_third_party: v1.ignore_third_party,
+        ignore_anonymous: v1.ignore_anonymous,
+        allow_pasting: v1.allow_pasting,
+    }.clamped()
+}
+
+/// Parses versioned `${profile}/devtools.bin` bytes (supports v1 -> v2 upgrade).
 pub fn devtools_prefs_in(bytes: [u8]) -> Option<DevToolsPrefs> {
-    if bytes.is_empty() || bytes[0] != DEVTOOLS_FORMAT { return .None }
-    let x = (try unpack<DevToolsPrefs>(bytes)).ok()?
-    .Some(x.clamped())
+    if bytes.is_empty() { return .None }
+    if bytes[0] == DEVTOOLS_FORMAT_V1 {
+        let v1 = (try unpack<DevToolsPrefsV1>(bytes)).ok()?
+        return .Some(upgrade_devtools_prefs_v1(move v1))
+    }
+    if bytes[0] == DEVTOOLS_FORMAT {
+        let x = (try unpack<DevToolsPrefs>(bytes)).ok()?
+        return .Some(x.clamped())
+    }
+    .None
 }
 
 /// Imports the legacy plain-text `${profile}/tools` string (`"right 500 200"` or `"below 500 200"`).
@@ -247,9 +349,10 @@ priv fn preset_name(s: ShortcutPreset) -> str {
 pub fn DevToolsPrefs.to_json(p: DevToolsPrefs) -> str {
     let order = [std.json.Value.Str(x.clone()).encode() for x in p.panel_order]
     let ignores = [std.json.Value.Str(x.clone()).encode() for x in p.ignore_patterns]
+    let history = [std.json.Value.Str(x.clone()).encode() for x in p.console_history]
     let cuts = ["\"${escape_key(x.0)}\":${std.json.Value.Str(x.1.clone()).encode()}" for x in p.custom_shortcuts]
     let zoom_pct = (p.zoom * 100.0).round() / 100.0
-    "{\"dock\":\"${dock_side_name(p.dock)}\",\"lastDocked\":\"${dock_side_name(p.last_docked)}\",\"rightWidth\":${p.right_width},\"leftWidth\":${p.left_width},\"bottomHeight\":${p.bottom_height},\"undockedWidth\":${p.undocked_width},\"undockedHeight\":${p.undocked_height},\"drawerOpen\":${p.drawer_open},\"drawerPanel\":${std.json.Value.Str(p.drawer_panel.clone()).encode()},\"drawerSize\":${p.drawer_size},\"drawerOrient\":\"${orient_name(p.drawer_orient)}\",\"panelOrder\":[${std.text.join(order, ",")}],\"theme\":\"${theme_name(p.theme)}\",\"zoom\":$zoom_pct,\"tabSize\":${p.tab_size},\"wordWrap\":${p.word_wrap},\"preserveConsole\":${p.preserve_console},\"preserveNetwork\":${p.preserve_network},\"shortcutPreset\":\"${preset_name(p.shortcut_preset)}\",\"customShortcuts\":{${std.text.join(cuts, ",")}},\"ignorePatterns\":[${std.text.join(ignores, ",")}],\"ignoreThirdParty\":${p.ignore_third_party},\"ignoreAnonymous\":${p.ignore_anonymous},\"allowPasting\":${p.allow_pasting}}"
+    "{\"dock\":\"${dock_side_name(p.dock)}\",\"lastDocked\":\"${dock_side_name(p.last_docked)}\",\"rightWidth\":${p.right_width},\"leftWidth\":${p.left_width},\"bottomHeight\":${p.bottom_height},\"undockedWidth\":${p.undocked_width},\"undockedHeight\":${p.undocked_height},\"drawerOpen\":${p.drawer_open},\"drawerPanel\":${std.json.Value.Str(p.drawer_panel.clone()).encode()},\"drawerSize\":${p.drawer_size},\"drawerOrient\":\"${orient_name(p.drawer_orient)}\",\"panelOrder\":[${std.text.join(order, ",")}],\"theme\":\"${theme_name(p.theme)}\",\"zoom\":$zoom_pct,\"tabSize\":${p.tab_size},\"wordWrap\":${p.word_wrap},\"preserveConsole\":${p.preserve_console},\"preserveNetwork\":${p.preserve_network},\"shortcutPreset\":\"${preset_name(p.shortcut_preset)}\",\"customShortcuts\":{${std.text.join(cuts, ",")}},\"ignorePatterns\":[${std.text.join(ignores, ",")}],\"ignoreThirdParty\":${p.ignore_third_party},\"ignoreAnonymous\":${p.ignore_anonymous},\"allowPasting\":${p.allow_pasting},\"consoleHistory\":[${std.text.join(history, ",")}],\"consoleCustomFormatters\":${p.console_custom_formatters},\"consoleEagerEval\":${p.console_eager_eval},\"consoleUserActivation\":${p.console_user_activation},\"consoleLogXhr\":${p.console_log_xhr},\"consoleHideNetwork\":${p.console_hide_network},\"consoleGroupSimilar\":${p.console_group_similar},\"consoleShowCors\":${p.console_show_cors}}"
 }
 
 priv fn escape_key(s: str) -> str {
@@ -323,5 +426,23 @@ pub fn DevToolsPrefs.apply_json(move p: DevToolsPrefs, patch: std.json.Value) ->
     if patch.get_view("ignoreThirdParty") is .Some(v) && v.as_bool() is .Some(b) { p.ignore_third_party = b }
     if patch.get_view("ignoreAnonymous") is .Some(v) && v.as_bool() is .Some(b) { p.ignore_anonymous = b }
     if patch.get_view("allowPasting") is .Some(v) && v.as_bool() is .Some(b) { p.allow_pasting = b }
+    if patch.get_view("consoleHistory") is .Some(v) && v.is_array() {
+        let len = v.len()
+        let start = if len > MAX_CONSOLE_HISTORY { len - MAX_CONSOLE_HISTORY } else { 0u64 }
+        let next: Vec<str> = []
+        for i in start..len {
+            if v.at_view(i) is .Some(item) && item.as_str() is .Some(s) {
+                if s != "" { next.push(trim_str(s.clone(), MAX_CONSOLE_HISTORY_BYTES)) }
+            }
+        }
+        p.console_history = next
+    }
+    if patch.get_view("consoleCustomFormatters") is .Some(v) && v.as_bool() is .Some(b) { p.console_custom_formatters = b }
+    if patch.get_view("consoleEagerEval") is .Some(v) && v.as_bool() is .Some(b) { p.console_eager_eval = b }
+    if patch.get_view("consoleUserActivation") is .Some(v) && v.as_bool() is .Some(b) { p.console_user_activation = b }
+    if patch.get_view("consoleLogXhr") is .Some(v) && v.as_bool() is .Some(b) { p.console_log_xhr = b }
+    if patch.get_view("consoleHideNetwork") is .Some(v) && v.as_bool() is .Some(b) { p.console_hide_network = b }
+    if patch.get_view("consoleGroupSimilar") is .Some(v) && v.as_bool() is .Some(b) { p.console_group_similar = b }
+    if patch.get_view("consoleShowCors") is .Some(v) && v.as_bool() is .Some(b) { p.console_show_cors = b }
     p.clamped()
 }

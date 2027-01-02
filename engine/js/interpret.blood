@@ -352,14 +352,18 @@ priv fn run_quick(mut vm: Vm, commons: Option<view Commons>, mut pc: u64, mut ba
             }
             .PeekSlot => { registers[w.a] = vm.slots[vm.objs[registers[w.b].index()].base.to_u64() + w.c.to_u64()] }
             .SetSlot => {
-                let i = vm.objs[registers[w.b].index()].base.to_u64() + w.c.to_u64()
+                let target = registers[w.b]
+                if vm.exec.side_effect_free && (!target.is_obj() || !vm.exec.side_effect_fresh.contains(target.index())) { return false }
+                let i = vm.objs[target.index()].base.to_u64() + w.c.to_u64()
                 if vm.slots[i] == EMPTY { return false }
                 vm.slots[i] = registers[w.a]
-                vm.kept.note(registers[w.b].index())
+                vm.kept.note(target.index())
             }
             .InitSlot => {
-                vm.slots[vm.objs[registers[w.b].index()].base.to_u64() + w.c.to_u64()] = registers[w.a]
-                vm.kept.note(registers[w.b].index())
+                let target = registers[w.b]
+                if vm.exec.side_effect_free && (!target.is_obj() || !vm.exec.side_effect_fresh.contains(target.index())) { return false }
+                vm.slots[vm.objs[target.index()].base.to_u64() + w.c.to_u64()] = registers[w.a]
+                vm.kept.note(target.index())
             }
             .GetOuter => {
                 let v = vm.slots[vm.objs[outer_cell(vm.objs, registers[0].index(), w.b.to_u64())].base.to_u64() + w.c.to_u64()]
@@ -772,18 +776,21 @@ priv fn run_quick(mut vm: Vm, commons: Option<view Commons>, mut pc: u64, mut ba
                 }
             }
             .SetProp => {
+                if vm.exec.side_effect_free && (!registers[w.a].is_obj() || !vm.exec.side_effect_fresh.contains(registers[w.a].index())) { return false }
                 let v = if w.op & (OF_SPECIAL | OF_INT) == 0 { registers[w.b] } else { constant_of(w) }
                 if !set_known(mut vm.objs, mut vm.slots, mut vm.kept, vm.exec.sites, vm.epoch, registers[w.a], w, code[pc + 1], v) { return false }
                 pc += 1
             }
             .PutProp => {
                 let (x, v) = (registers[w.a], registers[w.b])
+                if vm.exec.side_effect_free && (!x.is_obj() || !vm.exec.side_effect_fresh.contains(x.index())) { return false }
                 vm.exec.pc = pc.to_u32() + 2
                 if !vm.put_known(x.as_obj(), v) { return false }
                 pc += 2
                 return true
             }
             .GetPropSet => {
+                if vm.exec.side_effect_free { return false }
                 let .Some(v) = known_prop(vm.objs, vm.slots, vm.shapes, vm.lookups, vm.exec.sites, vm.epoch, registers[w.b], w, code[pc + 1]) else { return false }
                 registers[w.a] = v
                 pc += 2
@@ -801,6 +808,7 @@ priv fn run_quick(mut vm: Vm, commons: Option<view Commons>, mut pc: u64, mut ba
             }
             .SetPrivate => {
                 let (x, k) = (registers[w.a], registers[w.b].as_key())
+                if vm.exec.side_effect_free && (!x.is_obj() || !vm.exec.side_effect_fresh.contains(x.index())) { return false }
                 if code[pc + 1].bits() >= vm.exec.sites.len() { return false }
                 let c = vm.exec.sites[code[pc + 1].low()].last
                 if !x.is_obj() || vm.objs[x.index()].shape != c.shape || c.epoch != k.bits { return false }
@@ -847,8 +855,9 @@ priv fn run_quick(mut vm: Vm, commons: Option<view Commons>, mut pc: u64, mut ba
             .SetItem | .SetItemStrict => {
                 let (x, k, v) = (registers[w.a], registers[w.b], registers[w.c])
                 if !x.is_obj() { return false }
-                let i = near_whole(k.as_num()).to_u32()
                 let cell = x.index()
+                if vm.exec.side_effect_free && (!vm.exec.side_effect_fresh.contains(cell) || vm.objs[cell].kind is .View(_)) { return false }
+                let i = near_whole(k.as_num()).to_u32()
                 let done = false
                 if i.to_f64() == k.as_num() {
                     if vm.objs[cell].kind is .Array {
@@ -996,9 +1005,9 @@ priv fn run_quick(mut vm: Vm, commons: Option<view Commons>, mut pc: u64, mut ba
                 let at = base + first
                 let top = at + c.registers.to_u64()
                 if top > STACK_SIZE - STACK_RESERVE.to_u64() { return false }
-                if c.flags & (CODE_CLASS | CODE_UNUSED | CODE_READER | CODE_TABLE) != 0 {
+                if c.flags & (CODE_CLASS | CODE_UNUSED | CODE_READER | CODE_TABLE | CODE_MONITORED) != 0 {
                     // A table whose instructions sleep has to wake first.
-                    if c.flags & (CODE_CLASS | CODE_UNUSED) != 0 { return false }
+                    if c.flags & (CODE_CLASS | CODE_UNUSED | CODE_MONITORED) != 0 { return false }
                     if c.flags & CODE_TABLE != 0 {
                         // Out of the loop and back: a call in the middle of it would take a register from everything else.
                         let (x, to) = (if count > 0 { registers[first + 2] } else { UNDEFINED }, base + w.a.to_u64())
@@ -1177,7 +1186,7 @@ priv fn Vm.call_getter(mut vm: Vm, pc: u64, base: u64) -> u32 {
     let .Function(g) = vm.objs[f.index()].kind else { return NOWHERE }
     let (c, at) = (vm.exec.codes[g.code], vm.exec.top)
     let top = at + c.registers
-    if c.flags & (CODE_CLASS | CODE_UNUSED) != 0 || vm.exec.is_full(top.to_u64()) { return NOWHERE }
+    if c.flags & (CODE_CLASS | CODE_UNUSED | CODE_MONITORED) != 0 || vm.exec.is_full(top.to_u64()) { return NOWHERE }
     vm.exec.stack[at] = Value.obj(g.scope)
     vm.exec.stack[at + THIS_REGISTER] = x
     for i in FIRST_PARAMETER..c.filled { vm.exec.stack[at + i] = UNDEFINED }
@@ -1251,13 +1260,26 @@ priv fn interpret_more(mut p: page.Page, w: Word) -> bool fails { Throw } {
     let op = w.kind()
     let small = Value { bits: signed(w.c).to_bits() }
     match op {
-        .GetSlot | .SetSlot | .GetOuter | .Check | .GetSlotProp | .GetSlotCall | .GetSlotPropCall => { fail unset_error(mut p) }
+        .SetSlot => {
+            let target = p.vm.exec.stack[b]
+            if p.vm.exec.side_effect_free && (!target.is_obj() || !p.vm.exec.is_fresh_obj(target.index())) { fail abort_side_effect(mut p) }
+            fail unset_error(mut p)
+        }
+        .InitSlot => {
+            let target = p.vm.exec.stack[b]
+            if p.vm.exec.side_effect_free && (!target.is_obj() || !p.vm.exec.is_fresh_obj(target.index())) { fail abort_side_effect(mut p) }
+            let cell = target.index()
+            p.vm.slots[p.vm.objs[cell].base + rc] = p.vm.exec.stack[a]
+            p.vm.kept.note(cell)
+        }
+        .GetSlot | .GetOuter | .Check | .GetSlotProp | .GetSlotCall | .GetSlotPropCall => { fail unset_error(mut p) }
         .Jump | .JumpStep => { p.vm.exec.pc = rb | rc << 16 }
         .JumpIf | .JumpUnless => { if p.vm.to_bool(p.vm.exec.stack[a]) == (op == .JumpIf) { p.vm.exec.pc = rb | rc << 16 } }
         .JumpEqNull | .JumpNotEqNull => { if is_like_null(p.vm.objs, p.vm.exec.stack[a]) == (op == .JumpEqNull) { p.vm.exec.pc = rb | rc << 16 } }
         .CopyScope => { p.vm.exec.stack[a] = p.vm.copy_scope(p.vm.exec.stack[a].as_obj()).value() }
         .SetOuter => {
             let cell = outer_cell(p.vm.objs, p.vm.exec.stack[base].index(), rb.to_u64())
+            if p.vm.exec.side_effect_free && !p.vm.exec.is_fresh_obj(cell) { fail abort_side_effect(mut p) }
             set_slot(mut p, cell, rc, p.vm.exec.stack[a])?
         }
         .GetFar => {
@@ -1269,12 +1291,18 @@ priv fn interpret_more(mut p: page.Page, w: Word) -> bool fails { Throw } {
         }
         .SetFar => {
             let slot = next_word(mut p).to_u32()
-            let cell = outer_cell(p.vm.objs, p.vm.exec.stack[b].index(), rc.to_u64())
+            let target = p.vm.exec.stack[b]
+            if p.vm.exec.side_effect_free && !target.is_obj() { fail abort_side_effect(mut p) }
+            let cell = outer_cell(p.vm.objs, target.index(), rc.to_u64())
+            if p.vm.exec.side_effect_free && !p.vm.exec.is_fresh_obj(cell) { fail abort_side_effect(mut p) }
             set_slot(mut p, cell, slot, p.vm.exec.stack[a])?
         }
         .InitFar => {
             let slot = next_word(mut p).to_u32()
-            let cell = outer_cell(p.vm.objs, p.vm.exec.stack[b].index(), rc.to_u64())
+            let target = p.vm.exec.stack[b]
+            if p.vm.exec.side_effect_free && !target.is_obj() { fail abort_side_effect(mut p) }
+            let cell = outer_cell(p.vm.objs, target.index(), rc.to_u64())
+            if p.vm.exec.side_effect_free && !p.vm.exec.is_fresh_obj(cell) { fail abort_side_effect(mut p) }
             p.vm.slots[p.vm.objs[cell].base + slot] = p.vm.exec.stack[a]
             p.vm.kept.note(cell)
         }
@@ -1290,13 +1318,26 @@ priv fn interpret_more(mut p: page.Page, w: Word) -> bool fails { Throw } {
             p.vm.exec.stack[a] = read_global(mut p, op == .PeekGlobal)?
         }
         .SetGlobal => {
+            if p.vm.exec.side_effect_free { fail abort_side_effect(mut p) }
             let _ = next_word(mut p)
             if rb == 0 { write_global(mut p, p.vm.exec.stack[a], w.op & STRICT != 0)? } else { write_held(mut p, p.vm.exec.stack[b], p.vm.exec.stack[a])? }
         }
-        .DeleteGlobal => { p.vm.exec.stack[a] = Value.bool(delete_global(mut p, next_word(mut p))?) }
-        .Declare => declare_shared(mut p, next_word(mut p))?
-        .DeclareIn => { p.vm.exec.stack[a] = declare_in(mut p, next_word(mut p), p.vm.exec.stack[a]) }
-        .WithGet | .WithFind | .WithDelete => with_name(mut p, op, a, p.vm.exec.stack[b], rc, next_word(mut p))?
+        .DeleteGlobal => {
+            if p.vm.exec.side_effect_free { fail abort_side_effect(mut p) }
+            p.vm.exec.stack[a] = Value.bool(delete_global(mut p, next_word(mut p))?)
+        }
+        .Declare => {
+            if p.vm.exec.side_effect_free { fail abort_side_effect(mut p) }
+            declare_shared(mut p, next_word(mut p))?
+        }
+        .DeclareIn => {
+            if p.vm.exec.side_effect_free { fail abort_side_effect(mut p) }
+            p.vm.exec.stack[a] = declare_in(mut p, next_word(mut p), p.vm.exec.stack[a])
+        }
+        .WithGet | .WithFind | .WithDelete => {
+            if op == .WithDelete && p.vm.exec.side_effect_free { fail abort_side_effect(mut p) }
+            with_name(mut p, op, a, p.vm.exec.stack[b], rc, next_word(mut p))?
+        }
         .Add => { p.vm.exec.stack[a] = add_values(mut p, p.vm.exec.stack[b], p.vm.exec.stack[c])? }
         .AddInt => { p.vm.exec.stack[a] = add_values(mut p, p.vm.exec.stack[b], small)? }
         .Sub | .Mul | .Div | .Mod | .Pow | .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr => { p.vm.exec.stack[a] = operate(mut p, op, p.vm.exec.stack[b], p.vm.exec.stack[c])? }
@@ -1358,27 +1399,67 @@ priv fn interpret_more(mut p: page.Page, w: Word) -> bool fails { Throw } {
         }
         .SetProp => {
             let _ = next_word(mut p)
-            write_prop(mut p, p.vm.exec.stack[a], if w.op & (OF_SPECIAL | OF_INT) == 0 { p.vm.exec.stack[b] } else { constant_of(w) }, w.op & STRICT != 0)?
+            let target = p.vm.exec.stack[a]
+            if p.vm.exec.side_effect_free {
+                if !target.is_obj() || !p.vm.exec.is_fresh_obj(target.index()) { fail abort_side_effect(mut p) }
+                if p.vm.objs[target.index()].kind is .View(v_data) && !p.vm.exec.is_fresh_obj(v_data.buffer.id) { fail abort_side_effect(mut p) }
+            }
+            write_prop(mut p, target, if w.op & (OF_SPECIAL | OF_INT) == 0 { p.vm.exec.stack[b] } else { constant_of(w) }, w.op & STRICT != 0)?
         }
         .GetItem | .GetItemCall => read_item(mut p, p.vm.exec.stack[b], p.vm.exec.stack[c], ra)?
         .GetIndex => read_item(mut p, p.vm.exec.stack[b], Value.int(rc.to_u64()), ra)?
-        .SetItem | .SetItemStrict => write_item(mut p, p.vm.exec.stack[a], p.vm.exec.stack[b], p.vm.exec.stack[c], op == .SetItemStrict)?
+        .SetItem | .SetItemStrict => {
+            let target = p.vm.exec.stack[a]
+            if p.vm.exec.side_effect_free {
+                if !target.is_obj() || !p.vm.exec.is_fresh_obj(target.index()) { fail abort_side_effect(mut p) }
+                if p.vm.objs[target.index()].kind is .View(v_data) && !p.vm.exec.is_fresh_obj(v_data.buffer.id) { fail abort_side_effect(mut p) }
+            }
+            write_item(mut p, target, p.vm.exec.stack[b], p.vm.exec.stack[c], op == .SetItemStrict)?
+        }
         .PutProp => {
             let _ = next_word(mut p)
-            put_prop(mut p, p.vm.exec.stack[a], p.vm.exec.stack[b])?
+            let target = p.vm.exec.stack[a]
+            if p.vm.exec.side_effect_free {
+                if !target.is_obj() || !p.vm.exec.is_fresh_obj(target.index()) { fail abort_side_effect(mut p) }
+                if p.vm.objs[target.index()].kind is .View(v_data) && !p.vm.exec.is_fresh_obj(v_data.buffer.id) { fail abort_side_effect(mut p) }
+            }
+            put_prop(mut p, target, p.vm.exec.stack[b])?
         }
-        .PutItem => put_item(mut p, p.vm.exec.stack[a].as_obj(), p.vm.exec.stack[b], p.vm.exec.stack[c])?
-        .Delete | .DeleteStrict => { p.vm.exec.stack[a] = Value.bool(delete_item(mut p, p.vm.exec.stack[b], p.vm.exec.stack[c], op == .DeleteStrict)?) }
-        .PutMethod => put_method(mut p, p.vm.exec.stack[a].as_obj(), p.vm.exec.stack[b], p.vm.exec.stack[c], next_word(mut p))?
-        .SetName => name_function(mut p, p.vm.exec.stack[a].as_obj(), p.vm.exec.stack[b], rc)
+        .PutItem => {
+            let target = p.vm.exec.stack[a]
+            if p.vm.exec.side_effect_free {
+                if !target.is_obj() || !p.vm.exec.is_fresh_obj(target.index()) { fail abort_side_effect(mut p) }
+                if p.vm.objs[target.index()].kind is .View(v_data) && !p.vm.exec.is_fresh_obj(v_data.buffer.id) { fail abort_side_effect(mut p) }
+            }
+            put_item(mut p, target.as_obj(), p.vm.exec.stack[b], p.vm.exec.stack[c])?
+        }
+        .Delete | .DeleteStrict => {
+            let target = p.vm.exec.stack[b]
+            if p.vm.exec.side_effect_free && (!target.is_obj() || !p.vm.exec.is_fresh_obj(target.index())) { fail abort_side_effect(mut p) }
+            p.vm.exec.stack[a] = Value.bool(delete_item(mut p, target, p.vm.exec.stack[c], op == .DeleteStrict)?)
+        }
+        .PutMethod => {
+            let target = p.vm.exec.stack[a]
+            if p.vm.exec.side_effect_free && (!target.is_obj() || !p.vm.exec.is_fresh_obj(target.index())) { fail abort_side_effect(mut p) }
+            put_method(mut p, target.as_obj(), p.vm.exec.stack[b], p.vm.exec.stack[c], next_word(mut p))?
+        }
+        .SetName => {
+            let target = p.vm.exec.stack[a]
+            if p.vm.exec.side_effect_free && (!target.is_obj() || !p.vm.exec.is_fresh_obj(target.index())) { fail abort_side_effect(mut p) }
+            name_function(mut p, target.as_obj(), p.vm.exec.stack[b], rc)
+        }
         .SetProto => {
+            let target = p.vm.exec.stack[a]
+            if p.vm.exec.side_effect_free && (!target.is_obj() || !p.vm.exec.is_fresh_obj(target.index())) { fail abort_side_effect(mut p) }
             let proto = p.vm.exec.stack[b]
-            if proto.is_obj() || proto == NULL { p.vm.replace_proto(p.vm.exec.stack[a].as_obj(), proto.obj_or_none()) }
+            if proto.is_obj() || proto == NULL { p.vm.replace_proto(target.as_obj(), proto.obj_or_none()) }
         }
         .CopyProps => {
+            let target = p.vm.exec.stack[a]
+            if p.vm.exec.side_effect_free && (!target.is_obj() || !p.vm.exec.is_fresh_obj(target.index())) { fail abort_side_effect(mut p) }
             let skip: Vec<Key> = []
             for i in 0..next_word(mut p).to_u32() { skip.push(to_key(mut p, p.vm.exec.stack[c + i])?) }
-            copy_data(mut p, p.vm.exec.stack[a].as_obj(), p.vm.exec.stack[b], skip)?
+            copy_data(mut p, target.as_obj(), p.vm.exec.stack[b], skip)?
         }
         .Destructure | .DestructureProp => {
             let name = Key { bits: next_word(mut p).to_u32() }
@@ -1390,7 +1471,9 @@ priv fn interpret_more(mut p: page.Page, w: Word) -> bool fails { Throw } {
         }
         .SetSuper => {
             let more = next_word(mut p)
-            write_super(mut p, p.vm.exec.stack[b], p.vm.exec.stack[c], p.vm.exec.stack[base + more.to_u32()], p.vm.exec.stack[a], more >> 32 != 0)?
+            let this = p.vm.exec.stack[base + more.to_u32()]
+            if p.vm.exec.side_effect_free && (!this.is_obj() || !p.vm.exec.is_fresh_obj(this.index())) { fail abort_side_effect(mut p) }
+            write_super(mut p, p.vm.exec.stack[b], p.vm.exec.stack[c], this, p.vm.exec.stack[a], more >> 32 != 0)?
         }
         .GetPrivate => {
             let _ = next_word(mut p)
@@ -1398,15 +1481,21 @@ priv fn interpret_more(mut p: page.Page, w: Word) -> bool fails { Throw } {
         }
         .SetPrivate => {
             let _ = next_word(mut p)
-            write_private(mut p, p.vm.exec.stack[a], p.vm.exec.stack[b].as_key(), p.vm.exec.stack[c])?
+            let target = p.vm.exec.stack[a]
+            if p.vm.exec.side_effect_free && (!target.is_obj() || !p.vm.exec.is_fresh_obj(target.index())) { fail abort_side_effect(mut p) }
+            write_private(mut p, target, p.vm.exec.stack[b].as_key(), p.vm.exec.stack[c])?
         }
         .AddPrivate => {
             let _ = next_word(mut p)
-            add_field(mut p, p.vm.exec.stack[a].as_obj(), p.vm.exec.stack[b].as_key(), p.vm.exec.stack[c])?
+            let target = p.vm.exec.stack[a]
+            if p.vm.exec.side_effect_free && (!target.is_obj() || !p.vm.exec.is_fresh_obj(target.index())) { fail abort_side_effect(mut p) }
+            add_field(mut p, target.as_obj(), p.vm.exec.stack[b].as_key(), p.vm.exec.stack[c])?
         }
         .PutPrivate => {
+            let target = p.vm.exec.stack[a]
+            if p.vm.exec.side_effect_free && (!target.is_obj() || !p.vm.exec.is_fresh_obj(target.index())) { fail abort_side_effect(mut p) }
             let bits = next_word(mut p)
-            add_private(mut p, p.vm.exec.stack[a].as_obj(), p.vm.exec.stack[b].as_key(), p.vm.exec.stack[c], bits, FIXED)?
+            add_private(mut p, target.as_obj(), p.vm.exec.stack[b].as_key(), p.vm.exec.stack[c], bits, FIXED)?
         }
         .HasPrivate => { p.vm.exec.stack[a] = Value.bool(has_private(mut p, p.vm.exec.stack[c], p.vm.exec.stack[b].as_key())?) }
         .NewPrivate => {
@@ -1428,15 +1517,19 @@ priv fn interpret_rest(mut p: page.Page, w: Word) -> bool fails { Throw } {
     let (a, b, c) = (base + ra, base + rb, base + rc)
     match w.kind() {
         .Append => {
-            let o = p.vm.exec.stack[a].index()
+            let target = p.vm.exec.stack[a]
+            if p.vm.exec.side_effect_free && (!target.is_obj() || !p.vm.exec.is_fresh_obj(target.index())) { fail abort_side_effect(mut p) }
+            let o = target.index()
             p.vm.debt += rc.to_u64() * 8
             for i in 0..rc { p.vm.objs[o].items.push(p.vm.exec.stack[b + i]) }
             p.vm.kept.note(o)
         }
         .AppendAll => {
+            let target = p.vm.exec.stack[a]
+            if p.vm.exec.side_effect_free && (!target.is_obj() || !p.vm.exec.is_fresh_obj(target.index())) { fail abort_side_effect(mut p) }
             let more = next_word(mut p)
             let x = p.vm.exec.stack[b]
-            if append_array(mut p, p.vm.exec.stack[a].as_obj(), x)? { jump_away(mut p, more) } else { begin_iteration(mut p, c, x, more.to_u32() * ITERATE_RESULT)? }
+            if append_array(mut p, target.as_obj(), x)? { jump_away(mut p, more) } else { begin_iteration(mut p, c, x, more.to_u32() * ITERATE_RESULT)? }
         }
         .SpreadWhole => {
             let more = next_word(mut p)
@@ -1447,7 +1540,9 @@ priv fn interpret_rest(mut p: page.Page, w: Word) -> bool fails { Throw } {
         }
         .MakeClass => make_class_pair(mut p, a, p.vm.exec.stack[b].as_obj(), next_word(mut p).to_u32())?
         .SetFields => {
-            let class = p.vm.exec.stack[a].as_obj()
+            let target = p.vm.exec.stack[a]
+            if p.vm.exec.side_effect_free && (!target.is_obj() || !p.vm.exec.is_fresh_obj(target.index())) { fail abort_side_effect(mut p) }
+            let class = target.as_obj()
             let key = p.vm.exec.fields_key
             p.vm.define(class, key, p.vm.exec.stack[b], FIXED)
         }
@@ -1462,7 +1557,10 @@ priv fn interpret_rest(mut p: page.Page, w: Word) -> bool fails { Throw } {
             let n = spread_arguments(mut p, b, list)?
             begin_call(mut p, b, n, ra, .Plain)?
         }
-        .CallEval => call_eval(mut p, b, rc, ra, next_word(mut p))?
+        .CallEval => {
+            if p.vm.exec.side_effect_free { fail abort_side_effect(mut p) }
+            call_eval(mut p, b, rc, ra, next_word(mut p))?
+        }
         .New => begin_new(mut p, b, rc, ra, p.vm.exec.stack[b])?
         .NewList => {
             let list = p.vm.exec.stack[b + 2]
@@ -1477,16 +1575,25 @@ priv fn interpret_rest(mut p: page.Page, w: Word) -> bool fails { Throw } {
         }
         .BindThis => {
             let slot = next_word(mut p).to_u32()
-            let cell = outer_cell(p.vm.objs, p.vm.exec.stack[b].index(), rc.to_u64())
+            let target = p.vm.exec.stack[b]
+            if p.vm.exec.side_effect_free && !target.is_obj() { fail abort_side_effect(mut p) }
+            let cell = outer_cell(p.vm.objs, target.index(), rc.to_u64())
+            if p.vm.exec.side_effect_free && !p.vm.exec.is_fresh_obj(cell) { fail abort_side_effect(mut p) }
             let i = p.vm.objs[cell].base + slot
             if p.vm.slots[i] != EMPTY { fail reference_error(mut p, "Super constructor may only be called once") }
             p.vm.slots[i] = p.vm.exec.stack[a]
             p.vm.kept.note(cell)
         }
-        .InitFields => begin_fields(mut p, p.vm.exec.stack[a], p.vm.exec.stack[b])?
+        .InitFields => {
+            let target = p.vm.exec.stack[b]
+            if p.vm.exec.side_effect_free && (!target.is_obj() || !p.vm.exec.is_fresh_obj(target.index())) { fail abort_side_effect(mut p) }
+            begin_fields(mut p, p.vm.exec.stack[a], target)?
+        }
         .StartFields => {
+            let target = p.vm.exec.stack[base + THIS_REGISTER]
+            if p.vm.exec.side_effect_free && (!target.is_obj() || !p.vm.exec.is_fresh_obj(target.index())) { fail abort_side_effect(mut p) }
             let class = p.vm.exec.called().f.value()
-            begin_fields(mut p, class, p.vm.exec.stack[base + THIS_REGISTER])?
+            begin_fields(mut p, class, target)?
         }
         .ForwardSuper => {
             let class = p.vm.exec.called().f.value()
@@ -1542,6 +1649,7 @@ priv fn interpret_rest(mut p: page.Page, w: Word) -> bool fails { Throw } {
             let home = if p.vm.objs[p.vm.exec.called().f.id].kind is .Function(f) { f.home } else { NO_OBJECT }
             // Some of these classes show what is behind a Proxy.
             if !p.vm.is_of_class(if p.vm.objs[o.id].kind is .Proxy { target, .. } { target } else { o }, home) {
+                if ra != 0 && p.vm.exec.side_effect_free { fail abort_side_effect(mut p) }
                 let e = type_error(mut p, "Illegal invocation")
                 if ra == 0 { fail e }
                 let promise = new_promise(mut p.vm)
@@ -1552,7 +1660,12 @@ priv fn interpret_rest(mut p: page.Page, w: Word) -> bool fails { Throw } {
             p.vm.exec.stack[base + THIS_REGISTER] = o.value()
             if ra != 0 { p.vm.exec.pc += 1 }
         }
-        .Follow => p.vm.follow(p.vm.exec.stack[a].as_obj(), p.vm.exec.stack[b].as_obj(), rc.to_u64(), next_word(mut p).to_u32())
+        .Follow => {
+            let args_obj = p.vm.exec.stack[a]
+            let scope_obj = p.vm.exec.stack[b]
+            if p.vm.exec.side_effect_free && (!args_obj.is_obj() || !p.vm.exec.is_fresh_obj(args_obj.index()) || !scope_obj.is_obj() || !p.vm.exec.is_fresh_obj(scope_obj.index())) { fail abort_side_effect(mut p) }
+            p.vm.follow(args_obj.as_obj(), scope_obj.as_obj(), rc.to_u64(), next_word(mut p).to_u32())
+        }
         .Callee => { p.vm.exec.stack[a] = p.vm.exec.called().f.value() }
         .NewTarget => { p.vm.exec.stack[a] = if p.vm.exec.called().kind == .Construct { p.vm.exec.new_target } else { UNDEFINED } }
         .Home => {
@@ -1587,6 +1700,7 @@ priv fn interpret_rest(mut p: page.Page, w: Word) -> bool fails { Throw } {
         .Names => begin_names(mut p, a, p.vm.exec.stack[b])?
         .NextName => next_name(mut p, a, b, next_word(mut p))?
         .Rest => rest_of_iteration(mut p, a, b, next_word(mut p))?
+        .Generator | .Async | .Yield | .Await | .Delegate | .YieldResult | .Using | .Import if p.vm.exec.side_effect_free => { fail abort_side_effect(mut p) }
         .Generator => { return start_generator(mut p)? }
         .Async => start_async(mut p)
         .Yield => {

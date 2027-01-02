@@ -27,7 +27,7 @@ priv fn Exec.mark_of(x: Exec, code: u32, pc: u32) -> Mark {
 }
 
 /// The line and column of a place in a source, both from 1.
-priv fn Exec.line_column_of(mut x: Exec, source: u32, at: u32) -> (u32, u32) {
+pub fn Exec.line_column_of(mut x: Exec, source: u32, at: u32) -> (u32, u32) {
     x.unpack(source.to_u64())
     if x.sources[source].lines.is_empty() {
         let lines: Vec<u32> = [0]
@@ -70,6 +70,30 @@ priv fn Exec.place_text(mut x: Exec, code: u32, at: u32) -> str {
     let source = x.codes[code].source
     let (line, column) = x.line_column_of(source, at)
     "${x.sources[source].url}:$line:$column"
+}
+
+/// The name, source URL, line, and column (from 1) of a JS script function, unwrapping `.Bound`.
+pub fn function_location(mut p: page.Page, v: Value) -> Option<(str, str, u32, u32)> {
+    if !v.is_obj() { return .None }
+    let o = v.as_obj()
+    for _ in 0..64 {
+        match p.vm.objs[o.id].kind {
+            .Bound { target, .. } => {
+                if target.is_none() { return .None }
+                o = target
+            }
+            .Function(g) => {
+                if g.code.to_u64() >= p.vm.exec.codes.len() { return .None }
+                let c = p.vm.exec.codes[g.code]
+                if c.source.to_u64() >= p.vm.exec.sources.len() { return .None }
+                let name = frame_name(mut p, g.code, o, UNDEFINED, .Plain)
+                let (line, col) = p.vm.exec.line_column_of(c.source, c.from)
+                return .Some((name, p.vm.exec.sources[c.source].url.clone(), line, col))
+            }
+            _ => { return .None }
+        }
+    }
+    .None
 }
 
 priv fn trace_line(name: str, place: str) -> str { if name == "" { "\n    at $place" } else { "\n    at $name ($place)" } }

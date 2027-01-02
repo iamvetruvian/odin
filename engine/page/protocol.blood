@@ -2025,6 +2025,9 @@ pub struct KeyPress {
 /// same place.
 pub fn shortcut_key(key: str, code: str) -> str { if key.len() > 1 && key.char_count() == 1 && code.starts_with("Key") { code[3..].clone().lower() } else { key.clone() } }
 
+@derive(Copy, Eq, bind.Pack)
+pub enum ConsoleSource { Console, Javascript, Network, Security, Violation, Other }
+
 @derive(bind.Pack)
 pub struct Message {
     pub level: Level
@@ -2036,6 +2039,10 @@ pub struct Message {
     pub calls: str = ""
     /// The browser says so, and no page: a frame of another website wrote it, in a window that agents may join. They don't get it.
     pub elsewhere: bool = false
+    pub source: ConsoleSource = .Console
+    pub is_cors: bool = false
+    pub context_page: u32 = 0
+    pub rich: str = ""
 }
 
 @derive(Copy, Eq, bind.Pack, Show)
@@ -2472,6 +2479,26 @@ pub enum ToolsAsk {
     OverlayEyedropper { x: f32, y: f32, pick: bool, show_loupe: bool }
     /// Renders an unclipped `9x9` magnified Eyedropper loupe on the top page (for OOPIF sampling).
     OverlayEyedropperLoupe(EyedropperPatch)
+    /// Activates Console Pro mode on this page and configures custom formatters.
+    Enter { custom_formatters: bool }
+    /// Updates runtime Console Pro settings while DevTools is open.
+    ConsoleConfig { custom_formatters: bool }
+    /// Runs a typed REPL script with optional user-activation semantics.
+    RunOpts { source: str, user_activation: bool }
+    /// Evaluates an expression side-effect-free for eager preview (`<= 50_000` fuel).
+    EvalSpeculative { source: str }
+    /// Evaluates a pinned Live Expression (`side_effect_free` unless opted in).
+    EvalLive { source: str, allow_side_effects: bool }
+    /// Side-effect-free REPL autocomplete at UTF-8 byte `cursor`.
+    Complete { source: str, cursor: u32 }
+    /// Explicitly invokes a lazy accessor getter on a retained object handle.
+    InvokeGetter { object: u32, key: str, is_symbol: bool, is_private: bool }
+    /// Lazily expands a `window.devtoolsFormatters` `body(obj, config)` JsonML tree.
+    FormatterBody { object: u32, config: str }
+    /// Defines `globalThis.tempN` referencing a retained Console value.
+    ConsoleStoreGlobal { object: u32 }
+    /// Serializes a retained Console value as untruncated text or pretty JSON (`<= 1 MiB`).
+    ConsoleCopyValue { object: u32, as_json: bool }
 }
 
 /// What assistive programs ask of a page: `access.blood`. `item`: `Item.id`. What people do is done as with a mouse and a keyboard.

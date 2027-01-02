@@ -1,0 +1,770 @@
+/// Pure `caps: []` page-side Console Pro domain:
+/// `%c` CSS style sanitizer, side-effect-free speculative/live eval, autocomplete,
+/// lazy getter invocation, `window.devtoolsFormatters` JsonML validation, and store/copy.
+namespace page
+
+const MAX_CONSOLE_STYLE_VALUE: u64 = 128
+const MAX_CONSOLE_STYLE_DECLS: u64 = 32
+const SPECULATIVE_FUEL: u64 = 50_000
+const COMPLETE_FUEL: u64 = 10_000
+const FORMATTER_FUEL: u64 = 25_000
+const MAX_COMPLETE_RESULTS: u64 = 60
+const MAX_COMPLETE_PROTO_DEPTH: u32 = 12
+const MAX_FORMATTERS: u64 = 32
+const MAX_JSONML_DEPTH: u32 = 16
+const MAX_JSONML_NODES: u32 = 256
+
+/// Sanitizes a `%c` CSS style string against the exact 8-property allowlist:
+/// `color`, `background-color`, `font-weight`, `font-style`, `text-decoration`,
+/// `padding`, `border-radius`, and `font-size`.
+pub fn sanitize_console_style(raw: str) -> str {
+    if raw.is_empty() { return "" }
+    let kept: Vec<(str, str)> = []
+    let decls = raw.split(";")
+    let seen: u64 = 0
+    for decl in decls {
+        if seen >= MAX_CONSOLE_STYLE_DECLS { break }
+        seen += 1
+        let .Some(colon) = decl.find(":") else { continue }
+        let key = decl[..colon].trim().lower()
+        let val = decl[colon + 1..].trim()
+        if val.is_empty() || val.len() > MAX_CONSOLE_STYLE_VALUE { continue }
+        if !is_safe_style_value(val) { continue }
+        let .Some(clean) = sanitize_console_prop(key, val) else { continue }
+        let replaced = false
+        for i in 0..kept.len() {
+            if kept[i].0 == key {
+                kept[i] = (key.clone(), clean.clone())
+                replaced = true
+                break
+            }
+        }
+        if !replaced { kept.push((key, clean)) }
+    }
+    if kept.is_empty() { return "" }
+    let out = ""
+    for i in 0..kept.len() {
+        if i > 0 { out.push(";") }
+        out.push("${kept[i].0}:${kept[i].1}")
+    }
+    out
+}
+
+priv fn is_safe_style_value(val: str) -> bool {
+    let bytes: [u8] = val
+    for b in bytes { if b < 0x20 || b == 0x7F { return false } }
+    let lo = val.lower()
+    if lo.contains("url(") || lo.contains("expression(") || lo.contains("@import") { return false }
+    if val.contains("\\") || val.contains("/*") || val.contains("*/") || val.contains("{") || val.contains("}") || val.contains(";") || val.contains("<") || val.contains(">") { return false }
+    true
+}
+
+priv fn sanitize_console_prop(key: str, val: str) -> Option<str> {
+    let lo = val.lower()
+    match key {
+        "color" | "background-color" => if is_safe_color_value(lo) { .Some(val.clone()) } else { .None }
+        "font-weight" => sanitize_font_weight(lo)
+        "font-style" => if lo is "normal" | "italic" | "oblique" { .Some(lo) } else { .None }
+        "text-decoration" => sanitize_text_decoration(lo)
+        "padding" => sanitize_length_list(lo, 4, 24.0, 2.0, false)
+        "border-radius" => sanitize_length_list(lo, 4, 32.0, 2.0, true)
+        "font-size" => sanitize_font_size(lo)
+        _ => .None
+    }
+}
+
+priv fn is_safe_color_value(lo: str) -> bool {
+    if lo.is_empty() || lo.contains("var(") { return false }
+    let bytes: [u8] = lo
+    for b in bytes {
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '#' || b == '(' || b == ')' || b == ',' || b == '.' || b == '%' || b == '/' || b == ' ' || b == '-' || b == '+'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn sanitize_font_weight(lo: str) -> Option<str> {
+    if lo is "normal" | "bold" | "bolder" | "lighter" { return .Some(lo) }
+    let n = std.num.parse_u64(lo)?
+    if n >= 100 && n <= 900 { .Some("$n") } else { .None }
+}
+
+priv fn sanitize_text_decoration(lo: str) -> Option<str> {
+    let out: Vec<str> = []
+    let parts = lo.split_whitespace()
+    if parts.is_empty() || parts.len() > 5 { return .None }
+    for tok in parts {
+        let is_kw = tok is "none" | "underline" | "overline" | "line-through" | "solid" | "double" | "dotted" | "dashed" | "wavy"
+        if !is_kw && !is_safe_color_value(tok) { return .None }
+        out.push(tok.clone())
+    }
+    .Some(std.text.join(out, " "))
+}
+
+priv fn sanitize_font_size(lo: str) -> Option<str> {
+    if lo is "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large" | "xx-large" | "smaller" | "larger" { return .Some(lo) }
+    if lo.ends_with("px") {
+        let n = parse_finite(lo[..lo.len() - 2])?
+        return .Some("${format_num(n.max(8.0).min(32.0))}px")
+    }
+    if lo.ends_with("rem") {
+        let n = parse_finite(lo[..lo.len() - 3])?
+        return .Some("${format_num(n.max(0.5).min(2.5))}rem")
+    }
+    if lo.ends_with("em") {
+        let n = parse_finite(lo[..lo.len() - 2])?
+        return .Some("${format_num(n.max(0.5).min(2.5))}em")
+    }
+    if lo.ends_with("%") {
+        let n = parse_finite(lo[..lo.len() - 1])?
+        return .Some("${format_num(n.max(50.0).min(250.0))}%")
+    }
+    .None
+}
+
+priv fn sanitize_length_list(lo: str, max_parts: u64, max_px: f64, max_em: f64, allow_pct: bool) -> Option<str> {
+    let parts = lo.split_whitespace()
+    if parts.is_empty() || parts.len() > max_parts { return .None }
+    let out: Vec<str> = []
+    for tok in parts {
+        if tok == "0" {
+            out.push("0")
+            continue
+        }
+        if tok.ends_with("px") {
+            let n = parse_finite(tok[..tok.len() - 2])?
+            if n < 0.0 { return .None }
+            out.push("${format_num(n.min(max_px))}px")
+        } else if tok.ends_with("rem") {
+            let n = parse_finite(tok[..tok.len() - 3])?
+            if n < 0.0 { return .None }
+            out.push("${format_num(n.min(max_em))}rem")
+        } else if tok.ends_with("em") {
+            let n = parse_finite(tok[..tok.len() - 2])?
+            if n < 0.0 { return .None }
+            out.push("${format_num(n.min(max_em))}em")
+        } else if allow_pct && tok.ends_with("%") {
+            let n = parse_finite(tok[..tok.len() - 1])?
+            if n < 0.0 { return .None }
+            out.push("${format_num(n.min(50.0))}%")
+        } else {
+            return .None
+        }
+    }
+    .Some(std.text.join(out, " "))
+}
+
+priv fn parse_finite(s: str) -> Option<f64> {
+    let v = std.num.parse_f64(s.trim())?
+    if v.is_finite() { .Some(v) } else { .None }
+}
+
+priv fn format_num(v: f64) -> str { js.number_text((v * 100.0).round() / 100.0) }
+
+// --- Speculative Evaluation & Live Expressions --------------------------------------------------
+
+priv fn Page.compile_typed_speculative(mut p: Page, source: str) -> Result<js.Value, js.Throw> {
+    let around = web.typed_scope(mut p)
+    try js.compile_typed(mut p, source, false, around)
+}
+
+priv fn Page.lookup_kept(p: Page, object: u32) -> Option<js.Value> {
+    let idx = object.to_u64()
+    if idx < p.tools.gone { return .None }
+    let at = idx - p.tools.gone
+    if at >= p.tools.kept.len() { return .None }
+    .Some(p.tools.kept[at])
+}
+
+/// Evaluates `source` strictly side-effect-free (`<= 50_000` fuel), reclaiming bytecode/sources.
+pub fn Page.eval_speculative(mut p: Page, source: str) -> str {
+    if !p.vm.exec.is_idle() || source.trim() == "" { return "{\"ok\":false}" }
+    let before = p.vm.exec.extent()
+    let prev_sources = p.vm.exec.sources.len()
+    let prev_out = p.out.len()
+    let prev_thrown = p.thrown.len()
+    let prev_fuel = p.vm.exec.fuel
+    let prev_sef = p.vm.exec.side_effect_free
+    let prev_abort = p.vm.exec.side_effect_aborted
+    let prev_fresh = std.mem.take(mut p.vm.exec.side_effect_fresh)
+    let prev_last = p.tools.last_result
+    let prev_act = std.mem.take(mut p.tools.pending_action)
+    let prev_depth = p.tools.eval_depth
+    let prev_then = p.then
+    let prev_active = p.tools.active
+    let prev_mon = p.tools.has_monitors
+    let prev_ev = p.tools.has_event_monitors
+
+    p.vm.exec.side_effect_free = true
+    p.vm.exec.side_effect_aborted = false
+    p.vm.exec.side_effect_fresh = Set.new()
+    p.vm.exec.fuel = SPECULATIVE_FUEL
+    p.tools.has_monitors = false
+    p.tools.has_event_monitors = false
+
+    let reply = "{\"ok\":false}"
+    let made = p.compile_typed_speculative(source)
+    if made is .Ok(f) {
+        let out = js.run(mut p, f, js.UNDEFINED, [])
+        if !p.vm.exec.side_effect_aborted {
+            if out is .Done(v) {
+                let val_json = web.value_told_ephemeral(mut p, v)
+                reply = "{\"ok\":true,\"value\":$val_json}"
+            }
+        }
+    }
+
+    p.vm.exec.fuel = prev_fuel
+    p.vm.exec.side_effect_free = prev_sef
+    p.vm.exec.side_effect_aborted = prev_abort
+    p.vm.exec.side_effect_fresh = move prev_fresh
+    p.tools.last_result = prev_last
+    p.tools.pending_action = move prev_act
+    p.tools.eval_depth = prev_depth
+    p.tools.active = prev_active
+    p.tools.has_monitors = prev_mon
+    p.tools.has_event_monitors = prev_ev
+    p.then = prev_then
+    p.out.truncate(prev_out)
+    while p.thrown.len() > prev_thrown { let _ = p.thrown.pop_back() }
+    p.vm.exec.drop_speculative(before, prev_sources)
+    reply
+}
+
+/// Evaluates a pinned Live Expression (`50_000` fuel; side-effect-free unless `allow_side_effects`).
+pub fn Page.eval_live(mut p: Page, source: str, allow_side_effects: bool) -> str {
+    if !allow_side_effects { return p.eval_speculative(source) }
+    if !p.vm.exec.is_idle() || source.trim() == "" { return "{\"ok\":false}" }
+    let prev_out = p.out.len()
+    let prev_thrown = p.thrown.len()
+    let prev_fuel = p.vm.exec.fuel
+    let prev_last = p.tools.last_result
+    let prev_act = std.mem.take(mut p.tools.pending_action)
+    p.vm.exec.fuel = SPECULATIVE_FUEL
+    let reply = "{\"ok\":false}"
+    let made = p.compile_typed_speculative(source)
+    match made {
+        .Err(e) => {
+            let val_json = web.value_told(mut p, e.value)
+            reply = "{\"ok\":true,\"threw\":true,\"value\":$val_json}"
+        }
+        .Ok(f) => {
+            let out = js.run(mut p, f, js.UNDEFINED, [])
+            match out {
+                .Done(v) => {
+                    let val_json = web.value_told(mut p, v)
+                    reply = "{\"ok\":true,\"threw\":false,\"value\":$val_json}"
+                }
+                .Threw(e) => {
+                    let val_json = web.value_told(mut p, e)
+                    reply = "{\"ok\":true,\"threw\":true,\"value\":$val_json}"
+                }
+                .Paused => { reply = "{\"ok\":false,\"timeout\":true}" }
+            }
+        }
+    }
+    p.vm.exec.fuel = prev_fuel
+    p.tools.last_result = prev_last
+    p.tools.pending_action = move prev_act
+    p.out.truncate(prev_out)
+    while p.thrown.len() > prev_thrown { let _ = p.thrown.pop_back() }
+    reply
+}
+
+// --- Side-Effect-Free Autocomplete --------------------------------------------------------------
+
+priv struct CompleteQuery {
+    receiver: str
+    prefix: str
+    replace_from: u32
+    is_bracket: bool
+    quote: u8
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+priv fn is_ident_start_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+}
+
+priv fn parse_complete_query(source: str, cursor: u32) -> CompleteQuery {
+    let end = source.floor_char_boundary(std.num.min(cursor.to_u64(), source.len()))
+    let head = source[..end]
+    let bytes: [u8] = head
+    let in_str: u8 = 0
+    let quote_start = 0u64
+    let in_line_comment = false
+    let in_block_comment = false
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if in_line_comment {
+            if b == '\n' { in_line_comment = false }
+            i += 1
+            continue
+        }
+        if in_block_comment {
+            if b == '*' && i + 1 < bytes.len() && bytes[i + 1] == '/' { in_block_comment = false; i += 2 } else { i += 1 }
+            continue
+        }
+        if in_str != 0 {
+            if b == '\\' { i += 2; continue }
+            if b == in_str { in_str = 0 }
+            i += 1
+            continue
+        }
+        if b == '/' && i + 1 < bytes.len() && bytes[i + 1] == '/' { in_line_comment = true; i += 2; continue }
+        if b == '/' && i + 1 < bytes.len() && bytes[i + 1] == '*' { in_block_comment = true; i += 2; continue }
+        if b == '\'' || b == '"' || b == '`' {
+            in_str = b
+            quote_start = i
+        }
+        i += 1
+    }
+    if in_line_comment || in_block_comment {
+        return CompleteQuery { receiver: "", prefix: "", replace_from: end.to_u32(), is_bracket: false, quote: 0 }
+    }
+    if in_str != 0 {
+        let k = quote_start
+        while k > 0 && bytes[k - 1] <= ' ' { k -= 1 }
+        if k > 0 && bytes[k - 1] == '[' {
+            let recv_end = k - 1
+            let recv_start = scan_expr_start(bytes, recv_end)
+            return CompleteQuery {
+                receiver: head[recv_start..recv_end].trim().clone(),
+                prefix: head[quote_start + 1..end].clone(),
+                replace_from: (quote_start + 1).to_u32(),
+                is_bracket: true,
+                quote: in_str,
+            }
+        }
+        return CompleteQuery { receiver: "", prefix: "", replace_from: end.to_u32(), is_bracket: false, quote: 0 }
+    }
+    let start = end
+    while start > 0 && is_ident_byte(bytes[start - 1]) { start -= 1 }
+    let prefix = head[start..end].clone()
+    let sep = start
+    while sep > 0 && bytes[sep - 1] <= ' ' { sep -= 1 }
+    if sep > 0 && bytes[sep - 1] == '.' {
+        let recv_end = sep - 1
+        if recv_end > 0 && bytes[recv_end - 1] == '?' { recv_end -= 1 }
+        let recv_start = scan_expr_start(bytes, recv_end)
+        return CompleteQuery {
+            receiver: head[recv_start..recv_end].trim().clone(),
+            prefix,
+            replace_from: start.to_u32(),
+            is_bracket: false,
+            quote: 0,
+        }
+    }
+    CompleteQuery { receiver: "", prefix, replace_from: start.to_u32(), is_bracket: false, quote: 0 }
+}
+
+priv fn scan_expr_start(bytes: [u8], end: u64) -> u64 {
+    let i = end
+    let parens = 0i32
+    let brackets = 0i32
+    while i > 0 {
+        let b = bytes[i - 1]
+        if b == ')' { parens += 1; i -= 1; continue }
+        if b == '(' {
+            if parens > 0 { parens -= 1; i -= 1; continue }
+            break
+        }
+        if b == ']' { brackets += 1; i -= 1; continue }
+        if b == '[' {
+            if brackets > 0 { brackets -= 1; i -= 1; continue }
+            break
+        }
+        if parens > 0 || brackets > 0 { i -= 1; continue }
+        if is_ident_byte(b) || b == '.' || b == '?' { i -= 1; continue }
+        break
+    }
+    i
+}
+
+priv fn push_candidate(mut seen: Set<str>, mut exact_own: Vec<str>, mut ci_own: Vec<str>, mut exact_inh: Vec<str>, mut ci_inh: Vec<str>, name: str, prefix: str, prefix_lo: str, own: bool, allow_non_ident: bool) {
+    if name.is_empty() || seen.contains(name) { return }
+    if !allow_non_ident {
+        let bs: [u8] = name
+        if bs.is_empty() || !is_ident_start_byte(bs[0]) { return }
+        for b in bs { if !is_ident_byte(b) { return } }
+    }
+    let lo = name.lower()
+    let is_exact = prefix.is_empty() || name.starts_with(prefix)
+    let is_ci = !is_exact && lo.starts_with(prefix_lo)
+    if !is_exact && !is_ci { return }
+    let _ = seen.insert(name.clone())
+    if own {
+        if is_exact { exact_own.push(name) } else { ci_own.push(name) }
+    } else {
+        if is_exact { exact_inh.push(name) } else { ci_inh.push(name) }
+    }
+}
+
+priv fn collect_obj_keys(mut p: Page, start_obj: js.Object, prefix: str, allow_non_ident: bool) -> Vec<str> {
+    let prefix_lo = prefix.lower()
+    let seen: Set<str> = Set.new()
+    let exact_own: Vec<str> = []
+    let ci_own: Vec<str> = []
+    let exact_inh: Vec<str> = []
+    let ci_inh: Vec<str> = []
+    let cur = start_obj
+    let depth = 0u32
+    while cur.is_some() && depth < MAX_COMPLETE_PROTO_DEPTH {
+        let own = depth == 0
+        let shape = p.vm.objs[cur.id].shape
+        let props = p.vm.props_of(shape)
+        let n_props = std.num.min(props.len(), 512)
+        for i in 0..n_props {
+            let k = props[i].key
+            if k == js.NO_KEY || p.vm.is_symbol_key(k) || p.vm.is_private_key(k) { continue }
+            let name = p.vm.key_text(k)
+            push_candidate(mut seen, mut exact_own, mut ci_own, mut exact_inh, mut ci_inh, name, prefix, prefix_lo, own, allow_non_ident)
+        }
+        if p.vm.objs[cur.id].kind is .Host { .. } {
+            let idxs: Vec<js.Key> = []
+            let hnames: Vec<js.Key> = []
+            web.host_keys(mut p, cur, mut idxs, mut hnames)
+            let hlen = std.num.min(hnames.len(), 512)
+            for i in 0..hlen {
+                let name = p.vm.key_text(hnames[i])
+                push_candidate(mut seen, mut exact_own, mut ci_own, mut exact_inh, mut ci_inh, name, prefix, prefix_lo, own, allow_non_ident)
+            }
+        }
+        cur = p.vm.proto_of(cur)
+        depth += 1
+    }
+    js.sort(mut exact_own)
+    js.sort(mut ci_own)
+    js.sort(mut exact_inh)
+    js.sort(mut ci_inh)
+    let out: Vec<str> = []
+    for list in [exact_own, ci_own, exact_inh, ci_inh] {
+        for i in 0..list.len() {
+            if out.len() >= MAX_COMPLETE_RESULTS { return out }
+            out.push(list[i].clone())
+        }
+    }
+    out
+}
+
+/// Side-effect-free REPL completion (dot, bracket, and global scope), capped at `60` suggestions.
+pub fn Page.complete_expr(mut p: Page, source: str, cursor: u32) -> str {
+    let q = parse_complete_query(source, cursor)
+    if q.receiver == "" {
+        if q.prefix == "" { return "{\"from\":${q.replace_from},\"items\":[]}" }
+        let prefix_lo = q.prefix.lower()
+        let seen: Set<str> = Set.new()
+        let exact_own: Vec<str> = []
+        let ci_own: Vec<str> = []
+        let exact_inh: Vec<str> = []
+        let ci_inh: Vec<str> = []
+        let lex_bits: Vec<u32> = []
+        p.vm.exec.lexical.for_each { bits, _ => lex_bits.push(bits) }
+        for i in 0..lex_bits.len() {
+            let name = p.vm.key_text(js.Key { bits: lex_bits[i] })
+            push_candidate(mut seen, mut exact_own, mut ci_own, mut exact_inh, mut ci_inh, name, q.prefix, prefix_lo, true, false)
+        }
+        let util_names: [str; 21] = [
+            r"$_", r"$0", r"$1", r"$2", r"$3", r"$4", r"$", r"$$", r"$x",
+            "dir", "dirxml", "table", "copy", "inspect", "getEventListeners",
+            "monitor", "unmonitor", "monitorEvents", "unmonitorEvents",
+            "debug", "undebug",
+        ]
+        for i in 0..21u64 {
+            let nm = util_names[i]
+            if p.opening.kind == .Worker && (nm is r"$0" | r"$1" | r"$2" | r"$3" | r"$4" | r"$" | r"$$" | r"$x" | "getEventListeners" | "monitorEvents" | "unmonitorEvents") { continue }
+            push_candidate(mut seen, mut exact_own, mut ci_own, mut exact_inh, mut ci_inh, nm, q.prefix, prefix_lo, true, false)
+        }
+        for nm in ["queryObjects", "clear", "profile", "profileEnd"] {
+            push_candidate(mut seen, mut exact_own, mut ci_own, mut exact_inh, mut ci_inh, nm, q.prefix, prefix_lo, true, false)
+        }
+        for kw in ["async", "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "let", "new", "null", "return", "super", "switch", "this", "throw", "true", "try", "typeof", "undefined", "var", "void", "while", "with", "yield"] {
+            push_candidate(mut seen, mut exact_own, mut ci_own, mut exact_inh, mut ci_inh, kw, q.prefix, prefix_lo, false, false)
+        }
+        let cur = p.vm.global
+        let depth = 0u32
+        while cur.is_some() && depth < MAX_COMPLETE_PROTO_DEPTH {
+            let shape = p.vm.objs[cur.id].shape
+            let props = p.vm.props_of(shape)
+            let n_props = std.num.min(props.len(), 512)
+            for i in 0..n_props {
+                let k = props[i].key
+                if k == js.NO_KEY || p.vm.is_symbol_key(k) || p.vm.is_private_key(k) { continue }
+                push_candidate(mut seen, mut exact_own, mut ci_own, mut exact_inh, mut ci_inh, p.vm.key_text(k), q.prefix, prefix_lo, depth == 0, false)
+            }
+            cur = p.vm.proto_of(cur)
+            depth += 1
+        }
+        js.sort(mut exact_own)
+        js.sort(mut ci_own)
+        js.sort(mut exact_inh)
+        js.sort(mut ci_inh)
+        let out: Vec<str> = []
+        for list in [exact_own, ci_own, exact_inh, ci_inh] {
+            for i in 0..list.len() {
+                if out.len() >= MAX_COMPLETE_RESULTS { break }
+                out.push(in_quotes(list[i].clone()))
+            }
+            if out.len() >= MAX_COMPLETE_RESULTS { break }
+        }
+        return "{\"from\":${q.replace_from},\"items\":[${std.text.join(out, ",")}]}"
+    }
+    if !p.vm.exec.is_idle() { return "{\"from\":${q.replace_from},\"items\":[]}" }
+    let before = p.vm.exec.extent()
+    let prev_sources = p.vm.exec.sources.len()
+    let prev_out = p.out.len()
+    let prev_thrown = p.thrown.len()
+    let prev_fuel = p.vm.exec.fuel
+    let prev_sef = p.vm.exec.side_effect_free
+    let prev_abort = p.vm.exec.side_effect_aborted
+    let prev_fresh = std.mem.take(mut p.vm.exec.side_effect_fresh)
+    let prev_mon = p.tools.has_monitors
+    let prev_ev = p.tools.has_event_monitors
+
+    p.vm.exec.side_effect_free = true
+    p.vm.exec.side_effect_aborted = false
+    p.vm.exec.side_effect_fresh = Set.new()
+    p.vm.exec.fuel = COMPLETE_FUEL
+    p.tools.has_monitors = false
+    p.tools.has_event_monitors = false
+
+    let items: Vec<str> = []
+    let made = p.compile_typed_speculative(q.receiver)
+    if made is .Ok(f) {
+        let out = js.run(mut p, f, js.UNDEFINED, [])
+        if !p.vm.exec.side_effect_aborted && out is .Done(v) {
+            let target = if v.is_obj() { v.as_obj() } else { p.vm.proto_for(v) ?? js.NO_OBJECT }
+            if target.is_some() {
+                for nm in collect_obj_keys(mut p, target, q.prefix, q.is_bracket) {
+                    items.push(in_quotes(nm))
+                }
+            }
+        }
+    }
+
+    p.vm.exec.fuel = prev_fuel
+    p.vm.exec.side_effect_free = prev_sef
+    p.vm.exec.side_effect_aborted = prev_abort
+    p.vm.exec.side_effect_fresh = move prev_fresh
+    p.tools.has_monitors = prev_mon
+    p.tools.has_event_monitors = prev_ev
+    p.out.truncate(prev_out)
+    while p.thrown.len() > prev_thrown { let _ = p.thrown.pop_back() }
+    p.vm.exec.drop_speculative(before, prev_sources)
+    "{\"from\":${q.replace_from},\"items\":[${std.text.join(items, ",")}]}"
+}
+
+// --- Lazy Getter Invocation ---------------------------------------------------------------------
+
+priv fn find_key_for_getter(mut p: Page, obj: js.Object, key: str, is_symbol: bool, is_private: bool) -> Option<js.Key> {
+    if !is_symbol && !is_private { return .Some(p.vm.key(key)) }
+    let cur = obj
+    let depth = 0u32
+    while cur.is_some() && depth < MAX_COMPLETE_PROTO_DEPTH {
+        let shape = p.vm.objs[cur.id].shape
+        let props = p.vm.props_of(shape)
+        for i in 0..props.len() {
+            let k = props[i].key
+            if k == js.NO_KEY { continue }
+            if is_private && p.vm.is_private_key(k) && p.vm.key_text(k) == key { return .Some(k) }
+            if is_symbol && p.vm.is_symbol_key(k) && p.vm.key_text(k) == key { return .Some(k) }
+        }
+        cur = p.vm.proto_of(cur)
+        depth += 1
+    }
+    .None
+}
+
+/// Explicitly invokes an accessor getter on a retained object handle.
+pub fn Page.invoke_getter(mut p: Page, object: u32, key: str, is_symbol: bool, is_private: bool) -> str {
+    let .Some(v) = p.lookup_kept(object) else { return "{\"threw\":true,\"value\":{\"kind\":\"error\",\"text\":\"Object released\"}}" }
+    if !v.is_obj() { return "{\"threw\":true,\"value\":{\"kind\":\"error\",\"text\":\"Not an object\"}}" }
+    let obj = v.as_obj()
+    let .Some(k) = find_key_for_getter(mut p, obj, key, is_symbol, is_private) else {
+        return "{\"threw\":true,\"value\":{\"kind\":\"error\",\"text\":\"Getter not found\"}}"
+    }
+    let cur = obj
+    let depth = 0u32
+    while cur.is_some() && depth < 32 {
+        let desc = try js.get_own(mut p, cur, k)
+        if desc is .Ok(.Some(d)) {
+            if d.flags & js.ACCESSOR == 0 {
+                return "{\"threw\":false,\"value\":${web.value_told(mut p, d.value)}}"
+            }
+            if d.get.is_undefined() {
+                return "{\"threw\":false,\"value\":{\"kind\":\"word\",\"text\":\"undefined\"}}"
+            }
+            let r = try js.call(mut p, d.get, v, [])
+            return match r {
+                .Ok(res) => "{\"threw\":false,\"value\":${web.value_told(mut p, res)}}"
+                .Err(e) => "{\"threw\":true,\"value\":${web.value_told(mut p, e.value)}}"
+            }
+        }
+        cur = p.vm.proto_of(cur)
+        depth += 1
+    }
+    "{\"threw\":false,\"value\":{\"kind\":\"word\",\"text\":\"undefined\"}}"
+}
+
+// --- Custom Formatters (`window.devtoolsFormatters`) --------------------------------------------
+
+priv fn parse_config_value(mut p: Page, config: str) -> js.Value {
+    if config == "" { return js.UNDEFINED }
+    let r = try js.json_parse(mut p, p.vm.new_str(config.clone()), false)
+    match r {
+        .Ok(v) => v
+        .Err(_) => p.vm.new_str(config).value()
+    }
+}
+
+priv fn validate_jsonml(mut p: Page, v: js.Value, depth: u32, mut nodes: u32) -> Option<str> {
+    if depth > MAX_JSONML_DEPTH || nodes >= MAX_JSONML_NODES { return .None }
+    nodes += 1
+    if v.is_str() { return .Some(in_quotes(p.vm.text(v.as_str()))) }
+    if v.is_num() || v.is_bool() || v == js.NULL {
+        return .Some(in_quotes(web.inspect(mut p, v)))
+    }
+    if !v.is_obj() || !p.vm.is_array(v) { return .None }
+    let arr = v.as_obj()
+    let len = std.num.min(p.vm.objs[arr.id].items.len(), 64)
+    if len == 0 { return .None }
+    let tag_val = p.vm.objs[arr.id].items[0]
+    if !tag_val.is_str() { return .None }
+    let tag = p.vm.text(tag_val.as_str()).lower()
+    if !(tag is "div" | "span" | "ol" | "li" | "table" | "tr" | "td" | "object") { return .None }
+    let start = 1u64
+    let attrs_json = "{}"
+    if len > 1 {
+        let second = p.vm.objs[arr.id].items[1]
+        if second.is_obj() && !p.vm.is_array(second) {
+            start = 2
+            let ao = second.as_obj()
+            if tag == "object" {
+                let obj_val = p.vm.peek(ao, p.vm.key("object"))
+                let cfg_val = p.vm.peek(ao, p.vm.key("config"))
+                let cfg_json = "\"\""
+                if !cfg_val.is_undefined() {
+                    let sr = try js.json_stringify(mut p, cfg_val, js.UNDEFINED, js.UNDEFINED)
+                    if sr is .Ok(sv) && sv.is_str() {
+                        let s = p.vm.text(sv.as_str())
+                        if s.len() <= 4096 { cfg_json = in_quotes(s) }
+                    }
+                }
+                let ref_json = web.value_told(mut p, obj_val)
+                return .Some("[\"object\",{\"object\":$ref_json,\"config\":$cfg_json}]")
+            }
+            let st_val = p.vm.peek(ao, p.vm.key("style"))
+            if st_val.is_str() {
+                let clean = sanitize_console_style(p.vm.text(st_val.as_str()))
+                if clean != "" { attrs_json = "{\"style\":${in_quotes(clean)}}" }
+            }
+        }
+    }
+    if tag == "object" { return .None }
+    let children: Vec<str> = []
+    for i in start..len {
+        let child_val = p.vm.objs[arr.id].items[i]
+        let child_json = validate_jsonml(mut p, child_val, depth + 1, mut nodes)?
+        children.push(child_json)
+    }
+    .Some("[${in_quotes(tag)},$attrs_json${if children.is_empty() { "" } else { ",${std.text.join(children, ",")}" }}]")
+}
+
+/// Evaluates `globalThis.devtoolsFormatters` `header(v, null)` + `hasBody(v, null)` under `25_000` fuel.
+pub fn Page.formatter_header(mut p: Page, v: js.Value) -> str {
+    if !p.tools.active || !p.tools.custom_formatters || !v.is_obj() || !p.vm.exec.is_idle() { return "" }
+    let fmts = p.vm.peek(p.vm.global, p.vm.key("devtoolsFormatters"))
+    if !fmts.is_obj() || !p.vm.is_array(fmts) { return "" }
+    let arr = fmts.as_obj()
+    let count = std.num.min(p.vm.objs[arr.id].items.len(), MAX_FORMATTERS)
+    let prev_fuel = p.vm.exec.fuel
+    let prev_cf = p.tools.custom_formatters
+    let prev_out = p.out.len()
+    let prev_thrown = p.thrown.len()
+    p.tools.custom_formatters = false
+    let out = ""
+    for i in 0..count {
+        let f = p.vm.objs[arr.id].items[i]
+        if !f.is_obj() { continue }
+        let header_fn = p.vm.peek(f.as_obj(), p.vm.key("header"))
+        if !p.vm.is_callable(header_fn) { continue }
+        p.vm.exec.fuel = FORMATTER_FUEL
+        let hr = try js.call(mut p, header_fn, f, [v, js.NULL])
+        let .Ok(res) = hr else { continue }
+        if res.is_nullish() { continue }
+        let nodes = 0u32
+        let .Some(jsonml) = validate_jsonml(mut p, res, 0, mut nodes) else { continue }
+        let has_body = false
+        let hb_fn = p.vm.peek(f.as_obj(), p.vm.key("hasBody"))
+        if p.vm.is_callable(hb_fn) {
+            p.vm.exec.fuel = FORMATTER_FUEL
+            let hbr = try js.call(mut p, hb_fn, f, [v, js.NULL])
+            if hbr is .Ok(hbv) { has_body = p.vm.to_bool(hbv) }
+        }
+        out = "{\"header\":$jsonml,\"hasBody\":$has_body}"
+        break
+    }
+    p.out.truncate(prev_out)
+    while p.thrown.len() > prev_thrown { let _ = p.thrown.pop_back() }
+    p.tools.custom_formatters = prev_cf
+    p.vm.exec.fuel = prev_fuel
+    out
+}
+
+/// Lazily evaluates `window.devtoolsFormatters` `body(obj, config)` under `25_000` fuel.
+pub fn Page.formatter_body(mut p: Page, object: u32, config: str) -> str {
+    if !p.tools.active || !p.tools.custom_formatters { return "{\"ok\":false}" }
+    let .Some(v) = p.lookup_kept(object) else { return "{\"ok\":false}" }
+    if !v.is_obj() { return "{\"ok\":false}" }
+    let fmts = p.vm.peek(p.vm.global, p.vm.key("devtoolsFormatters"))
+    if !fmts.is_obj() || !p.vm.is_array(fmts) { return "{\"ok\":false}" }
+    let cfg = parse_config_value(mut p, config)
+    let arr = fmts.as_obj()
+    let count = std.num.min(p.vm.objs[arr.id].items.len(), MAX_FORMATTERS)
+    let prev_fuel = p.vm.exec.fuel
+    let prev_cf = p.tools.custom_formatters
+    let prev_out = p.out.len()
+    let prev_thrown = p.thrown.len()
+    p.tools.custom_formatters = false
+    let reply = "{\"ok\":false}"
+    for i in 0..count {
+        let f = p.vm.objs[arr.id].items[i]
+        if !f.is_obj() { continue }
+        let body_fn = p.vm.peek(f.as_obj(), p.vm.key("body"))
+        if !p.vm.is_callable(body_fn) { continue }
+        p.vm.exec.fuel = FORMATTER_FUEL
+        let br = try js.call(mut p, body_fn, f, [v, cfg])
+        let .Ok(res) = br else { continue }
+        if res.is_nullish() { continue }
+        let nodes = 0u32
+        if validate_jsonml(mut p, res, 0, mut nodes) is .Some(jsonml) {
+            reply = "{\"ok\":true,\"body\":$jsonml}"
+            break
+        }
+    }
+    p.out.truncate(prev_out)
+    while p.thrown.len() > prev_thrown { let _ = p.thrown.pop_back() }
+    p.tools.custom_formatters = prev_cf
+    p.vm.exec.fuel = prev_fuel
+    reply
+}
+
+// --- Store as Global & Copy Value ---------------------------------------------------------------
+
+/// Defines `globalThis.tempN` referencing a retained Console value.
+pub fn Page.console_store_global(mut p: Page, object: u32) -> str {
+    let .Some(v) = p.lookup_kept(object) else { return "{\"ok\":false}" }
+    let (name, text) = web.store_global_value(mut p, v)
+    "{\"ok\":true,\"name\":${in_quotes(name)},\"text\":${in_quotes(text)}}"
+}
+
+/// Serializes a retained Console value as untruncated text or pretty JSON (`<= 1 MiB`).
+pub fn Page.console_copy_value(mut p: Page, object: u32, as_json: bool) -> str {
+    let .Some(v) = p.lookup_kept(object) else { return "{\"ok\":false,\"text\":\"\"}" }
+    let text = web.format_copy_value(mut p, v, as_json)
+    "{\"ok\":true,\"text\":${in_quotes(text)}}"
+}

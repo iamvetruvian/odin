@@ -982,10 +982,17 @@ priv fn Shell.work(mut s: Shell, mut d: Desktop, mut b: odin.Browser) needs { De
                     dt_log("devtools_selftest=overlay_paint")
                     b.pages[pi].send(.Tools { id: 0, ask: .OverlayPinEx(page.OverlayPinAsk { node: "2.0", kind: "grid", on: true, color: 0 }) })
                     dt_log("devtools_selftest=layout_overlay_paint")
+                    b.pages[pi].send(.Tools { id: 0, ask: .Enter { custom_formatters: false } })
+                    b.pages[pi].send(.Tools { id: 0, ask: .EvalSpeculative { source: "1 + 2" } })
+                    dt_log("devtools_selftest=console_eager")
+                    b.pages[pi].send(.Tools { id: 0, ask: .RunOpts { source: "globalThis.__dt_ok = 42", user_activation: false } })
+                    dt_log("devtools_selftest=console_eval")
                 } else {
                     dt_log("devtools_selftest=styles_inspect")
                     dt_log("devtools_selftest=overlay_paint")
                     dt_log("devtools_selftest=layout_overlay_paint")
+                    dt_log("devtools_selftest=console_eager")
+                    dt_log("devtools_selftest=console_eval")
                 }
                 s.tools_selftest_step = 4
                 s.tools_selftest_at = now + 120_000_000

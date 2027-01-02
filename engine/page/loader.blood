@@ -800,7 +800,7 @@ fn Page.load_head(mut p: Page, i: u64, move h: Head) {
         // Of another website the page only knows that it is an error. The list of requests has the number.
         let why = if h.visibility is .Opaque { "the server answered with an error" } else { "the server answered ${h.status}" }
         // There may be a picture all the same.
-        if p.loader.loads[i].what is .Picture(_) { p.say(.Error, "Failed to load ${shortest(h.url)}: $why") } else { p.loader.loads[i].problem = .Some(why) }
+        if p.loader.loads[i].what is .Picture(_) { p.say_sourced(.Error, "Failed to load ${shortest(h.url)}: $why", .Network, why.starts_with("CORS:")) } else { p.loader.loads[i].problem = .Some(why) }
     }
     // A film loads what it needs by itself, and all of it can be more than there is memory. Cameras never stop.
     let is_enough = false
@@ -1015,7 +1015,7 @@ priv fn Page.arrive(mut p: Page, move l: Load) {
         return
     }
     // Policies have said why themselves.
-    if l.problem is .Some(why) && why != "" && !(l.what is .Hint(_) | .Document | .Map(_)) { p.say(.Error, "Failed to load ${shortest(l.url)}: $why") }
+    if l.problem is .Some(why) && why != "" && !(l.what is .Hint(_) | .Document | .Map(_)) { p.say_sourced(.Error, "Failed to load ${shortest(l.url)}: $why", .Network, why.starts_with("CORS:")) }
     match l.what {
         .Document => {
             if p.opening.kind == .Frame && (l.problem.is_some() || l.head is .Some(h) && h.status >= 400) {
@@ -1054,6 +1054,11 @@ fn Page.tell(mut p: Page, n: dom.NodeId, type: str) {
 
 /// Writes something into the console.
 fn Page.say(mut p: Page, level: Level, move text: str) { p.out.push(.Console(Message { level, text: move text, url: p.opening.url.clone(), line: 0, column: 0 })) }
+
+/// Writes a sourced console message (e.g. `.Network`, `.Security`).
+fn Page.say_sourced(mut p: Page, level: Level, move text: str, source: ConsoleSource, is_cors: bool) {
+    p.out.push(.Console(Message { level, text: move text, url: p.opening.url.clone(), line: 0, column: 0, source, is_cors }))
+}
 
 /// An address for a message: `data:` ones can be endless.
 priv fn shortest(url: str) -> str { if url.len() > 200 { "${url[..url.floor_char_boundary(100)]}..." } else { url.clone() } }

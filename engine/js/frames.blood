@@ -49,6 +49,7 @@ priv fn push_frame(mut p: page.Page, f: Value, g: Func, at: u32, count: u32, new
     p.vm.exec.base = at
     p.vm.exec.top = top
     if there != here { turn(mut p, there) }
+    if p.tools.has_monitors && !p.vm.exec.side_effect_free { web.maybe_log_monitored_call(mut p, f, at, count) }
 }
 
 /// Runs a builtin in its realm.
@@ -73,6 +74,7 @@ priv fn call_builtin(mut p: page.Page, f: Value, call: Native, data: Value, at: 
     let a = Args { base: at + FIRST_PARAMETER, len: count, new_target: UNDEFINED, data }
     let top = p.vm.exec.top
     p.vm.exec.top = std.num.max(top, at + FIRST_PARAMETER + count)
+    if p.tools.has_monitors && !p.vm.exec.side_effect_free { web.maybe_log_monitored_call(mut p, f, at, count) }
     let r = try call_there(mut p, f, call, p.vm.exec.stack[at + THIS_REGISTER], a)
     p.vm.exec.top = top
     let v = r?
@@ -159,6 +161,7 @@ priv fn begin_other(mut p: page.Page, first: u32, n: u32, to: u32, kind: FrameKi
                 }
                 let a = Args { base: at + FIRST_PARAMETER, len: count, new_target: UNDEFINED, data: g.data }
                 let top = guard_arguments(mut p, at, count)
+                if p.tools.has_monitors && !p.vm.exec.side_effect_free { web.maybe_log_monitored_call(mut p, f, at, count) }
                 let r = try call_there(mut p, f, g.call, this, a)
                 p.vm.exec.top = top
                 let v = r?
@@ -367,6 +370,13 @@ priv enum Unwound {
 
 /// Ends calls until one has a handler for the exception `e`.
 priv fn unwind(mut p: page.Page, e: Value) -> Unwound {
+    if p.vm.exec.side_effect_aborted {
+        while p.vm.exec.depth > 0 {
+            let (to, _) = pop_frame(mut p)
+            if to == NOWHERE { return .Lost }
+        }
+        return .Lost
+    }
     while p.vm.exec.depth > 0 {
         let f = p.vm.exec.called()
         let c = p.vm.exec.codes[f.code]

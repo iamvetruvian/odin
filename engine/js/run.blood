@@ -121,6 +121,10 @@ pub struct Exec {
     waiting: Waiting = Waiting {}
     /// What `throw` threw last, with the code and the `pc` where. It is only compared, so nothing keeps it alive.
     pub threw: (Value, u32, u32)
+    /// Speculative side-effect-free evaluation state (Console eager eval, live expressions, autocomplete).
+    pub side_effect_free: bool = false
+    pub side_effect_aborted: bool = false
+    pub side_effect_fresh: Set<u32> = Set.new()
 }
 
 /// A call under way, and what happens when it ends.
@@ -239,12 +243,35 @@ fn Exec.enter(mut x: Exec, f: Frame) {
     x.depth += 1
 }
 
-fn Exec.extent(x: Exec) -> Extent {
+pub fn Exec.extent(x: Exec) -> Extent {
     Extent {
         code: x.code_len, codes: x.codes.len(), positions: x.positions.len(), handlers: x.handlers.len(), consts: x.consts.len(), keys: x.keys.len(),
         templates: x.templates.len(), switches: x.switches.len(), literals: x.literals.len(), names: x.names.len(), shared: x.shared.len(),
         imports: x.imports.len(),
     }
+}
+
+/// Whether `id` may be mutated during the active evaluation (always `true` outside `side_effect_free`).
+pub fn Exec.is_fresh_obj(x: Exec, id: u32) -> bool { !x.side_effect_free || x.side_effect_fresh.contains(id) }
+
+/// Reclaims speculative bytecode and sources compiled since `(before, prev_sources)` without disturbing `helpers` or `waiting`.
+pub fn Exec.drop_speculative(mut x: Exec, before: Extent, prev_sources: u64) {
+    let keep = std.num.min(prev_sources, x.sources.len())
+    let i = x.sources.len()
+    while i > keep {
+        i -= 1
+        let (hash, like) = (x.sources[i].hash, x.sources[i].like)
+        if like != 0 { x.texts.insert(hash, like) } else if hash != 0 { let _ = x.texts.remove(hash) }
+    }
+    x.cut(before)
+    x.sources.truncate(keep)
+}
+
+/// Marks the active speculative evaluation as aborted and returns an uncatchable throw sentinel.
+@cold
+pub fn abort_side_effect(mut p: page.Page) -> Throw {
+    p.vm.exec.side_effect_aborted = true
+    Throw { value: UNDEFINED }
 }
 
 /// What belongs to one script: from where to where.

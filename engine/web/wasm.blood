@@ -140,7 +140,7 @@ pub fn Machines.new() -> Machines { Machines { store: wasm.Store.new(js.NULL.bit
 // --- Memory -------------------------------------------------------------------------------------
 
 /// The object for something, if scripts ever had one.
-priv fn Machines.object(w: Machines, kind: u64, i: u32) -> js.Object { w.objects.get_cloned(i.to_u64() * KINDS + kind) ?? js.NO_OBJECT }
+fn Machines.object(w: Machines, kind: u64, i: u32) -> js.Object { w.objects.get_cloned(i.to_u64() * KINDS + kind) ?? js.NO_OBJECT }
 
 priv fn Machines.keep(mut w: Machines, kind: u64, i: u32, o: js.Object) {
     let at = i.to_u64() * KINDS + kind

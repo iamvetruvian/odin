@@ -457,6 +457,7 @@ priv fn make_wrapper(mut p: page.Page, n: dom.NodeId) -> js.Value {
     let flags = js.EXTENSIBLE
     if kind == .Element && p.dom.nodes[n.i].tag is .Form | .Select { flags |= js.EXOTIC }
     let o = p.vm.add_obj(proto, .Host { class: NODE, id: n.i }, flags)
+    if p.vm.exec.side_effect_free { let _ = p.vm.exec.side_effect_fresh.remove(o.id) }
     p.dom.wrappers[n.i] = o.id
     p.vm.debt += std.mem.take(mut p.dom.debt)
     o.value()

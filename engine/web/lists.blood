@@ -78,8 +78,12 @@ priv fn companion(mut p: page.Page, n: dom.NodeId, class: u16, x: Interface) -> 
     }
     let o = p.vm.add_obj(p.web.proto(x), .Host { class, id: n.i }, js.EXTENSIBLE | js.EXOTIC)
     p.vm.objs[o.id].items.push(owner.value())
-    p.vm.objs[owner.id].items.push(o.value())
-    p.vm.note_change(owner)
+    if p.vm.exec.side_effect_free {
+        let _ = p.vm.exec.side_effect_fresh.remove(o.id)
+    } else {
+        p.vm.objs[owner.id].items.push(o.value())
+        p.vm.note_change(owner)
+    }
     o.value()
 }
 
@@ -92,8 +96,9 @@ priv fn known_list(mut p: page.Page, kind: ListKind, root: dom.NodeId, move word
     for v in p.vm.objs[owner.id].items {
         if p.vm.objs[v.index()].kind is .Host { class: LIST, id } && p.web.lists.cells[id].kind == kind && p.web.lists.cells[id].words == words { return v }
     }
-    let keep = words.is_empty() || p.vm.objs[owner.id].items.len() < 32
+    let keep = !p.vm.exec.side_effect_free && (words.is_empty() || p.vm.objs[owner.id].items.len() < 32)
     let list = new_list(mut p, kind, root, move words)
+    if p.vm.exec.side_effect_free { let _ = p.vm.exec.side_effect_fresh.remove(list.index()) }
     if keep {
         p.vm.objs[owner.id].items.push(list)
         p.vm.note_change(owner)

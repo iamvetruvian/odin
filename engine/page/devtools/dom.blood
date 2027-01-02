@@ -200,7 +200,7 @@ fn Page.rows_told(mut p: Page, from: u32, many: u32) -> str {
     "{\"version\":\"${p.tools.version}.${p.tools.turned}.${p.tools.style_version}\",\"url\":${in_quotes(cut(p.opening.url.clone(), MOST_VALUE))},\"count\":$count,\"from\":$from,\"rows\":[${std.text.join(rows, ",")}],\"frames\":[${std.text.join(frames, ",")}],\"picked\":$at$gone_field}"
 }
 
-priv fn in_quotes(text: str) -> str { std.json.Value.Str(text.clone()).encode() }
+fn in_quotes(text: str) -> str { std.json.Value.Str(text.clone()).encode() }
 
 /// A text for a row: as much of it as fits there, on one line.
 priv fn in_row(text: str) -> str { in_quotes(cut(std.text.join(cut(text.clone(), MOST_IN_ROW * 4).split_whitespace(), " "), MOST_IN_ROW)) }

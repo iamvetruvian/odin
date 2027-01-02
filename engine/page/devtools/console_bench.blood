@@ -1,0 +1,58 @@
+/// Native Blood microbenchmarks for SPEC-04 Console Pro (`s05_microbench` hard SLAs).
+namespace page
+
+priv fn make_console_bench_page(html: str) -> Page {
+    let p = Page.new()
+    let view = View { width: 800.0, height: 600.0, scale: 1.0, dark: false, reduced_motion: false, touch: false }
+    p.hear(.Start { view, seed: [1, 2, 3], picture: .Frames, around: .None }, 1.0e12)
+    p.hear(.Open(Opening { url: "https://a.example/", ..Opening.blank() }), 1.0e12)
+    p.hear(.Head(Head { id: 0, url: "https://a.example/", redirected: false, status: 200, status_text: "OK", headers: [("content-type", "text/html")], visibility: .Basic }), 1.0e12)
+    p.hear(.Body { id: 0, data: std.bytes.of_str(html), done: true }, 1.0e12)
+    let _ = p.work(1.0e12)
+    p.tools.active = true
+    p
+}
+
+/// Evaluates a side-effect-free eager preview expression (`<= 50_000` fuel) on a seeded array.
+/// Hard SLA: `<= 5,000,000 ns` (5 ms).
+pub fn bench_devtools_eager_eval(mut b: std.perf.Bencher) -> u64 {
+    let html = "<!doctype html><html><body><script>globalThis.items = Array.from({ length: 200 }, (_, i) => ({ id: i, active: (i & 1) === 0 }));</script></body></html>"
+    let p = make_console_bench_page(html)
+    let n: u64 = 0
+    while b.step() {
+        n += p.eval_speculative("items.filter(x => x.active).length").len()
+    }
+    n
+}
+
+/// Computes side-effect-free dot autocomplete suggestions on `document.body.st`.
+pub fn bench_devtools_autocomplete(mut b: std.perf.Bencher) -> u64 {
+    let html = "<!doctype html><html><body><div id=x>hi</div></body></html>"
+    let p = make_console_bench_page(html)
+    let n: u64 = 0
+    while b.step() {
+        n += p.complete_expr("document.body.st", 16).len()
+    }
+    n
+}
+
+/// Measures a 100k console-spam burst with periodic draining under active rich emission.
+pub fn bench_devtools_console_spam_100k(mut b: std.perf.Bencher) -> u64 {
+    let html = "<!doctype html><html><body><script>globalThis.spam = () => { for (let i = 0; i < 1000; i++) console.log('spam', i); };</script></body></html>"
+    let p = make_console_bench_page(html)
+    let spam_fn = p.vm.peek(p.vm.global, p.vm.key("spam"))
+    let n: u64 = 0
+    while b.step() {
+        let count: u64 = 0
+        for _ in 0..100u32 {
+            p.vm.exec.fuel = 1_000_000
+            let _ = js.run(mut p, spam_fn, js.UNDEFINED, [])
+            for i in 0..p.out.len() {
+                if p.out[i] is .Console(_) { count += 1 }
+            }
+            p.out.clear()
+        }
+        n += count
+    }
+    n
+}

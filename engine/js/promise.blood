@@ -78,7 +78,13 @@ pub fn Job.trace(j: Job, mut m: Marker) {
 }
 
 /// `queueMicrotask(() => f(...args))`
-pub fn queue_job(mut vm: Vm, f: Value, args: [Value]) { vm.jobs.push_back(.Call { f, args: args.to_vec() }) }
+pub fn queue_job(mut vm: Vm, f: Value, args: [Value]) {
+    if vm.exec.side_effect_free {
+        vm.exec.side_effect_aborted = true
+        return
+    }
+    vm.jobs.push_back(.Call { f, args: args.to_vec() })
+}
 
 /// What scripts got from a WeakRef may go.
 priv fn Vm.end_turn(mut vm: Vm) { vm.turn = vm.turn.wrapping_add(1) }
@@ -177,6 +183,10 @@ pub fn new_promise(mut vm: Vm) -> Object {
 
 /// What the `resolve` function of a promise does: `value` may itself be a promise to wait for.
 pub fn resolve_promise(mut p: page.Page, promise: Object, value: Value) {
+    if p.vm.exec.side_effect_free {
+        p.vm.exec.side_effect_aborted = true
+        return
+    }
     if !value.is_obj() || p.vm.objs[promise.id].kind is .Values {
         promise_settle(mut p, promise, value, false)
         return
@@ -204,6 +214,10 @@ pub fn reject_promise(mut p: page.Page, promise: Object, reason: Value) { promis
 /// Settles a promise for good. A `.Values` cell stands for one of another class: it holds the
 /// functions that settle that.
 priv fn promise_settle(mut p: page.Page, promise: Object, value: Value, threw: bool) {
+    if p.vm.exec.side_effect_free {
+        p.vm.exec.side_effect_aborted = true
+        return
+    }
     let .Promise(id) = p.vm.objs[promise.id].kind else {
         let f = p.vm.element(promise, if threw { 1 } else { 0 })
         if !p.vm.is_callable(f) { return }
@@ -221,6 +235,10 @@ priv fn promise_settle(mut p: page.Page, promise: Object, value: Value, threw: b
 
 /// Has `reaction` happen once `promise` is settled.
 priv fn Vm.promise_listen(mut vm: Vm, promise: Object, reaction: Reaction) {
+    if vm.exec.side_effect_free {
+        vm.exec.side_effect_aborted = true
+        return
+    }
     let .Promise(id) = vm.objs[promise.id].kind else { return }
     vm.promises.cells[id].handled = true
     if vm.promises.cells[id].told { vm.add_rejection(promise) }
@@ -241,6 +259,7 @@ pub fn promise_then(mut p: page.Page, promise: Object, on_ok: Value, on_error: V
 
 /// `await v`: once `v` is settled, `resume_waiter` goes on with the suspended call `waiter`.
 pub fn wait_for(mut p: page.Page, v: Value, waiter: Object) fails { Throw } {
+    if p.vm.exec.side_effect_free { fail abort_side_effect(mut p) }
     if !v.is_obj() {
         p.vm.jobs.push_back(.React { reaction: .Resume(waiter), value: v, threw: false })
         return

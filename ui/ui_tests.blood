@@ -2736,7 +2736,7 @@ priv fn devtools_told(news: [str], keys: [str] = [], extra_answers: [(str, str)]
     let (asked, loaded, wrong): (Vec<str>, Vec<str>, str) = ([], [], "")
     let view = page.View { width: wide, height: high, scale: 1.0, dark: false, reduced_motion: false, touch: false }
     let manifest = "{\"protoVer\":1,\"domains\":[[\"core\",1],[\"dom\",1],[\"styles\",1],[\"console\",1],[\"network\",1]],\"isPrivate\":false,\"panels\":[{\"id\":\"elements\",\"title\":\"Elements\",\"slot\":\"main\",\"module\":\"elements\",\"order\":10,\"defaultVisible\":true,\"shortcut\":\"Ctrl+Shift+C\"},{\"id\":\"console\",\"title\":\"Console\",\"slot\":\"main\",\"module\":\"console\",\"order\":20,\"defaultVisible\":true,\"shortcut\":\"Ctrl+Shift+J\"},{\"id\":\"network\",\"title\":\"Network\",\"slot\":\"main\",\"module\":\"network\",\"order\":30,\"defaultVisible\":true,\"shortcut\":\"\"},{\"id\":\"drawer-console\",\"title\":\"Console\",\"slot\":\"drawer\",\"module\":\"console\",\"order\":10,\"defaultVisible\":true,\"shortcut\":\"Escape\"}]}"
-    let prefs = "{\"dock\":\"right\",\"lastDocked\":\"right\",\"rightWidth\":420,\"leftWidth\":420,\"bottomHeight\":280,\"undockedWidth\":960,\"undockedHeight\":680,\"drawerOpen\":false,\"drawerPanel\":\"drawer-console\",\"drawerSize\":220,\"drawerOrient\":\"horizontal\",\"panelOrder\":[],\"theme\":\"system\",\"zoom\":1,\"tabSize\":2,\"wordWrap\":false,\"preserveConsole\":false,\"preserveNetwork\":false,\"shortcutPreset\":\"default\",\"customShortcuts\":{},\"ignorePatterns\":[],\"ignoreThirdParty\":false,\"ignoreAnonymous\":false,\"allowPasting\":false}"
+    let prefs = "{\"dock\":\"right\",\"lastDocked\":\"right\",\"rightWidth\":420,\"leftWidth\":420,\"bottomHeight\":280,\"undockedWidth\":960,\"undockedHeight\":680,\"drawerOpen\":false,\"drawerPanel\":\"drawer-console\",\"drawerSize\":220,\"drawerOrient\":\"horizontal\",\"panelOrder\":[],\"theme\":\"system\",\"zoom\":1,\"tabSize\":2,\"wordWrap\":false,\"preserveConsole\":false,\"preserveNetwork\":false,\"shortcutPreset\":\"default\",\"customShortcuts\":{},\"ignorePatterns\":[],\"ignoreThirdParty\":false,\"ignoreAnonymous\":false,\"allowPasting\":false,\"consoleHistory\":[],\"consoleCustomFormatters\":false,\"consoleEagerEval\":true,\"consoleUserActivation\":false,\"consoleLogXhr\":false,\"consoleHideNetwork\":false,\"consoleGroupSimilar\":true,\"consoleShowCors\":true}"
     p.hear(.Start { view, seed: [1, 2, 3], picture: .Frames, around: .None }, now)
     p.hear(.Open(page.Opening { url: "about:devtools", trusted: true, ..page.Opening.blank() }), now)
     p.hear(.Head(page.Head { id: 0, url: "about:devtools", redirected: false, status: 200, status_text: "", headers: [("content-type", "text/html;charset=utf-8")], visibility: .Basic }), now)
@@ -2777,12 +2777,14 @@ priv fn devtools_told(news: [str], keys: [str] = [], extra_answers: [(str, str)]
                             let part_name = if (try std.json.Value.parse(text)).ok() is .Some(v) && v.get_view("params") is .Some(ps) && ps.get_view("name") is .Some(nm) && nm.as_str() is .Some(s) { s.clone() } else { "" }
                             loaded.push(part_name.clone())
                             if odin.devtools.part_source(part_name) is .Some(src) {
-                                p.hear(.Told { id, text: "{\"result\":${quote(src)}}" }, now)
+                                p.hear(.Told { id, text: "{\"result\":${dt_quote(src)}}" }, now)
                             } else {
                                 p.hear(.Told { id, text: "{\"error\":\"unknown part\"}" }, now)
                             }
                         } else if extra_answers.find_index({ a => text.contains(a.0) }) is .Some(k) {
                             p.hear(.Told { id, text: "{\"result\":${extra_answers[k].1}}" }, now)
+                        } else if text.contains("\"tools.console.list\"") {
+                            p.hear(.Told { id, text: "{\"result\":{\"first\":0,\"since\":0,\"errors\":0,\"warnings\":0,\"issues\":0,\"all\":[],\"traces\":{}}}" }, now)
                         } else {
                             p.hear(.Told { id, text: "{\"result\":\"{}\"}" }, now)
                         }
@@ -2804,13 +2806,15 @@ test "about:devtools core stays under 35 KB JS, elements under 28 KB JS, lazy-lo
     assert odin.devtools.styles_js_len() > 0 && odin.devtools.styles_js_len() <= 32 * 1024
     assert odin.devtools.layout_js_len() > 0 && odin.devtools.layout_js_len() <= 12 * 1024
     assert odin.devtools.css_editors_js_len() > 0 && odin.devtools.css_editors_js_len() <= 28 * 1024
+    assert odin.devtools.console_js_len() > 0 && odin.devtools.console_js_len() <= 24 * 1024
+    assert odin.devtools.object_view_js_len() > 0 && odin.devtools.object_view_js_len() <= 10 * 1024
     // Attaching Elements loads `elements` and its `styles` sub-pane (NOT lazy `layout` or `css_editors`).
     let attach = "{\"name\":\"tools.attach\",\"data\":{\"tab\":4,\"panel\":\"elements\",\"dock\":\"right\"}}"
     let (_, loaded_el, wrong_el, _) = devtools_told([attach.clone()])
     assert wrong_el == "" && loaded_el == ["elements", "styles"] && !loaded_el.contains("layout") && !loaded_el.contains("css_editors")
-    // Pressing Esc opens the Split Console drawer and lazy-loads `console`.
+    // Pressing Esc opens the Split Console drawer and auto-loads `console` + shared `object_view`.
     let (_, loaded_con, wrong_con, _) = devtools_told([attach.clone()], ["Esc"])
-    assert wrong_con == "" && loaded_con == ["elements", "styles", "console"]
+    assert wrong_con == "" && loaded_con == ["elements", "styles", "console", "object_view"]
     // Pressing F1 opens Settings modal and lazy-loads `settings`.
     let (_, loaded_set, wrong_set, _) = devtools_told([attach.clone()], ["F1"])
     assert wrong_set == "" && loaded_set == ["elements", "styles", "settings"]
@@ -2900,6 +2904,216 @@ test "SPEC-03 Styles Pro, lazy Layout, and lazy CSS visual editors stay under pa
     assert odin.devtools.part_source("layout") is .Some(ly) && ly.contains("tools.layout.containers") && ly.contains("pin_ex") && ly.contains("grid_opts")
     assert odin.devtools.part_source("css_editors") is .Some(ce) && ce.contains("Color Picker") && ce.contains("Angle Clock") && ce.contains("Box Shadow") && ce.contains("Cubic Bezier") && ce.contains("position-area")
     assert odin.devtools.part_source("styles") is .Some(st) && st.contains("emulate_quick") && st.contains("keep_inspector") && st.contains("image_preview") && st.contains("set_box_side") && st.contains("loadPart('layout')") && st.contains("loadPart('css_editors')")
+}
+
+priv fn dt_quote(text: str) -> str { std.json.Value.Str(text.clone()).encode() }
+
+/// Runs standalone `about:devtools` with an optional custom prefs JSON, probe script triggered on
+/// `{"name":"probe","data":null}`, and optional visibility flips (`shown` toggles).
+priv fn devtools_console_probe(news: [str], extra_answers: [(str, str)] = [], prefs_json: str = "", probe_js: str = "", wait_ms: f64 = 250.0, hide_after_step: u64 = 999) -> (Vec<str>, Vec<str>, str, str, str) {
+    let (p, now): (page.Page, f64) = (page.Page.new(), 1.0e12)
+    let (asked, loaded, wrong, probed): (Vec<str>, Vec<str>, str, str) = ([], [], "", "")
+    let view = page.View { width: 1100.0, height: 700.0, scale: 1.0, dark: false, reduced_motion: false, touch: false }
+    let manifest = r#"{"protoVer":1,"domains":[["core",1],["dom",1],["styles",1],["console",1],["network",1]],"isPrivate":false,"panels":[{"id":"elements","title":"Elements","slot":"main","module":"elements","order":10,"defaultVisible":true,"shortcut":"Ctrl+Shift+C"},{"id":"console","title":"Console","slot":"main","module":"console","order":20,"defaultVisible":true,"shortcut":"Ctrl+Shift+J"},{"id":"network","title":"Network","slot":"main","module":"network","order":30,"defaultVisible":true,"shortcut":""},{"id":"drawer-console","title":"Console","slot":"drawer","module":"console","order":10,"defaultVisible":true,"shortcut":"Escape"}]}"#
+    let prefs = if prefs_json != "" { prefs_json } else {
+        r#"{"dock":"right","lastDocked":"right","rightWidth":540,"leftWidth":540,"bottomHeight":280,"undockedWidth":960,"undockedHeight":680,"drawerOpen":false,"drawerPanel":"drawer-console","drawerSize":220,"drawerOrient":"horizontal","panelOrder":[],"theme":"system","zoom":1,"tabSize":2,"wordWrap":false,"preserveConsole":false,"preserveNetwork":false,"shortcutPreset":"default","customShortcuts":{},"ignorePatterns":[],"ignoreThirdParty":false,"ignoreAnonymous":false,"allowPasting":false,"consoleHistory":[],"consoleCustomFormatters":false,"consoleEagerEval":true,"consoleUserActivation":false,"consoleLogXhr":false,"consoleHideNetwork":false,"consoleGroupSimilar":true,"consoleShowCors":true}"#
+    }
+    let html = if probe_js == "" { odin.devtools.CORE_HTML } else {
+        odin.devtools.CORE_HTML.replace("ready.then(() => rpc('tools.core.ready')", "odin.on('probe', async () => { try { $probe_js } catch (e) { odin.run('probe.out', { err: e.message }) } }); ready.then(() => rpc('tools.core.ready')")
+    }
+    p.hear(.Start { view, seed: [1, 2, 3], picture: .Frames, around: .None }, now)
+    p.hear(.Open(page.Opening { url: "about:devtools", trusted: true, ..page.Opening.blank() }), now)
+    p.hear(.Head(page.Head { id: 0, url: "about:devtools", redirected: false, status: 200, status_text: "", headers: [("content-type", "text/html;charset=utf-8")], visibility: .Basic }), now)
+    p.hear(.Body { id: 0, data: std.bytes.of_str(html), done: true }, now)
+    p.hear(.Shown(true), now)
+    p.hear(.Focused(true), now)
+    let steps = 1 + news.len()
+    for i in 0..steps {
+        if i == hide_after_step {
+            p.hear(.Shown(false), now)
+            p.hear(.Focused(false), now)
+        }
+        if i > 0 { p.hear(.Told { id: 0, text: news[i - 1].clone() }, now) }
+        let end = now + wait_ms
+        while now < end {
+            let status = p.work(now)
+            let is_calm = p.out.is_empty()
+            for m in std.mem.take(mut p.out) {
+                match m {
+                    .Console(c) => if c.level is .Error { wrong.push("${c.text}\n") }
+                    .Ask { id, text } => {
+                        asked.push(text.clone())
+                        if text.contains("\"probe.out\"") { probed.push(text.clone()); p.hear(.Told { id, text: "{\"result\":true}" }, now) }
+                        else if text.contains("\"tools.core.manifest\"") { p.hear(.Told { id, text: "{\"result\":$manifest}" }, now) }
+                        else if text.contains("\"tools.core.prefs_get\"") { p.hear(.Told { id, text: "{\"result\":$prefs}" }, now) }
+                        else if text.contains("\"tools.core.prefs_set\"") {
+                            p.hear(.Told { id, text: "{\"result\":$prefs}" }, now)
+                        } else if text.contains("\"tools.core.counters\"") { p.hear(.Told { id, text: "{\"result\":{\"errors\":0,\"warnings\":0,\"issues\":0}}" }, now) }
+                        else if text.contains("\"tools.core.overrides\"") { p.hear(.Told { id, text: "{\"result\":[]}" }, now) }
+                        else if text.contains("\"tools.core.targets\"") { p.hear(.Told { id, text: "{\"result\":[{\"id\":\"top\",\"kind\":\"page\",\"label\":\"Top\",\"url\":\"https://a.example/\",\"origin\":\"https://a.example\",\"page\":1,\"frame\":\"\"},{\"id\":\"sw:1\",\"kind\":\"service_worker\",\"label\":\"SW\",\"url\":\"https://a.example/sw.js\",\"origin\":\"https://a.example\",\"page\":2,\"frame\":\"\"}]}" }, now) }
+                        else if text.contains("\"tools.core.part\"") {
+                            let part_name = if (try std.json.Value.parse(text)).ok() is .Some(v) && v.get_view("params") is .Some(ps) && ps.get_view("name") is .Some(nm) && nm.as_str() is .Some(s) { s.clone() } else { "" }
+                            loaded.push(part_name.clone())
+                            if odin.devtools.part_source(part_name) is .Some(src) {
+                                p.hear(.Told { id, text: "{\"result\":${dt_quote(src)}}" }, now)
+                            } else {
+                                p.hear(.Told { id, text: "{\"error\":\"unknown part\"}" }, now)
+                            }
+                        } else if extra_answers.find_index({ a => text.contains(a.0) }) is .Some(k) {
+                            p.hear(.Told { id, text: "{\"result\":${extra_answers[k].1}}" }, now)
+                        } else if text.contains("\"tools.console.list\"") {
+                            p.hear(.Told { id, text: "{\"result\":{\"first\":0,\"since\":0,\"errors\":0,\"warnings\":0,\"issues\":0,\"all\":[],\"traces\":{}}}" }, now)
+                        } else {
+                            p.hear(.Told { id, text: "{\"result\":\"{}\"}" }, now)
+                        }
+                    }
+                    .Font { id, .. } => p.hear(.Font { id, data: [], like: .None, lacks: .None }, now)
+                    _ => {}
+                }
+            }
+            now = if status is .Idle(at) && is_calm { std.num.clamp(at ?? end, now + 0.05, now.max(end) + 0.05) } else { now + 0.05 }
+        }
+    }
+    let shows = if (try p.css.select(mut p.dom, dom.DOCUMENT, "body", true)).ok() is .Some(body) && !body.is_empty() { web.text_to_read(mut p, body[0]) } else { "" }
+    (asked, loaded, wrong, shows, probed)
+}
+
+test "SPEC-04 Console Pro budgets and embedded JS sink hygiene hold for console and object_view" {
+    assert odin.devtools.console_js_len() > 0 && odin.devtools.console_js_len() <= 24 * 1024
+    assert odin.devtools.object_view_js_len() > 0 && odin.devtools.object_view_js_len() <= 10 * 1024
+    assert odin.devtools.core_js_len() > 0 && odin.devtools.core_js_len() <= 35 * 1024
+    for name in ["console", "object_view"] {
+        assert odin.devtools.part_source(name) is .Some(src)
+        assert !src.contains("innerHTML") && !src.contains("outerHTML") && !src.contains("insertAdjacentHTML")
+        assert !src.contains("document.write(") && !src.contains(".cssText") && !src.contains("insertRule") && !src.contains("new Function")
+        assert !src.contains("eval(")
+    }
+    assert odin.devtools.part_source("console") is .Some(cs) && cs.contains("loadPart('object_view')") && cs.contains("allow pasting") && cs.contains("tools.console.eager") && cs.contains("tools.console.complete") && cs.contains("tools.console.live")
+    assert odin.devtools.part_source("object_view") is .Some(ov) && ov.contains("tools.console.getter") && ov.contains("tools.console.formatter_body") && ov.contains("tools.console.store_global") && ov.contains("tools.console.copy_value")
+}
+
+test "SPEC-04 Console Pro renders groups, sortable table, safe %c styles, source-mapped stacks with ignore folding, memory badge, custom formatter body, lazy getter, and DOM hover" {
+    let custom_prefs = r#"{"dock":"right","lastDocked":"right","rightWidth":540,"leftWidth":540,"bottomHeight":280,"undockedWidth":960,"undockedHeight":680,"drawerOpen":false,"drawerPanel":"drawer-console","drawerSize":220,"drawerOrient":"horizontal","panelOrder":[],"theme":"system","zoom":1,"tabSize":2,"wordWrap":false,"preserveConsole":false,"preserveNetwork":false,"shortcutPreset":"default","customShortcuts":{},"ignorePatterns":["vendor"],"ignoreThirdParty":false,"ignoreAnonymous":false,"allowPasting":false,"consoleHistory":[],"consoleCustomFormatters":true,"consoleEagerEval":true,"consoleUserActivation":false,"consoleLogXhr":false,"consoleHideNetwork":false,"consoleGroupSimilar":true,"consoleShowCors":true}"#
+    let list_reply = r##"{"first":0,"since":0,"errors":1,"warnings":0,"issues":0,"traces":{"https://a.example/bundle.js:1:10":"https://a.example/src/app.ts:42:7"},"all":[{"level":"log","text":"OpenGrp","url":"https://a.example/app.js","line":1,"column":1,"source":"console","isCors":false,"contextPage":1,"rich":{"kind":"group","depth":0,"parts":[{"t":"OpenGrp"}]}},{"level":"log","text":"ClosedGrp","url":"https://a.example/app.js","line":2,"column":1,"source":"console","isCors":false,"contextPage":1,"rich":{"kind":"groupCollapsed","depth":1,"parts":[{"t":"ClosedGrp"}]}},{"level":"log","text":"HiddenChild","url":"https://a.example/app.js","line":3,"column":1,"source":"console","isCors":false,"contextPage":1},{"level":"log","text":"","url":"","line":0,"column":0,"source":"console","isCors":false,"contextPage":1,"rich":{"kind":"groupEnd","depth":1}},{"level":"log","text":"","url":"","line":0,"column":0,"source":"console","isCors":false,"contextPage":1,"rich":{"kind":"groupEnd","depth":0}},{"level":"log","text":"table","url":"https://a.example/app.js","line":4,"column":1,"source":"console","isCors":false,"contextPage":1,"rich":{"kind":"table","depth":0,"parts":[],"table":{"cols":["(index)","Name","Score"],"rows":[[{"v":{"kind":"text","text":"0"}},{"v":{"kind":"text","text":"Zoe"}},{"v":{"kind":"number","text":"10"}}],[{"v":{"kind":"text","text":"1"}},{"v":{"kind":"text","text":"Ada"}},{"v":{"kind":"number","text":"20"}}]]}}},{"level":"log","text":"Styled","url":"https://a.example/app.js","line":5,"column":1,"source":"console","isCors":false,"contextPage":1,"rich":{"kind":"plain","depth":0,"parts":[{"t":"Styled","s":"color:red;background-color:#222;position:fixed;background-image:url(x);font-size:9999px"}]}},{"level":"error","text":"Boom","url":"https://a.example/bundle.js","line":1,"column":10,"source":"javascript","isCors":false,"contextPage":1,"rich":{"kind":"error","depth":0,"parts":[{"t":"Boom"}],"frames":[{"fn":"run","url":"https://a.example/bundle.js","line":1,"col":10},{"fn":"lib","url":"https://a.example/vendor/lib.js","line":5,"col":2}]}},{"level":"log","text":"mem","url":"https://a.example/app.js","line":6,"column":1,"source":"console","isCors":false,"contextPage":1,"rich":{"kind":"plain","depth":0,"parts":[{"v":{"kind":"object","text":"ArrayBuffer(16)","object":1,"memory":true,"byteLength":16}},{"t":" "},{"v":{"kind":"object","text":"MyFmt","object":2,"fmt":{"header":["div",{"style":"color:green"},"FmtHead"],"hasBody":true}}},{"t":" "},{"v":{"kind":"node","text":"div#box","object":3,"node":"2.0"}}]}}]}"##
+    let inside_reply = dt_quote(r#"{"rows":[["secret",null,false,true,false,false,"secret"]],"more":0}"#)
+    let getter_reply = dt_quote(r#"{"threw":false,"value":{"kind":"number","text":"99"}}"#)
+    let body_reply = dt_quote(r#"{"ok":true,"body":["span",{},"FmtBodyText"]}"#)
+    let store_reply = dt_quote(r#"{"ok":true,"name":"temp1","text":"ArrayBuffer(16)"}"#)
+    let probe = r#"
+const st = [...document.querySelectorAll('.con-r span')].find(x => x.textContent === 'Styled')
+const stCss = st ? (st.getAttribute('style') || '') : ''
+const th = [...document.querySelectorAll('.con-t th')].find(x => x.textContent.startsWith('Name'))
+if (th) th.click()
+const firstNameAfterSort = document.querySelector('.con-t tbody tr td:nth-child(2)')?.textContent || ''
+const frameBtn = [...document.querySelectorAll('.con-r .opens')].find(x => x.textContent.includes('2 frames'))
+if (frameBtn) frameBtn.click()
+const igBtn = document.querySelector('.con-ig')?.textContent || ''
+const memOp = [...document.querySelectorAll('.con-r .opens')].find(x => x.textContent.includes('[Memory'))
+if (memOp) { memOp.click(); await new Promise(r => setTimeout(r, 40)) }
+const getBtn = document.querySelector('.ov-get')
+if (getBtn) { getBtn.click(); await new Promise(r => setTimeout(r, 40)) }
+const fmtOp = [...document.querySelectorAll('.ov-fmt .opens')].find(x => x.textContent.includes('FmtHead'))
+if (fmtOp) { fmtOp.click(); await new Promise(r => setTimeout(r, 40)) }
+const nodeBtn = document.querySelector('.v-node')
+if (nodeBtn) nodeBtn.dispatchEvent(new Event('pointerenter'))
+const ovMem = document.querySelector('.ov-mem')
+if (ovMem) ovMem.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 }))
+const storeBtn = [...document.querySelectorAll('#menu button')].find(x => x.textContent.includes('Store as global'))
+if (storeBtn) { storeBtn.click(); await new Promise(r => setTimeout(r, 40)) }
+odin.run('probe.out', { stCss, firstNameAfterSort, igBtn, bodyHas: document.body.textContent.includes('FmtBodyText'), getterHas: document.body.textContent.includes('99') })
+"#
+    let attach = r#"{"name":"tools.attach","data":{"tab":4,"panel":"console","dock":"right"}}"#
+    let (asked, loaded, wrong, shows, probed) = devtools_console_probe(
+        [attach, r#"{"name":"probe","data":null}"#],
+        [
+            ("\"tools.console.list\"", list_reply),
+            ("\"tools.console.inside\"", inside_reply),
+            ("\"tools.console.getter\"", getter_reply),
+            ("\"tools.console.formatter_body\"", body_reply),
+            ("\"tools.console.store_global\"", store_reply),
+            ("\"tools.overlay.hover\"", dt_quote("{}")),
+        ],
+        custom_prefs,
+        probe,
+        350.0,
+    )
+    assert wrong == "" && loaded.contains("console") && loaded.contains("object_view")
+    assert shows.contains("OpenGrp") && shows.contains("ClosedGrp") && !shows.contains("HiddenChild")
+    assert shows.contains("app.ts:42") && shows.contains("[Memory · 16 B]") && shows.contains("FmtHead") && shows.contains("FmtBodyText") && shows.contains("99") && shows.contains("temp1")
+    assert probed.contains("firstNameAfterSort\":\"\\\"Ada\\\"\"") || probed.contains("\"firstNameAfterSort\":\"Ada\"")
+    assert probed.contains("Show 1 ignore-listed frame") && probed.contains("\"bodyHas\":true") && probed.contains("\"getterHas\":true")
+    assert probed.contains("color") && !probed.contains("position") && !probed.contains("url(") && !probed.contains("9999px")
+    assert asked.any({ x => x.contains("\"tools.console.getter\"") })
+    assert asked.any({ x => x.contains("\"tools.console.formatter_body\"") })
+    assert asked.any({ x => x.contains("\"tools.console.store_global\"") })
+    assert asked.any({ x => x.contains("\"tools.overlay.hover\"") })
+}
+
+test "SPEC-04 Console Pro supports Self-XSS paste guard, sidebar counts, structured filters, Live Expressions pausing when hidden, eager preview, and autocomplete popup" {
+    let list_reply = r#"{"first":0,"since":0,"errors":1,"warnings":0,"issues":0,"traces":{},"all":[{"level":"error","text":"AlphaErr","url":"https://a.example/app.js","line":1,"column":1,"source":"network","isCors":false,"contextPage":1},{"level":"info","text":"BetaInfo","url":"https://a.example/other.js","line":2,"column":1,"source":"console","isCors":false,"contextPage":2},{"level":"warning","text":"GammaWarn","url":"https://a.example/app.js","line":3,"column":1,"source":"console","isCors":false,"contextPage":1}]}"#
+    let eager_reply = dt_quote(r#"{"ok":true,"value":{"kind":"number","text":"42"}}"#)
+    let complete_reply = dt_quote(r#"{"from":0,"items":["document","decodeURI"]}"#)
+    let live_reply = dt_quote(r#"{"ok":true,"threw":false,"value":{"kind":"text","text":"LiveTitle"}}"#)
+    let probe = r#"
+const sideBtn = document.querySelector('[aria-label="Toggle sidebar"]')
+if (sideBtn) sideBtn.click()
+const sideTxt = document.querySelector('.con-s')?.textContent || ''
+const flt = document.querySelector('[aria-label="Filter console"]')
+const runFlt = v => { flt.value = v; flt.dispatchEvent(new Event('input')); return document.querySelector('.con-l')?.textContent || '' }
+const reHit = runFlt('/^gamma/i')
+const negHit = runFlt('-AlphaErr -GammaWarn')
+const srcHit = runFlt('source:network')
+const urlHit = runFlt('url:other.js')
+const ctxHit = runFlt('context:2')
+runFlt('')
+const ta = document.querySelector('[aria-label="JavaScript REPL"]')
+let blocked = false
+const pe = new Event('paste', { bubbles: true, cancelable: true })
+Object.defineProperty(pe, 'clipboardData', { value: { getData: () => 'fetch("/x");\nwindow.y=1' } })
+ta.dispatchEvent(pe); blocked = pe.defaultPrevented
+const warnVisible = !document.querySelector('.con-wn')?.hidden
+ta.value = 'allow pasting'
+ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+await new Promise(r => setTimeout(r, 40))
+ta.value = 'doc'
+ta.selectionStart = 3; ta.selectionEnd = 3
+ta.dispatchEvent(new Event('input'))
+await new Promise(r => setTimeout(r, 140))
+const eagerTxt = document.querySelector('.con-eg')?.textContent || ''
+const acCount = document.querySelectorAll('.con-ac button').length
+const liveBtn = document.querySelector('[aria-label="Create live expression"]')
+if (liveBtn) liveBtn.click()
+const linp = document.querySelector('[aria-label="Live expression"]')
+if (linp) { linp.value = 'document.title'; linp.dispatchEvent(new Event('change')) }
+await new Promise(r => setTimeout(r, 80))
+odin.run('probe.out', { sideHas: sideTxt.includes('All messages') && sideTxt.includes('app.js'), reHit: reHit.includes('GammaWarn') && !reHit.includes('AlphaErr'), negHit: negHit.includes('BetaInfo') && !negHit.includes('AlphaErr'), srcHit: srcHit.includes('AlphaErr') && !srcHit.includes('BetaInfo'), urlHit: urlHit.includes('BetaInfo') && !urlHit.includes('GammaWarn'), ctxHit: ctxHit.includes('BetaInfo') && !ctxHit.includes('AlphaErr'), blocked, warnVisible, eagerTxt, acCount })
+"#
+    let attach = r#"{"name":"tools.attach","data":{"tab":4,"panel":"console","dock":"right"}}"#
+    let (asked, _, wrong, shows, probed) = devtools_console_probe(
+        [attach, r#"{"name":"probe","data":null}"#, r#"{"name":"tools.dirty","data":{"tab":4,"bits":0}}"#],
+        [
+            ("\"tools.console.list\"", list_reply),
+            ("\"tools.console.eager\"", eager_reply),
+            ("\"tools.console.complete\"", complete_reply),
+            ("\"tools.console.live\"", live_reply),
+        ],
+        "",
+        probe,
+        350.0,
+        3,
+    )
+    assert wrong == ""
+    assert probed.contains("\"sideHas\":true") && probed.contains("\"reHit\":true") && probed.contains("\"negHit\":true")
+    assert probed.contains("\"srcHit\":true") && probed.contains("\"urlHit\":true") && probed.contains("\"ctxHit\":true")
+    assert probed.contains("\"blocked\":true") && probed.contains("\"warnVisible\":true")
+    assert probed.contains("42") && probed.contains("\"acCount\":2")
+    assert shows.contains("LiveTitle")
+    assert asked.any({ x => x.contains("\"allowPasting\":true") })
+    assert asked.any({ x => x.contains("\"tools.console.eager\"") })
+    assert asked.any({ x => x.contains("\"tools.console.complete\"") })
+    assert asked.any({ x => x.contains("\"tools.console.live\"") })
+    let live_asks = [x.clone() for x in asked if x.contains("\"tools.console.live\"")]
+    assert live_asks.len() >= 1 && live_asks.len() <= 2
 }
 
 test "an agent comes in by a click on the question, but not by one that came for something else, and nobody loses the keyboard" {

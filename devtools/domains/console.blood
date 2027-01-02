@@ -1,0 +1,316 @@
+/// Browser-side Console Pro domain: `Enter`/`ConsoleConfig` sync, 3k-ring projection with
+/// `Tab.traces` source-map merging, optional XHR/fetch logging, `copy()` REPL action handling,
+/// and all `tools.console.*` RPC routes.
+namespace odin
+
+const MAX_RICH_BYTES: u64 = 65_536
+const MAX_FORMATTER_CFG_BYTES: u64 = 65_536
+
+/// Returns cached `console_custom_formatters` (always `false` in Private mode) without FS access.
+priv fn Browser.cached_custom_formatters(b: Browser) -> bool {
+    if b.is_private() { return false }
+    if b.devtools_prefs_cache is .Some(p) { p.console_custom_formatters } else { false }
+}
+
+/// Whether `page_num` is a real tab/frame/worker eligible for Console Pro hooks (never plugin/interface/tools/stranger/panel).
+fn Browser.is_console_eligible(b: Browser, page_num: u32) -> bool {
+    if page_num == 0 { return false }
+    if b.stranger(page_num).is_some() || b.panel(page_num).is_some() { return false }
+    let i = b.page(page_num) ?? return false
+    if !b.pages[i].is_open { return false }
+    match b.pages[i].role {
+        .Tab(_) | .Child(_) | .Service(_) => true
+        .Spare | .Interface(_) | .Tools(_) | .Plugin | .Nobody | .Leaving | .Resting(_) => false
+    }
+}
+
+/// Sends `ToolsAsk.Enter` to an eligible open page or worker.
+fn Browser.send_tools_enter(mut b: Browser, page_num: u32) {
+    if !b.is_console_eligible(page_num) { return }
+    let custom_formatters = b.cached_custom_formatters()
+    if b.page(page_num) is .Some(i) {
+        b.pages[i].send(.Tools { id: 0, ask: .Enter { custom_formatters } })
+    }
+}
+
+/// Whether any open-DevTools tab shares a SharedWorker circle.
+fn Browser.circle_has_tools(b: Browser, circle: str, ignore_tab: u32 = 0) -> bool {
+    if circle == "" { return false }
+    for idx in 0..b.tabs.len() {
+        if !b.tabs[idx].has_tools || b.tabs[idx].id == ignore_tab { continue }
+        if b.circle(b.tabs[idx].live) == circle { return true }
+    }
+    false
+}
+
+/// Whether any open-DevTools tab shares a ServiceWorker storage partition.
+fn Browser.storage_has_tools(b: Browser, owner: str, ignore_tab: u32 = 0) -> bool {
+    if owner == "" { return false }
+    for idx in 0..b.tabs.len() {
+        if !b.tabs[idx].has_tools || b.tabs[idx].id == ignore_tab { continue }
+        if b.page(b.tabs[idx].live) is .Some(ti) && b.pages[ti].storage == owner { return true }
+    }
+    false
+}
+
+/// Collects all eligible pages, iframes, DedicatedWorkers, SharedWorkers, and ServiceWorkers for tab `t`.
+fn Browser.console_pages_for_tab(b: Browser, t: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let seen: Set<u32> = Set.new()
+    let live = b.tabs[t].live
+    if live != 0 {
+        for n in b.all_in(live) {
+            if b.is_console_eligible(n) && seen.insert(n) { out.push(n) }
+        }
+        let circle = b.circle(live)
+        if circle != "" {
+            for w in b.shared {
+                if w.circle == circle && b.is_console_eligible(w.page) && seen.insert(w.page) { out.push(w.page) }
+            }
+        }
+        let owner = if b.page(live) is .Some(ti) { b.pages[ti].storage.clone() } else { "" }
+        if owner != "" {
+            for p in b.pages {
+                if p.role is .Service(_) && p.storage == owner && b.is_console_eligible(p.number) && seen.insert(p.number) {
+                    out.push(p.number)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Pushes updated `ConsoleConfig` to every eligible target attached to open-DevTools tabs.
+fn Browser.sync_console_config(mut b: Browser) {
+    let custom_formatters = b.cached_custom_formatters()
+    let seen: Set<u32> = Set.new()
+    let targets: Vec<u32> = []
+    for t in 0..b.tabs.len() {
+        if !b.tabs[t].has_tools { continue }
+        for n in b.console_pages_for_tab(t) {
+            if seen.insert(n) { targets.push(n) }
+        }
+    }
+    for n in targets {
+        if b.page(n) is .Some(i) {
+            b.pages[i].send(.Tools { id: 0, ask: .ConsoleConfig { custom_formatters } })
+        }
+    }
+}
+
+priv fn console_source_name(s: page.ConsoleSource) -> str {
+    match s {
+        .Console => "console"
+        .Javascript => "javascript"
+        .Network => "network"
+        .Security => "security"
+        .Violation => "violation"
+        .Other => "other"
+    }
+}
+
+/// Projects `t.log[from..]` with rich Console Pro metadata and live `t.traces` source-map entries.
+fn Tab.console_data_pro(t: Tab, from: u64) -> str {
+    let at = from.saturating_sub(t.log_gone)
+    let out: Vec<str> = []
+    if at < t.log.len() {
+        for m in t.log[at..] {
+            let level = match m.level { .Debug => "debug", .Log => "log", .Info => "info", .Warning => "warning", .Error => "error" }
+            let text = if m.calls == "" { m.text.clone() } else { "${m.text}\n${m.calls}" }
+            let rich_part = if m.rich != "" && m.rich.len() <= MAX_RICH_BYTES && (try std.json.Value.parse(m.rich)).is_ok() {
+                ",\"rich\":${m.rich}"
+            } else { "" }
+            out.push("{\"level\":\"$level\",\"text\":${in_quotes(text)},\"url\":${in_quotes(m.url)},\"line\":${m.line},\"column\":${m.column},\"source\":\"${console_source_name(m.source)}\",\"isCors\":${m.is_cors},\"contextPage\":${m.context_page}$rich_part}")
+        }
+    }
+    let trace_items: Vec<str> = []
+    t.traces.for_each { k, v =>
+        trace_items.push("${in_quotes(k)}:${in_quotes(v)}")
+    }
+    "{\"first\":${t.log_gone + at},\"since\":${t.log_since},\"errors\":${t.tools_errors},\"warnings\":${t.tools_warnings},\"issues\":${t.tools_issues},\"all\":[${std.text.join(out, ",")}],\"traces\":{${std.text.join(trace_items, ",")}}}"
+}
+
+/// Logs XHR/fetch completion or failure when `console_log_xhr` is enabled while DevTools is open.
+fn Browser.log_xhr_console(mut b: Browser, t: u64, s: net.Sighting) {
+    if !b.tabs[t].has_tools || !(s.wish.purpose is .Fetch) { return }
+    let log_on = if b.devtools_prefs_cache is .Some(cp) { cp.console_log_xhr } else { false }
+    if !log_on { return }
+    let kind = if s.wish.is_xhr { "XHR" } else { "Fetch" }
+    let url_shown = cut(s.wish.url, 500)
+    match s.what {
+        .Ended(told) => {
+            let level = if told.status >= 400 { page.Level.Error } else { page.Level.Info }
+            let msg = page.Message {
+                level,
+                text: "$kind finished loading: ${s.wish.method} \"$url_shown\" (${told.status})",
+                url: cut(s.wish.url, MAX_TITLE),
+                line: 0,
+                column: 0,
+                source: .Network,
+                is_cors: false,
+                context_page: s.page,
+            }
+            if level is .Error { b.tabs[t].tools_errors = b.tabs[t].tools_errors.saturating_add(1) }
+            b.tabs[t].say(move msg)
+            b.stir_bits(t, page.DIRTY_CONSOLE)
+        }
+        .Failed(why) => {
+            let is_cors = why.starts_with("CORS:")
+            let msg = page.Message {
+                level: .Error,
+                text: "$kind failed loading: ${s.wish.method} \"$url_shown\": ${cut(why, 300)}",
+                url: cut(s.wish.url, MAX_TITLE),
+                line: 0,
+                column: 0,
+                source: .Network,
+                is_cors,
+                context_page: s.page,
+            }
+            b.tabs[t].tools_errors = b.tabs[t].tools_errors.saturating_add(1)
+            b.tabs[t].say(move msg)
+            b.stir_bits(t, page.DIRTY_CONSOLE)
+        }
+        _ => {}
+    }
+}
+
+priv fn check_script_len(s: str) -> str fails { Wrong } {
+    if s.len() > MAX_DOM_EDIT_BYTES { fail Wrong { why: "Console script exceeds 1 MiB" } }
+    s.clone()
+}
+
+/// Dispatches all `tools.console.*` RPCs. Returns `false` if `name` belongs to another domain.
+fn Browser.ask_console_rpc(mut b: Browser, run: u32, window: u32, name: str, p: Params) -> bool needs { Machine } fails { Wrong } {
+    if !name.starts_with("tools.console.") { return false }
+    match name {
+        "tools.console.list" => {
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            b.tabs[t].tools_awaits |= page.DIRTY_CONSOLE
+            b.told(run, "{\"result\":${b.tabs[t].console_data_pro(p.long("from"))}}")
+            return true
+        }
+        "tools.console.clear" => {
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            b.tabs[t].log_since = b.tabs[t].log_gone + b.tabs[t].log.len()
+            b.tabs[t].tools_errors = 0
+            b.tabs[t].tools_warnings = 0
+            b.told(run, "{\"result\":{\"ok\":true}}")
+            return true
+        }
+        "tools.console.eval" => {
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            let number = b.resolve_tools_target(t, p.text("target") ?? "", p.text("frame") ?? "")
+            let i = b.page(number) ?? fail Wrong { why: "This page is gone" }
+            let script = check_script_len(p.text("script") ?? "")?
+            let user_activation = if p.all.get_view("userActivation").is_some() { p.flag("userActivation") } else { true }
+            if user_activation { b.pages[i].touched = std.sys.Clock.now() }
+            b.tools_asked.push(ToolsQuestion { id: run, page: number, is_eval: true })
+            b.pages[i].send(.Tools { id: run, ask: .RunOpts { source: script, user_activation } })
+            return true
+        }
+        "tools.console.eager" => {
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            let number = b.resolve_tools_target(t, p.text("target") ?? "", p.text("frame") ?? "")
+            let i = b.page(number) ?? fail Wrong { why: "This page is gone" }
+            let source = check_script_len(p.text("source") ?? "")?
+            b.tools_asked.push(ToolsQuestion { id: run, page: number })
+            b.pages[i].send(.Tools { id: run, ask: .EvalSpeculative { source } })
+            return true
+        }
+        "tools.console.live" => {
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            let number = b.resolve_tools_target(t, p.text("target") ?? "", p.text("frame") ?? "")
+            let i = b.page(number) ?? fail Wrong { why: "This page is gone" }
+            let source = check_script_len(p.text("source") ?? "")?
+            b.tools_asked.push(ToolsQuestion { id: run, page: number })
+            b.pages[i].send(.Tools { id: run, ask: .EvalLive { source, allow_side_effects: p.flag("allowSideEffects") } })
+            return true
+        }
+        "tools.console.complete" => {
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            let number = b.resolve_tools_target(t, p.text("target") ?? "", p.text("frame") ?? "")
+            let i = b.page(number) ?? fail Wrong { why: "This page is gone" }
+            let source = check_script_len(p.text("source") ?? "")?
+            let cursor = std.num.min(p.count("cursor").to_u64(), source.len()).to_u32()
+            b.tools_asked.push(ToolsQuestion { id: run, page: number })
+            b.pages[i].send(.Tools { id: run, ask: .Complete { source, cursor } })
+            return true
+        }
+        "tools.console.inside" => {
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            let number = b.resolve_tools_target(t, p.text("target") ?? "", p.text("frame") ?? "")
+            let i = b.page(number) ?? fail Wrong { why: "This page is gone" }
+            b.tools_asked.push(ToolsQuestion { id: run, page: number })
+            b.pages[i].send(.Tools { id: run, ask: .Inside { object: p.count("object"), from: p.count("from") } })
+            return true
+        }
+        "tools.console.getter" => {
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            let number = b.resolve_tools_target(t, p.text("target") ?? "", p.text("frame") ?? "")
+            let i = b.page(number) ?? fail Wrong { why: "This page is gone" }
+            let key = p.text("key") ?? ""
+            if key.len() > MAX_CONSOLE_HISTORY_BYTES { fail Wrong { why: "Getter key exceeds 4 KiB" } }
+            b.tools_asked.push(ToolsQuestion { id: run, page: number })
+            b.pages[i].send(.Tools { id: run, ask: .InvokeGetter { object: p.count("object"), key, is_symbol: p.flag("isSymbol"), is_private: p.flag("isPrivate") } })
+            return true
+        }
+        "tools.console.formatter_body" => {
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            let number = b.resolve_tools_target(t, p.text("target") ?? "", p.text("frame") ?? "")
+            let i = b.page(number) ?? fail Wrong { why: "This page is gone" }
+            let config = p.text("config") ?? ""
+            if config.len() > MAX_FORMATTER_CFG_BYTES { fail Wrong { why: "Formatter config exceeds 64 KiB" } }
+            b.tools_asked.push(ToolsQuestion { id: run, page: number })
+            b.pages[i].send(.Tools { id: run, ask: .FormatterBody { object: p.count("object"), config } })
+            return true
+        }
+        "tools.console.store_global" => {
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            let number = b.resolve_tools_target(t, p.text("target") ?? "", p.text("frame") ?? "")
+            let i = b.page(number) ?? fail Wrong { why: "This page is gone" }
+            b.tools_asked.push(ToolsQuestion { id: run, page: number })
+            b.pages[i].send(.Tools { id: run, ask: .ConsoleStoreGlobal { object: p.count("object") } })
+            return true
+        }
+        "tools.console.copy_value" => {
+            let t = b.check_tools_tab(window, p.count("tab"))?
+            let number = b.resolve_tools_target(t, p.text("target") ?? "", p.text("frame") ?? "")
+            let i = b.page(number) ?? fail Wrong { why: "This page is gone" }
+            b.tools_asked.push(ToolsQuestion { id: run, page: number })
+            b.pages[i].send(.Tools { id: run, ask: .ConsoleCopyValue { object: p.count("object"), as_json: p.flag("asJson") } })
+            return true
+        }
+        "tools.console.history_push" => {
+            let _ = b.check_tools_tab(window, p.count("tab"))?
+            let entry = p.text("entry") ?? ""
+            if entry == "" || entry.len() > MAX_CONSOLE_HISTORY_BYTES {
+                fail Wrong { why: "History entry must be 1..=4096 bytes" }
+            }
+            if !b.is_private() {
+                let prefs = b.devtools_prefs()
+                let skip = !prefs.console_history.is_empty() && prefs.console_history[prefs.console_history.len() - 1] == entry
+                if !skip {
+                    prefs.console_history.push(entry)
+                    b.save_devtools_prefs(move prefs)
+                }
+            }
+            let count = if b.devtools_prefs_cache is .Some(cp) { cp.console_history.len() } else { 0u64 }
+            b.told(run, "{\"result\":{\"ok\":true,\"count\":$count}}")
+            return true
+        }
+        _ => fail Wrong { why: unknown(name) }
+    }
+}
+
+/// Intercepts DevTools-authorized `copy(x)` actions attached to direct REPL eval replies.
+fn Browser.maybe_run_console_action(mut b: Browser, text: str) {
+    if text == "" || text.len() > MAX_RPC_BYTES { return }
+    let .Ok(v) = try std.json.Value.parse(text) else { return }
+    let .Some(act) = v.get_view("action") else { return }
+    let .Some(kind) = act.get_view("kind") else { return }
+    if kind.as_str() != .Some("copy") { return }
+    let .Some(tv) = act.get_view("text") else { return }
+    let .Some(clip_text) = tv.as_str() else { return }
+    if clip_text.len() > MAX_DOM_EDIT_BYTES { return }
+    b.news.push(.Copy(page.Clip { text: clip_text.clone() }))
+}
