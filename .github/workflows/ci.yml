@@ -68,7 +68,7 @@ jobs:
           - name: engine-page-tests-b
             cmd: 'blood test $(git grep -l ''^test "'' -- engine/page | grep -E ''^engine/page/[^a-m/][^/]*_tests\.blood$'') --timeout 90'
           - name: engine-page-inline
-            cmd: 'blood test $(git grep -l ''^test "'' -- engine/page | grep -v ''^engine/page/devtools/'' | grep -vE ''^engine/page/[^/]*_tests\.blood$'') --timeout 90'
+            cmd: 'python3 -c ''import re, subprocess; q = chr(34); fs = [f for f in subprocess.check_output(["git", "grep", "-l", "^test " + q, "--", "engine/page"], text=True).splitlines() if not f.startswith("engine/page/devtools/") and not re.match(r"^engine/page/[^/]*_tests\.blood$", f)]; ts = [re.search(r"^namespace\s+(\S+)", t, re.M).group(1) + "." + n for f in fs for t in [open(f).read()] for n in re.findall("^test " + q + "([^" + q + "]+)" + q, t, re.M)]; assert ts; print("Running", len(ts), "inline tests across", len(fs), "files", flush=True); raise SystemExit(subprocess.call(["blood", "test", *ts, "--timeout", "90"]))'''
           - name: engine-page-lab
             cmd: 'blood test engine/page/lab_tests.blood --timeout 90'
           - name: engine-page-devtools
