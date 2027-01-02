@@ -37,11 +37,12 @@ jobs:
         with:
           persist-credentials: false
       - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup || true
           avail_mb=$(df -Pm /mnt | awk 'NR==2{print $4}')
-          free_mb=$((avail_mb - 2048))
+          free_mb=$((avail_mb - 8192))
           if [ "$free_mb" -ge 3072 ]; then
             swap_gb=$((free_mb / 1024))
-            [ "$swap_gb" -gt 20 ] && swap_gb=20
+            [ "$swap_gb" -gt 16 ] && swap_gb=16
             echo "Allocating ${swap_gb}G swapfile (${avail_mb}M available on /mnt)"
             sudo fallocate -l "${swap_gb}G" /mnt/room && sudo chmod 600 /mnt/room && sudo mkswap -q /mnt/room && sudo swapon /mnt/room && sudo sysctl -w vm.swappiness=10
           else
@@ -93,11 +94,12 @@ jobs:
           persist-credentials: false
       # The compiler and full page.Page tests can take more than the 16 GB of these machines at one moment.
       - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup || true
           avail_mb=$(df -Pm /mnt | awk 'NR==2{print $4}')
-          free_mb=$((avail_mb - 2048))
+          free_mb=$((avail_mb - 8192))
           if [ "$free_mb" -ge 3072 ]; then
             swap_gb=$((free_mb / 1024))
-            [ "$swap_gb" -gt 20 ] && swap_gb=20
+            [ "$swap_gb" -gt 16 ] && swap_gb=16
             echo "Allocating ${swap_gb}G swapfile (${avail_mb}M available on /mnt)"
             sudo fallocate -l "${swap_gb}G" /mnt/room && sudo chmod 600 /mnt/room && sudo mkswap -q /mnt/room && sudo swapon /mnt/room && sudo sysctl -w vm.swappiness=10
           else
@@ -123,11 +125,12 @@ jobs:
         with:
           persist-credentials: false
       - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup || true
           avail_mb=$(df -Pm /mnt | awk 'NR==2{print $4}')
-          free_mb=$((avail_mb - 2048))
+          free_mb=$((avail_mb - 8192))
           if [ "$free_mb" -ge 3072 ]; then
             swap_gb=$((free_mb / 1024))
-            [ "$swap_gb" -gt 20 ] && swap_gb=20
+            [ "$swap_gb" -gt 16 ] && swap_gb=16
             echo "Allocating ${swap_gb}G swapfile (${avail_mb}M available on /mnt)"
             sudo fallocate -l "${swap_gb}G" /mnt/room && sudo chmod 600 /mnt/room && sudo mkswap -q /mnt/room && sudo swapon /mnt/room && sudo sysctl -w vm.swappiness=10
           else
