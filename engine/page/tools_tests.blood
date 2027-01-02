@@ -201,7 +201,7 @@ test "the panel gets the styles of something as data, the same that `styles` tel
         for k in 0..claims.len() { let c = claims.at(k) ?? std.json.Value.Null; all.push("${word_in(c, "name")}: ${word_in(c, "value")} ${word_in(c, "fate")}") }
         said.push("${word_in(r, "by")} ${in_it(r, "around").encode()} ${in_it(r, "selectors").encode()} ${std.text.join(all, ", ")}")
     }
-    assert std.text.join(said[..3].to_vec(), "\n") == "style [] [] width: 5px loses\nrule [\"@media (min-width: 1px)\"] [[\".x\",true],[\"p\",true]] color: var(--c) counts, colour: 1 noSuchProperty, margin: 1px 2px counts\nrule [] [[\"p\",true]] color: blue loses, width: 9px counts"
+    assert std.text.join(said[..3].to_vec(), "\n") == "style [] [] width: 5px loses\nrule [\"@media (min-width: 1px)\"] [[\".x\",true,[0,1,0]],[\"p\",true,[0,0,1]]] color: var(--c) counts, colour: 1 noSuchProperty, margin: 1px 2px counts\nrule [] [[\"p\",true,[0,0,1]]] color: blue loses, width: 9px counts"
     assert in_it(v, "box").encode().contains("\"width\":9,") && in_it(v, "box").encode().contains("\"margin\":[1,2,1,2]")
     assert word_in(l.tool_data(.Styles(l.named(":root {"))), "why") == "display is none"
     assert in_it(v, "parts").encode().starts_with("[[\"::before\",[") && in_it(v, "from").encode().contains("\"html\",[{\"by\":\"rule\"") && in_it(v, "computed").encode().contains("[\"color\",\"rgb(255, 0, 0)\",false]")
