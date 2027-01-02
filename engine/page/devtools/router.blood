@@ -412,7 +412,7 @@ fn Page.tools_ask(mut p: Page, id: u32, ask: ToolsAsk) {
             p.out.push(.Tools { id, reply: .Json(json) })
         }
         .OverlayEyedropperLoupe(patch) => {
-            p.tools.overlay.loupe = .Some(patch)
+            p.tools.overlay.loupe = .Some(patch.clone())
             p.tools.overlay.recompute_active()
             p.note_overlay_dirty(.None)
             p.out.push(.Tools { id, reply: .Ok })
